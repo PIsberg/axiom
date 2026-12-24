@@ -804,7 +804,7 @@ impl AstIndex {
     /// index produces, while `pha` matches none of them. Requiring the boundary
     /// is what keeps this from degenerating into "ends with", which is true of
     /// every key when the name is empty.
-    fn is_suffix_match(key: &str, symbol_path: &str) -> bool {
+    pub fn is_suffix_match(key: &str, symbol_path: &str) -> bool {
         if key == symbol_path || key.starts_with(&format!("{symbol_path}::")) {
             return true;
         }

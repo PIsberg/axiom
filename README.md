@@ -316,7 +316,7 @@ For Claude Code, Cursor and custom agents:
 | `axiom_get_blast_radius` | The tests that can reach a symbol, with deeper layers surveyed and reported separately |
 | `axiom_eval_patch` | Compiles and runs a snippet in the symbol's own language and reports the real outcome |
 | `axiom_apply_mutation` | Records a mutation to the shared, commutative operation log. With `write_source` it also writes the symbol's file, merging with other agents' edits to that symbol and refusing as `CONFLICT` when both changed the same lines |
-| `axiom_run_tests` | Runs the project's own test command and records the exit code as an `executed` verification |
+| `axiom_run_tests` | Runs the project's own test command and records the outcome as an `executed` verification, or `NO_TESTS_RAN` when it ran none |
 | `axiom_record_verification` | Records a check an agent ran elsewhere, as a `reported` verification |
 | `axiom_attest_commit` | Writes a sealed, chained provenance record against a check that passed |
 | `axiom_search_regex` | Literal and regex text search over the scanned tree |
@@ -423,7 +423,8 @@ things together: the prompt that asked for the change, the symbol it touched,
 the check that verified it, two real Merkle roots (the CRDT tree and the AST
 index of the code being attested), and when it happened. Every one of those is
 covered by the record's seal, so editing any of them after the fact breaks
-verification. A record is only issued against a check that happened and passed.
+verification. A record is only issued against a check that happened, passed, and
+was about that symbol if it named one.
 
 **There are three kinds of check, and the record says which it rests on.**
 
@@ -438,7 +439,9 @@ which applies, so a reader always knows exactly how much a record establishes.
 
 `axiom_run_tests` runs under the same confined environment and process-tree
 deadline every evaluation gets, bounded by `AXIOM_TEST_TIMEOUT_SECS` (default
-600, separate from the evaluator's).
+600, separate from the evaluator's). A command that exits zero having run no
+test, which is what a misspelt filter does in most runners, is `NO_TESTS_RAN`
+and cannot be attested.
 
 ### Who issued it
 

@@ -184,3 +184,26 @@ fn a_wrong_prompt_is_not_reported_as_tampering() {
         "and must not rule out the other one:\n{stdout}"
     );
 }
+
+/// A record holds a symbol's full key, whatever shorter name it was asked for
+/// under, so `verify` takes the shorter name too.
+#[test]
+fn verify_finds_a_record_by_a_shorter_name() {
+    let dir = temp_dir("short");
+    ledger_with("agent", &dir);
+    let prompt = ["--prompt", "Tighten the guard"];
+
+    let (stdout, ok) = verify_in(
+        &dir,
+        &[&["verify", "--symbol", "validate_token"], &prompt[..]].concat(),
+    );
+    assert!(ok, "{stdout}");
+    assert!(stdout.contains("auth::service::validate_token"), "{stdout}");
+
+    let (stdout, ok) = verify_in(
+        &dir,
+        &[&["verify", "--symbol", "token"], &prompt[..]].concat(),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!ok, "part of a word is not a name:\n{stdout}");
+}

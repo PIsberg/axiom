@@ -132,6 +132,23 @@ confined environment `run_with_timeout` gives every evaluation, so it cannot rea
 and is killed as a whole process tree past `AXIOM_TEST_TIMEOUT_SECS` (default 600, separate from
 the evaluator's).
 
+## A check vouches for what it ran, and for nothing else
+
+`tests/a_check_vouches_for_what_it_ran.rs` holds the ways a record was once issued on a check that did
+not support it. Four rules came out of them:
+
+- **A zero exit is not a test run.** `axiom_vmm::test_count` reads the runner's own summary; zero is
+  `NO_TESTS_RAN` and records nothing, and unrecognised output is an unknown count, never zero.
+- **An id stands for one outcome.** Generated ids come from `next_task_id`; a rerun under a chosen id
+  replaces the old outcome with one that did not pass before it starts, and only a pass replaces that;
+  `axiom_record_verification` refuses an id axiom ran itself.
+- **A check that named a symbol attests that symbol** (`check_covers`), and a test run only while the
+  symbol's source is what it was when the run started. That is compared per symbol, so another agent's
+  edit elsewhere in the file does not void it. Where the run held no text to compare, an edit to the
+  file since it started is enough. The record holds the resolved key, never the caller's short name.
+- **What a caller sends is one line in a record.** `required_line` refuses control characters in names
+  and ids; `on_one_line` escapes them in a command, since a command of several lines is valid.
+
 ## The docs go stale silently, and tests stop the parts that can be checked
 
 `axiom_run_tests` shipped while the README said seven tools and USAGE_GUIDE.md documented seven;

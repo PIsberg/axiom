@@ -59,6 +59,8 @@ Execute project test runners (e.g. Maven, Gradle, Cargo, Pytest) for impacted te
 }
 ```
 
+`NO_TESTS_RAN` means the filter matched nothing: fix it before going on. Pass the `task_id` that comes back to the next step.
+
 ### 5. Attest Verified Changes
 Record tamper-evident Ed25519-signed provenance in the ledger:
 ```json

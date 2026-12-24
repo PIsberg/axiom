@@ -1032,6 +1032,34 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
 
+            // A record holds the symbol's full key. Take the shorter name an
+            // agent would use for it, when it can only mean one of them.
+            let symbol = if ledger.iter().any(|a| a.symbol_path == symbol) {
+                symbol
+            } else {
+                let mut named: Vec<&str> = ledger
+                    .iter()
+                    .map(|a| a.symbol_path.as_str())
+                    .filter(|key| {
+                        axiom_ast::AstIndex::is_suffix_match(key, &symbol)
+                            && !key.starts_with(&symbol)
+                    })
+                    .collect();
+                named.sort();
+                named.dedup();
+                match named.as_slice() {
+                    [] => symbol,
+                    [one] => one.to_string(),
+                    several => {
+                        println!("❌ AMBIGUOUS: '{symbol}' matches records for several symbols.");
+                        for key in several {
+                            println!("   {key}");
+                        }
+                        std::process::exit(1);
+                    }
+                }
+            };
+
             // Resolve the anchor before choosing a record, because which
             // record counts depends on it.
             let expected = trusted_key.as_ref().map(|k| {

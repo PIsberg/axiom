@@ -181,7 +181,8 @@ were seen together on one machine.
 `axiom verify` prints which one a record rests on, and says in words that axiom
 did not run a `reported` check. A record is only issued against a check that
 happened and passed; naming a check the server has no record of, or one that
-failed, is refused.
+failed, is refused. So is a check that was about another symbol, a test run of a
+symbol edited since, and a command that exited zero having run no test.
 
 `agent_identity` is whatever the caller asked to be recorded as, and axiom does
 not check it. It is worth storing anyway because it is hashed into the seal and

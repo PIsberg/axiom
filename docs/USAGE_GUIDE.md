@@ -333,7 +333,8 @@ record keeps the difference visible.
 
 Prefer `axiom_run_tests` where it applies. That one runs the command itself and
 records the outcome as `executed`, which axiom can vouch for; this one records
-`reported`, which it cannot.
+`reported`, which it cannot. A `task_id` axiom ran itself is refused here, so a
+run it saw fail cannot be reported over.
 
 ---
 
@@ -448,7 +449,14 @@ Record the provenance of a change.
 
 `ctop_task_id` must name a check this server performed or was told about. A task
 it has no record of, or one that failed, is refused with an `error` explaining
-which of the two paths to take.
+which of the two paths to take. So is a check that named a different symbol, and
+a test run whose symbol has been edited since: the code as it is now is not the
+code those tests saw. For a run that named no symbol, an edit anywhere in the
+symbol's file since it started counts.
+
+`symbol_path` in the record is the symbol's full key, whatever shorter name the
+request used. `axiom verify` takes either, and refuses a shorter name that several
+recorded symbols answer to.
 
 `seal` is a BLAKE3 digest over the record, so it shows the record is unaltered
 and nothing about who wrote it. `signature` and `public_key` are present when a
@@ -517,6 +525,7 @@ axiom watched happen.
     "task_id": "run_01",
     "status": "PASSED",
     "passed": true,
+    "tests_executed": 2,
     "recorded_as": "executed",
     "command": "cargo test --test e2e_test search_modes",
     "stdout": "...last 40 lines...",
@@ -525,8 +534,17 @@ axiom watched happen.
   }
   ```
 
-`command` is required; `task_id` is generated if omitted; `symbol_path` is
-recorded for context.
+`command` is required; `task_id` is generated if omitted. With a `symbol_path`,
+the run can be attested for that symbol only, and only while its source is what
+it was when the tests started. Leave it out when one run covers several symbols;
+the record then says that none was named.
+
+**A command that succeeds without running a test answers `NO_TESTS_RAN`** and
+records nothing, because a filter with a typo in it exits zero in most runners.
+`tests_executed` is read from the summary that cargo, go, pytest, unittest,
+Maven, node, deno, vitest or ctest printed, and skipped tests are not in it. It
+is `null` when the output gives no number, as `go test` without `-v` does not, and
+the record says that too.
 
 **Build the command from what `axiom_get_blast_radius` named**, so only the
 affected tests run. That is the whole point of pairing the two:

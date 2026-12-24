@@ -60,10 +60,10 @@ is affected.
 3. axiom_eval_patch to compile and run a snippet in the language of the symbol's \
 file. It never returns PASSED for something that did not run, and the snippet \
 runs with a confined environment.
-4. Either attest against that run, or run the project's own tests and report the \
-outcome with axiom_record_verification, then axiom_attest_commit. A record is \
-only issued for a check that happened and passed, and says whether axiom ran it \
-or an agent reported it.
+4. Either attest against that run, or run the project's own tests with \
+axiom_run_tests, then axiom_attest_commit. Report a check axiom could not run \
+with axiom_record_verification. A record is only issued for a check that \
+happened and passed, and says whether axiom ran it or an agent reported it.
 
 axiom_apply_mutation records a Tree-CRDT change, and axiom_search_regex searches \
 source text.";
@@ -405,6 +405,41 @@ fn required_str<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
     }
 }
 
+/// Read a required argument that is stored and later shown as one line.
+///
+/// `axiom verify` prints a record as a column of labelled lines, so a name with
+/// a newline in it could add a `Checked by: sandbox` line of its own.
+fn required_line<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
+    let line = required_str(args, name)?;
+    match line.chars().find(|c| c.is_control()) {
+        Some(bad) => Err(format!(
+            "{name} must be a single printable line; it contains {bad:?}"
+        )),
+        None => Ok(line),
+    }
+}
+
+/// A command as the one line a record shows it on. Escaped and not refused,
+/// because a command of several lines is a command that runs.
+fn on_one_line(command: &str) -> String {
+    let mut line = String::with_capacity(command.len());
+    for c in command.trim().chars() {
+        if c.is_control() {
+            line.extend(c.escape_default());
+        } else {
+            line.push(c);
+        }
+    }
+    line
+}
+
+/// Whether a file was written after `moment`, or cannot be asked.
+fn changed_after(file: &str, moment: std::time::SystemTime) -> bool {
+    std::fs::metadata(file)
+        .and_then(|meta| meta.modified())
+        .map_or(true, |written| written > moment)
+}
+
 /// Read an optional count, distinguishing "absent" from "present and unusable".
 ///
 /// The distinction is the whole point. `as_u64()` returns `None` for a negative
@@ -485,6 +520,13 @@ pub struct Verification {
     /// first and is only repeating the second.
     pub kind: String,
     pub detail: String,
+    /// The symbol the check was about, when it named one.
+    pub symbol: Option<String>,
+    /// That symbol's source when axiom ran the check on it, so a record issued
+    /// later can tell whether the code is still the code that was checked.
+    pub source: Option<String>,
+    /// When the project's tests started, for the code they were run on.
+    pub started: Option<std::time::SystemTime>,
 }
 
 /// One outcome of a source write, as `.axiom/source_writes.jsonl` records it:
@@ -639,8 +681,15 @@ impl AxiomMcpServer {
     /// cut by the same `locate_source` the write uses. A symbol that cannot be
     /// located gets the reason instead, which is also why a write would refuse.
     fn attach_source_text(&self, answer: &mut Value, symbol: &str) {
-        let located = self
-            .ast_index
+        match self.source_now(symbol) {
+            Ok(source) => answer["source_text"] = json!(source),
+            Err(why) => answer["source_text_unavailable"] = json!(why),
+        }
+    }
+
+    /// A symbol's source, as its file reads now.
+    fn source_now(&self, symbol: &str) -> Result<String, String> {
+        self.ast_index
             .file_of_symbol(symbol)
             .ok_or_else(|| format!("{symbol} was not indexed from a file"))
             .and_then(|file| {
@@ -649,11 +698,45 @@ impl AxiomMcpServer {
                     .replace("\r\n", "\n");
                 let (start, end) = self.ast_index.locate_source(symbol, &text)?;
                 Ok(text.lines().collect::<Vec<_>>()[start..end].join("\n"))
-            });
-        match located {
-            Ok(source) => answer["source_text"] = json!(source),
-            Err(why) => answer["source_text_unavailable"] = json!(why),
+            })
+    }
+
+    /// What a check and the record resting on it are compared by: the symbol's
+    /// key, or the caller's own words for one the index does not hold.
+    fn subject(&self, name: &str) -> Result<String, Unresolved> {
+        match self.resolve_symbol(name) {
+            Ok(node) => Ok(node.symbol_path),
+            Err(Unresolved::Unknown { name }) => Ok(name),
+            Err(refused) => Err(refused),
         }
+    }
+
+    /// Whether a check still says something about `symbol`, or why it does not.
+    fn check_covers(&self, check: &Verification, symbol: &str) -> Result<(), String> {
+        if let Some(checked) = &check.symbol
+            && checked != symbol
+        {
+            return Err(format!(
+                "the check was about {checked} and the record would be about {symbol}. Run a check of {symbol}, or run the tests without a symbol_path when one run covers several symbols"
+            ));
+        }
+        // By the symbol's own text where the run held on to it, so another
+        // agent's edit elsewhere in the file does not matter. Otherwise by the
+        // file, which is all there is to go on.
+        let changed = match (&check.source, check.started) {
+            (Some(then), _) => self.source_now(symbol).as_ref() != Ok(then),
+            (None, Some(started)) => self
+                .ast_index
+                .file_of_symbol(symbol)
+                .is_some_and(|file| changed_after(&file, started)),
+            (None, None) => false,
+        };
+        if changed {
+            return Err(format!(
+                "{symbol} has changed since the check ran, so the code as it is now has not been checked. Run the check again, with symbol_path set to compare that symbol and not its whole file"
+            ));
+        }
+        Ok(())
     }
 
     /// Write one symbol's new text into its file, merged with whatever changed
@@ -1195,7 +1278,7 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_attest_commit",
-                            "description": "Record that a change to a symbol was checked, tying the prompt, the symbol and the check together. Only issued against a check that happened and passed. Signed when a signing key is configured.",
+                            "description": "Record that a change to a symbol was checked, tying the prompt, the symbol and the check together. Only issued against a check that happened and passed, and that was about this symbol when it named one. Signed when a signing key is configured.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -1230,7 +1313,7 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_record_verification",
-                            "description": "Record the outcome of a check run outside the sandbox, such as a project's own test suite, so a provenance record can rest on it. Axiom stores what you report and marks it as reported rather than as its own work.",
+                            "description": "Record the outcome of a check run outside the sandbox, such as a project's own test suite, so a provenance record can rest on it. Axiom stores what you report and marks it as reported rather than as its own work. A task_id axiom ran itself is refused.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -1261,13 +1344,13 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_run_tests",
-                            "description": "Run the project's own test command and record the outcome so a provenance record can rest on it. Unlike axiom_record_verification, axiom runs the command itself and observes the exit code, so the record says 'executed', not 'reported'. Build the command from the tests axiom_get_blast_radius named, so only the affected tests run: for example 'cargo test --test e2e_test search_modes', or 'pytest tests/test_gate.py::test_is_open'. The command runs in the workspace root with a confined environment, so it cannot read the signing key, and is killed with everything it started if it outruns AXIOM_TEST_TIMEOUT_SECS (default 600). A non-zero exit is recorded as a failed check; attesting against a failed check is refused.",
+                            "description": "Run the project's own test command and record the outcome so a provenance record can rest on it. Unlike axiom_record_verification, axiom runs the command itself and observes the exit code, so the record says 'executed', not 'reported'. Build the command from the tests axiom_get_blast_radius named, so only the affected tests run: for example 'cargo test --test e2e_test search_modes', or 'pytest tests/test_gate.py::test_is_open'. The command runs in the workspace root with a confined environment, so it cannot read the signing key, and is killed with everything it started if it outruns AXIOM_TEST_TIMEOUT_SECS (default 600). A non-zero exit is recorded as a failed check; attesting against a failed check is refused. tests_executed is the number of tests the output says ran, or null when it gives none; a command that succeeds having run zero answers NO_TESTS_RAN and records nothing.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
                                     "command": { "type": "string", "description": "The test command to run, e.g. 'cargo test --test e2e_test name' or 'pytest file::test'" },
                                     "task_id": { "type": "string", "description": "Identifier to attest against later; one is generated if omitted" },
-                                    "symbol_path": { "type": "string", "description": "The symbol the tests cover, recorded for context; optional" }
+                                    "symbol_path": { "type": "string", "description": "The symbol the tests are about. The check can then only be attested for that symbol, and only while its source is what it was when the tests ran. Omit it when one run covers several symbols; the record then says that none was named" }
                                 },
                                 "required": ["command"]
                             }
@@ -1739,10 +1822,10 @@ impl AxiomMcpServer {
                     .get("symbol_path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("anonymous");
-                let snippet = args
-                    .get("code_snippet")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let snippet = match required_str(&args, "code_snippet") {
+                    Ok(s) => s,
+                    Err(e) => return Ok(json!({ "error": e })),
+                };
 
                 // The snippet is evaluated in the language of the file the
                 // symbol was indexed from. Handing a Java symbol to rustc came
@@ -1790,7 +1873,7 @@ impl AxiomMcpServer {
                     .await?;
 
                 if !matches!(report.status, CtopStatus::Passed) {
-                    let ast_hash = indexed.map(|n| n.hash).unwrap_or_default();
+                    let ast_hash = indexed.as_ref().map(|n| n.hash.clone()).unwrap_or_default();
                     let mut fixes = Vec::new();
                     for diag in &report.diagnostics {
                         fixes.extend(self.find_matching_fixes(&ast_hash, &diag.message));
@@ -1817,6 +1900,13 @@ impl AxiomMcpServer {
                         passed,
                         kind: "sandbox".to_string(),
                         detail: format!("axiom sandbox, engine {}", report.engine),
+                        symbol: indexed
+                            .map(|n| n.symbol_path)
+                            .or_else(|| (symbol != "anonymous").then(|| symbol.to_string())),
+                        // The snippet was run, not the file, so a change to the
+                        // file since does not make this check any less true.
+                        source: None,
+                        started: None,
                     },
                 );
 
@@ -1824,11 +1914,17 @@ impl AxiomMcpServer {
             }
 
             "axiom_attest_commit" => {
-                let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-                let symbol = args
-                    .get("symbol_path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let (prompt, symbol) = match (
+                    required_str(&args, "prompt"),
+                    required_line(&args, "symbol_path"),
+                ) {
+                    (Ok(prompt), Ok(symbol)) => (prompt, symbol),
+                    (Err(e), _) | (_, Err(e)) => return Ok(json!({ "error": e })),
+                };
+                let subject = match self.subject(symbol) {
+                    Ok(subject) => subject,
+                    Err(refused) => return Ok(refused.answer()),
+                };
                 let agent_identity = match agent_identity_of(&args) {
                     Ok(i) => i,
                     Err(e) => return Ok(json!({ "error": e })),
@@ -1863,6 +1959,14 @@ impl AxiomMcpServer {
                     }
                     Some(v) => v.clone(),
                 };
+                // The record holds the symbol's key and not the caller's shorter
+                // name for it, which another symbol may answer to tomorrow.
+                let symbol = subject.as_str();
+                if let Err(why) = self.check_covers(&verification, symbol) {
+                    return Ok(json!({
+                        "error": format!("verification {task_id:?} cannot be attested: {why}")
+                    }));
+                }
 
                 let root = self.tree_crdt.compute_tree_merkle_root();
 
@@ -2193,8 +2297,13 @@ impl AxiomMcpServer {
             }
 
             "axiom_record_verification" => {
-                let task_id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
-                let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                let (task_id, command) = match (
+                    required_line(&args, "task_id"),
+                    required_str(&args, "command"),
+                ) {
+                    (Ok(task_id), Ok(command)) => (task_id, command),
+                    (Err(e), _) | (_, Err(e)) => return Ok(json!({ "error": e })),
+                };
                 let passed = match args.get("passed").and_then(|v| v.as_bool()) {
                     Some(p) => p,
                     None => {
@@ -2203,20 +2312,31 @@ impl AxiomMcpServer {
                         }));
                     }
                 };
-                if task_id.is_empty() || command.is_empty() {
+                let mut verifications = self.verifications.write().unwrap();
+                // Reporting over an outcome axiom saw for itself would let a
+                // failed run be attested on an agent's word, under its own id.
+                if let Some(seen) = verifications.get(task_id)
+                    && seen.kind != "reported"
+                {
                     return Ok(json!({
-                        "error": "task_id and command are both required: a record that cannot say what was run is worth nothing"
+                        "error": format!(
+                            "axiom ran {task_id:?} itself and recorded that it {}. Report a different check under a task_id of its own",
+                            if seen.passed { "passed" } else { "did not pass" }
+                        )
                     }));
                 }
-
-                self.verifications.write().unwrap().insert(
+                verifications.insert(
                     task_id.to_string(),
                     Verification {
                         passed,
                         kind: "reported".to_string(),
-                        detail: command.to_string(),
+                        detail: on_one_line(command),
+                        symbol: None,
+                        source: None,
+                        started: None,
                     },
                 );
+                drop(verifications);
 
                 Ok(json!({
                     "task_id": task_id,
@@ -2268,12 +2388,56 @@ impl AxiomMcpServer {
                     Ok(c) => c.to_string(),
                     Err(e) => return Ok(json!({ "error": e })),
                 };
-                let task_id = args
-                    .get("task_id")
-                    .and_then(|v| v.as_str())
-                    .filter(|t| !t.is_empty())
-                    .map(|t| t.to_string())
-                    .unwrap_or_else(|| format!("test_run_{}", std::process::id()));
+                let task_id = match args.get("task_id") {
+                    None | Some(Value::Null) => axiom_vmm::native::next_task_id("test_run"),
+                    Some(_) => match required_line(&args, "task_id") {
+                        Ok(id) => id.to_string(),
+                        Err(e) => return Ok(json!({ "error": e })),
+                    },
+                };
+                let symbol = match args.get("symbol_path") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => {
+                        let name = match required_line(&args, "symbol_path") {
+                            Ok(name) => name,
+                            Err(e) => return Ok(json!({ "error": e })),
+                        };
+                        match self.subject(name) {
+                            Ok(subject) => Some(subject),
+                            Err(refused) => return Ok(refused.answer()),
+                        }
+                    }
+                };
+                // Read before the run: an edit that lands during it was not
+                // necessarily seen by the tests.
+                let source = symbol.as_deref().and_then(|s| self.source_now(s).ok());
+
+                let started = std::time::SystemTime::now();
+
+                // Whatever this run establishes replaces what the id stood for.
+                // Until it does, and if it never does, the id stands for a run
+                // that did not pass, and not for one nobody has heard of.
+                let outcome = |passed: bool, detail: String| Verification {
+                    passed,
+                    kind: "executed".to_string(),
+                    detail,
+                    symbol: symbol.clone(),
+                    source: source.clone(),
+                    started: Some(started),
+                };
+                let record = |outcome: Verification| {
+                    self.verifications
+                        .write()
+                        .unwrap()
+                        .insert(task_id.clone(), outcome);
+                };
+                record(outcome(
+                    false,
+                    format!(
+                        "axiom ran: {}, which established nothing",
+                        on_one_line(&command)
+                    ),
+                ));
 
                 // Run in the workspace the index describes: the parent of the
                 // `.axiom` directory, so the project's own test runner sees its
@@ -2322,7 +2486,10 @@ impl AxiomMcpServer {
                     }));
                 }
 
-                let passed = done.succeeded();
+                let executed = axiom_vmm::test_count::tests_executed(&format!(
+                    "{}\n{}",
+                    done.stdout, done.stderr
+                ));
                 let tail = |s: &str| {
                     s.lines()
                         .rev()
@@ -2334,21 +2501,42 @@ impl AxiomMcpServer {
                         .join("\n")
                 };
 
+                if done.succeeded() && executed == Some(0) {
+                    return Ok(json!({
+                        "task_id": task_id,
+                        "status": "NO_TESTS_RAN",
+                        "passed": false,
+                        "tests_executed": 0,
+                        "command": command,
+                        "stdout": tail(&done.stdout),
+                        "stderr": tail(&done.stderr),
+                        "note": "The command succeeded and its output says that no test ran, so nothing was checked and nothing was recorded. A filter that matches no test does this; check the names against impacted_tests from axiom_get_blast_radius."
+                    }));
+                }
+
                 // Recorded as "executed": axiom ran it and saw the exit code, so
                 // it can vouch for the outcome, unlike a "reported" check.
-                self.verifications.write().unwrap().insert(
-                    task_id.clone(),
-                    Verification {
-                        passed,
-                        kind: "executed".to_string(),
-                        detail: format!("axiom ran: {command}"),
-                    },
-                );
+                let passed = done.succeeded();
+                let count = match executed {
+                    Some(1) => "1 test".to_string(),
+                    Some(n) => format!("{n} tests"),
+                    None => "no test count in its output".to_string(),
+                };
+                let about = match (&symbol, &source) {
+                    (None, _) => ", no symbol named",
+                    (Some(_), None) => ", source not found",
+                    _ => "",
+                };
+                record(outcome(
+                    passed,
+                    format!("axiom ran: {} ({count}{about})", on_one_line(&command)),
+                ));
 
                 Ok(json!({
                     "task_id": task_id,
                     "status": if passed { "PASSED" } else { "FAILED" },
                     "passed": passed,
+                    "tests_executed": executed,
                     "recorded_as": "executed",
                     "command": command,
                     "stdout": tail(&done.stdout),
