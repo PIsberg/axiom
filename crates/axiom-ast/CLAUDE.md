@@ -245,6 +245,11 @@ resolved when it is read. `tests/blast_radius.rs` pins it.
 The traversal has to look up both on each hop. Looking up only the path found nothing after the
 first step, so every transitive layer was silently empty for the file-keyed languages.
 
+Its entries are in the order of the symbols, and everything else `compute_blast_radius` takes out of a hash
+map goes through `in_key_order`. Which path is given for a test is the first one the walk meets, so without
+that the same question had another answer in every process.
+`the_same_question_has_the_same_answer` pins it.
+
 ### Three ways the pass has silently dropped an edge
 
 All three were found through one missing call: `AstIndex::search` calls `looks_like_a_pattern` and

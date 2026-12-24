@@ -238,7 +238,12 @@ fn payload_or_exit(payload: serde_json::Value) -> serde_json::Value {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let server = Arc::new(AxiomMcpServer::new()?);
+    let server = Arc::new(match cli.command {
+        // These read the index they are about to replace themselves. Loading it
+        // here as well was a third of what scanning a large tree again took.
+        Commands::Scan { .. } | Commands::Watch { .. } => AxiomMcpServer::with_index(None)?,
+        _ => AxiomMcpServer::new()?,
+    });
 
     match cli.command {
         Commands::Serve => {

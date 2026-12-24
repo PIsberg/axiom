@@ -4,7 +4,7 @@ use regex::Regex;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 /// The signature every line parser shares, so `AstIndex::PARSERS` can hold them
 /// in one table rather than in a `match` nothing else can read.
@@ -320,37 +320,47 @@ const INDEX_FORMAT_VERSION: u32 = 2;
 struct PersistedIndex {
     #[serde(default)]
     format_version: u32,
-    #[serde(serialize_with = "in_key_order")]
+    #[serde(serialize_with = "write_in_key_order")]
     nodes: HashMap<String, AstNode>,
-    #[serde(default, serialize_with = "in_key_order")]
+    #[serde(default, serialize_with = "write_in_key_order")]
     method_return_types: HashMap<String, String>,
-    #[serde(default, serialize_with = "in_key_order")]
+    #[serde(default, serialize_with = "write_in_key_order")]
     file_call_names: HashMap<String, Vec<String>>,
-    #[serde(default, serialize_with = "in_key_order")]
+    #[serde(default, serialize_with = "write_in_key_order")]
     file_to_symbols: HashMap<String, Vec<String>>,
-    #[serde(default, serialize_with = "in_key_order")]
+    #[serde(default, serialize_with = "write_in_key_order")]
     type_hierarchy: HashMap<String, Vec<String>>,
-    #[serde(default, serialize_with = "in_key_order")]
+    #[serde(default, serialize_with = "write_in_key_order")]
     interface_implementors: HashMap<String, Vec<String>>,
-    #[serde(default, serialize_with = "in_key_order")]
+    #[serde(default, serialize_with = "write_in_key_order")]
     di_consumers: HashMap<String, Vec<String>>,
-    #[serde(default, serialize_with = "in_key_order")]
+    #[serde(default, serialize_with = "write_in_key_order")]
     di_providers: HashMap<String, Vec<String>>,
 }
 
+/// What a map holds, by key. Anything that ends up in an answer or a file goes
+/// through this: the order of a hash map is another one in every process.
+fn in_key_order<V>(map: &HashMap<String, V>) -> Vec<(&String, &V)> {
+    let mut entries: Vec<_> = map.iter().collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    entries
+}
+
 /// So that an index of an unchanged tree is an unchanged file.
-fn in_key_order<S: serde::Serializer, V: serde::Serialize>(
+fn write_in_key_order<S: serde::Serializer, V: serde::Serialize>(
     map: &HashMap<String, V>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.collect_map(map.iter().collect::<std::collections::BTreeMap<_, _>>())
+    serializer.collect_map(in_key_order(map))
 }
 
 /// Merkle AST Content-Addressable Store (CAS), Symbol Graph & Zoekt Trigram Index
 pub struct AstIndex {
     nodes: RwLock<HashMap<String, AstNode>>,
-    /// Reverse call graph: caller_symbol -> list of test/dependent symbols
-    reverse_deps: RwLock<HashMap<String, Vec<String>>>,
+    /// Reverse call graph: the name a caller writes -> the symbols that write
+    /// it. A symbol's path is shared by its entries, of which a Java tree of
+    /// 3,300 files has three and a half million.
+    reverse_deps: RwLock<HashMap<String, Vec<Arc<str>>>>,
     /// Global pre-compiled CAS: AST node hash -> compiled artifact digest
     cas_cache: RwLock<HashMap<String, String>>,
     /// Zoekt-style in-memory file text & trigram index
@@ -776,16 +786,21 @@ impl AstIndex {
             dependencies: deps.clone(),
         };
 
-        // Update reverse dependencies for blast-radius calculation
-        let mut rev = self.reverse_deps.write().unwrap();
-        for dep in &deps {
-            rev.entry(dep.clone()).or_default().push(symbol.to_string());
-        }
-
-        let mut nodes = self.nodes.write().unwrap();
         // A file is parsed into an index of its own, so what is already here is
         // another declaration in it: an overload, or the other half of a `cfg`.
         let parsing = PARSING_FILE.with(|f| f.borrow().is_some());
+
+        // Update reverse dependencies for blast-radius calculation. A scan
+        // builds the whole graph once it has every file.
+        if !parsing {
+            let mut rev = self.reverse_deps.write().unwrap();
+            let symbol: Arc<str> = symbol.into();
+            for dep in &deps {
+                rev.entry(dep.clone()).or_default().push(symbol.clone());
+            }
+        }
+
+        let mut nodes = self.nodes.write().unwrap();
         let node = match nodes.remove(symbol) {
             Some(earlier) if parsing => Self::joined(earlier, node),
             _ => node,
@@ -982,10 +997,8 @@ impl AstIndex {
         }
 
         let nodes = self.nodes.read().unwrap();
-        let mut in_order: Vec<_> = nodes.iter().collect();
-        in_order.sort_unstable_by_key(|(symbol, _)| *symbol);
         let mut results = Vec::new();
-        for (sym, node) in in_order {
+        for (sym, node) in in_key_order(&nodes) {
             let signature = node.signature.as_deref().unwrap_or("");
             let hit = match compiled {
                 Some(re) => re.is_match(sym) || re.is_match(signature),
@@ -1549,10 +1562,12 @@ impl AstIndex {
                 for key in keys.iter().take(if simple == curr { 1 } else { 2 }) {
                     if let Some(callers) = rev.get(*key) {
                         for caller in callers {
-                            if visited.insert(caller.clone()) {
+                            if !visited.contains(&**caller) {
+                                let caller = caller.to_string();
+                                visited.insert(caller.clone());
                                 let mut next_path = path.clone();
                                 next_path.push(caller.clone());
-                                queue.push_back((caller.clone(), depth + 1, next_path));
+                                queue.push_back((caller, depth + 1, next_path));
                             }
                         }
                     }
@@ -1602,7 +1617,7 @@ impl AstIndex {
 
         if !accessor_names.is_empty() {
             let file_syms = self.file_to_symbols.read().unwrap();
-            for (file_path, calls) in file_calls.iter() {
+            for (file_path, calls) in in_key_order(&file_calls) {
                 for acc in &accessor_names {
                     if calls.iter().any(|c| c == acc)
                         && let Some(syms) = file_syms.get(file_path)
@@ -1635,7 +1650,7 @@ impl AstIndex {
 
         if !test_classes.is_empty() {
             let mut method_expansions = Vec::new();
-            for (sym, node) in nodes.iter() {
+            for (sym, node) in in_key_order(&nodes) {
                 if node.kind == "test" && sym.contains("::") {
                     let class_prefix = sym.split("::").next().unwrap_or("");
                     if test_classes.iter().any(|c| c == class_prefix)
@@ -1674,7 +1689,7 @@ impl AstIndex {
             let call_pattern_1 = format!("{}.", simple_name);
             let call_pattern_2 = format!("{}::", simple_name);
 
-            for (sym, node) in nodes.iter() {
+            for (sym, node) in in_key_order(&nodes) {
                 if node.kind == "test"
                     && (sym.contains(&test_pattern_1)
                         || sym.contains(&test_pattern_2)
@@ -1733,22 +1748,15 @@ impl AstIndex {
         let rev = self.reverse_deps.read().unwrap();
         let nodes = self.nodes.read().unwrap();
 
-        let mut callers = Vec::new();
         let simple = Self::simple_name_of(&node.symbol_path);
-        let keys = [node.symbol_path.as_str(), simple];
-        for k in keys
+        let mut callers: Vec<String> = [node.symbol_path.as_str(), simple]
             .iter()
-            .take(if simple == node.symbol_path { 1 } else { 2 })
-        {
-            if let Some(c_set) = rev.get(*k) {
-                for c in c_set {
-                    if !callers.contains(c) {
-                        callers.push(c.clone());
-                    }
-                }
-            }
-        }
+            .filter_map(|name| rev.get(*name))
+            .flatten()
+            .map(|caller| caller.to_string())
+            .collect();
         callers.sort();
+        callers.dedup();
 
         let callees = node.dependencies.clone();
 
@@ -2245,19 +2253,17 @@ impl AstIndex {
     /// deleted test keeps showing up in a blast radius.
     fn rebuild_reverse_deps(&self) {
         let nodes = self.nodes.read().unwrap();
-        let mut rebuilt: HashMap<String, Vec<String>> = HashMap::new();
-        for (symbol, node) in nodes.iter() {
+        let mut rebuilt: HashMap<&str, Vec<Arc<str>>> = HashMap::new();
+        for (symbol, node) in in_key_order(&nodes) {
+            let symbol: Arc<str> = symbol.as_str().into();
             for dep in &node.dependencies {
-                // Looked up before it is copied: a tree has millions of edges
-                // and thousands of names.
-                match rebuilt.get_mut(dep) {
-                    Some(dependents) => dependents.push(symbol.clone()),
-                    None => {
-                        rebuilt.insert(dep.clone(), vec![symbol.clone()]);
-                    }
-                }
+                rebuilt.entry(dep).or_default().push(symbol.clone());
             }
         }
+        let rebuilt = rebuilt
+            .into_iter()
+            .map(|(name, dependents)| (name.to_string(), dependents))
+            .collect();
         *self.reverse_deps.write().unwrap() = rebuilt;
     }
 
@@ -4244,16 +4250,6 @@ impl AstIndex {
             })
             .map(|p| p.to_path_buf());
 
-        let mut reverse_deps = HashMap::new();
-        for (symbol, node) in &payload.nodes {
-            for dep in &node.dependencies {
-                reverse_deps
-                    .entry(dep.clone())
-                    .or_insert_with(Vec::new)
-                    .push(symbol.clone());
-            }
-        }
-
         // The searchable text is not stored in the index: it would duplicate the
         // working tree and go stale against it. The scan recorded which files it
         // read, so re-read them here, joining the relative key back onto the
@@ -4301,9 +4297,9 @@ impl AstIndex {
             }
         }
 
-        Ok(Self {
+        let index = Self {
             nodes: RwLock::new(payload.nodes),
-            reverse_deps: RwLock::new(reverse_deps),
+            reverse_deps: RwLock::new(HashMap::new()),
             cas_cache: RwLock::new(HashMap::new()),
             zoekt_index: RwLock::new(zoekt),
             method_return_types: RwLock::new(payload.method_return_types),
@@ -4322,7 +4318,9 @@ impl AstIndex {
             // they were used to produce, in the nodes' own dependencies.
             symbol_lines: RwLock::new(HashMap::new()),
             pending_refs: RwLock::new(HashMap::new()),
-        })
+        };
+        index.rebuild_reverse_deps();
+        Ok(index)
     }
 }
 

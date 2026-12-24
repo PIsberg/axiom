@@ -161,3 +161,39 @@ fn an_unchanged_tree_writes_the_same_file() {
     assert!(saved("a.json") == saved("b.json"), "the files differ");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The tests came in the order of a hash map, and so did the path that is said
+/// to lead to each: the same question had a new answer in every process.
+#[test]
+fn the_same_question_has_the_same_answer() {
+    let root = tmp("radius");
+    let mut calls = String::new();
+    for i in 0..12 {
+        calls.push_str(&format!("def step_{i}():\n    return target()\n\n"));
+    }
+    std::fs::write(
+        root.join("lib.py"),
+        format!("def target():\n    return 1\n\n{calls}"),
+    )
+    .unwrap();
+    for i in 0..12 {
+        let every: String = (0..12).map(|s| format!("    step_{s}()\n")).collect();
+        std::fs::write(
+            root.join(format!("test_{i}.py")),
+            format!("def test_{i}():\n{every}\ndef test_direct_{i}():\n    target()\n"),
+        )
+        .unwrap();
+    }
+    let answer = || {
+        let radius = scan(&root)
+            .compute_blast_radius("target", 2)
+            .expect("target");
+        assert_eq!(radius.impacted_tests.len(), 24);
+        serde_json::to_value(radius).unwrap()
+    };
+    let first = answer();
+    for _ in 0..5 {
+        assert_eq!(first, answer());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
