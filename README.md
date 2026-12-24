@@ -3,7 +3,7 @@
 [![CI](https://github.com/PIsberg/axiom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/PIsberg/axiom/actions/workflows/ci.yml)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)](LICENSE)
 [![Commercial use: separate licence](https://img.shields.io/badge/commercial%20use-separate%20licence-orange)](https://deversity.se/pricing.html)
-[![Rust 2024 edition, MSRV 1.85](https://img.shields.io/badge/rust-2024%20edition%20%7C%20MSRV%201.85-b7410e)](Cargo.toml)
+[![Rust 2024 edition, MSRV 1.98](https://img.shields.io/badge/rust-2024%20edition%20%7C%20MSRV%201.98-b7410e)](Cargo.toml)
 [![Tested on Linux and Windows](https://img.shields.io/badge/tested-linux%20%7C%20windows-lightgrey)](.github/workflows/ci.yml)
 
 **Source-available.** Any noncommercial use is permitted; commercial use needs a
@@ -161,8 +161,8 @@ the answer, which is the honest result for a helper nothing exercises directly.
 
 ## Prerequisites and System Requirements
 
-* **Rust**: `1.85` or newer. The workspace is on the 2024 edition, which was
-  stabilised in 1.85.
+* **Rust**: `1.98` or newer, which is what wasmtime 52 needs. `rustup update
+  stable` is enough.
 * **Optional, per language you want `axiom_eval_patch` to run**: `python3` or
   `python`, `node`, `deno` or `tsc`, `go`, a JDK for `javac` and `java`,
   `kotlinc`, `scala`. Each is looked for on `PATH` when it is first needed, and
