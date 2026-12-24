@@ -37,10 +37,11 @@ taken. They move with the suite; re-run `axiom cache-audit` and
 
 ## A mutation has to find the symbol in the file as it is now
 
-`AstNode::source_range` brackets the declaration as it was scanned, not the body and not the file
-as it stands. `mutate::symbol_lines` re-finds the declaration rather than trusting the stored
-range, and keeps every declaration line for a key, because two declarations can genuinely share
-one (mutually exclusive `cfg` spellings of one function being the honest case).
+`mutate::plan` asks `AstIndex::locate_source`, the locator source writes use. It once took the lines
+from `AstNode::source_range`, which brackets the declaration, and then from the first declaration with
+the same short name, so breaking `Shop::is_open` broke `Door::is_open` and blamed the other (#104). A
+symbol declared twice under one key, the mutually exclusive `cfg` spellings of one function being the
+honest case, is skipped rather than guessed at.
 
 ## The dashboard shows only what a file in the workspace says
 

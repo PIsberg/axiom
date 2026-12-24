@@ -220,8 +220,8 @@ carries. That was not cosmetic: `cache-validate` located symbols by `source_rang
 line zero to that length, which on a short file is all of it, and reported that mutating an
 unrelated symbol broke a test only one other symbol reaches. What still cannot be read off the
 node is where a symbol ends: the range brackets the declaration, not the body, and it describes
-the file as it was scanned. Anything mutating a symbol has to find it in the file as it is now, as
-`mutate::symbol_lines` in axiom-cli does.
+the file as it was scanned. Anything mutating a symbol has to find it in the file as it is now, with
+`locate_source`.
 
 `locate_source` is the one that decides which lines of somebody's file a source write replaces. It
 parses the current text again with the same parser, so the symbol is recognised by its index key

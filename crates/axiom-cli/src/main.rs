@@ -1861,29 +1861,12 @@ fn run_cache_validate(
         return Ok(());
     }
     // Only symbols that can actually be mutated are worth a sample. Checking
-    // costs a file read; not checking cost whole sampling budgets, since the
+    // costs reading and parsing a file; not checking cost whole sampling budgets, since the
     // first run over this repository spent three of four samples on symbols
     // with no swappable line and established nothing.
     let mutable: Vec<String> = candidates
         .iter()
-        .filter(|symbol| {
-            let Some(node) = index.get_symbol(symbol) else {
-                return false;
-            };
-            let Some(file) = index.file_of_symbol(symbol) else {
-                return false;
-            };
-            let Ok(content) = std::fs::read_to_string(&file) else {
-                return false;
-            };
-            let short = node
-                .symbol_path
-                .rsplit([':', '#', '.'])
-                .next()
-                .unwrap_or(&node.symbol_path)
-                .to_string();
-            mutate::mutate_lines(&content, &short).is_some()
-        })
+        .filter(|symbol| mutate::plan(&index, symbol).is_some())
         .cloned()
         .collect();
 
@@ -2008,32 +1991,13 @@ fn mutate_and_run(
     let Some(node) = index.get_symbol(symbol) else {
         return Ok(None);
     };
-    let Some(file) = index.file_of_symbol(symbol) else {
-        return Ok(None);
-    };
-    let file_path = std::path::Path::new(&file);
-    let Ok(content) = std::fs::read_to_string(file_path) else {
-        return Ok(None);
-    };
-    // Located by the declaration in the source rather than by `source_range`,
-    // which brackets the declaration and not the body, and describes the file
-    // as it was scanned rather than as it is now. Reading it as a body range,
-    // back when it held (0, signature length), made the mutator edit from line
-    // 0 to line `len`, which on a short file is all of it, and produced a run
-    // blaming one symbol for breaking a test that a different symbol covered.
-    let short = node
-        .symbol_path
-        .rsplit([':', '#', '.'])
-        .next()
-        .unwrap_or(&node.symbol_path)
-        .to_string();
-    let Some((mutated, _description)) = mutate::mutate_lines(&content, &short) else {
+    let Some(mutation) = mutate::plan(index, symbol) else {
         return Ok(None);
     };
 
     // Restore before looking at the output, so a parse that panics still leaves
     // the tree as it was found.
-    let guard = mutate::Restore::write(file_path, &mutated)?;
+    let guard = mutate::Restore::write(&mutation.file, &mutation.mutated)?;
     let output = run_test_command(test_command, root);
     guard.restore()?;
     let output = output?;

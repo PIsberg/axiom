@@ -14,6 +14,7 @@
 //! This edits files in place and restores them. `Restore` does it from `Drop`,
 //! so a panic between writing and restoring still puts the tree back.
 
+use axiom_ast::AstIndex;
 use std::path::{Path, PathBuf};
 
 /// A source file to put back the way it was found.
@@ -79,162 +80,103 @@ const SWAPS: &[(&str, &str)] = &[
     ("False", "True"),
 ];
 
-/// Where a symbol's own lines are, found in the file rather than taken from
-/// `AstNode::source_range`.
-///
-/// `source_range` brackets the declaration, not the body, so it cannot say
-/// where a symbol ends; and it is a position in the file as it was when it was
-/// scanned, which is not necessarily the file being mutated now. Reading it as
-/// a body range is what produced the bug this module exists because of: it
-/// used to hold `(0, content.len())`, the length of a signature, so the mutator
-/// edited from line 0 to line `signature.len()`, which on a short file is the
-/// whole thing. A mutation attributed to `unrelated` actually broke `is_open`,
-/// and the run reported a dependency hole that did not exist. Attribution is
-/// the entire value of this tool, so it locates the symbol itself.
-///
-/// The declaration line is matched by shape, then the body is taken by brace
-/// balance, or by indentation where the declaration opens no brace, which is
-/// how Python and expression-bodied Kotlin and Scala look.
-fn symbol_lines(lines: &[&str], short_name: &str) -> Option<(usize, usize)> {
-    if short_name.is_empty() {
-        return None;
-    }
-
-    let decl_keywords = [
-        format!("fn {short_name}"),
-        format!("def {short_name}"),
-        format!("func {short_name}"),
-        format!("fun {short_name}"),
-        format!("function {short_name}"),
-        format!("class {short_name}"),
-        format!("struct {short_name}"),
-        format!("object {short_name}"),
-        format!("trait {short_name}"),
-        format!("interface {short_name}"),
-        format!("enum {short_name}"),
-    ];
-    let start = lines.iter().position(|l| {
-        let t = l.trim_start();
-        if t.starts_with("//") || t.starts_with('#') || t.starts_with('*') {
-            return false;
-        }
-        if decl_keywords.iter().any(|kw| t.contains(kw)) {
-            return true;
-        }
-        // Method or constructor declaration fallback (e.g. Java "public int name(" or "ClassName(")
-        if t.contains(&format!("{short_name}(")) || t.contains(&format!("{short_name}<")) {
-            let is_call_site = t.starts_with("let ")
-                || t.starts_with("return ")
-                || t.starts_with("if ")
-                || t.starts_with("while ")
-                || t.starts_with("match ")
-                || t.starts_with("for ")
-                || t.starts_with("assert")
-                || t.contains(&format!(".{short_name}("));
-            return !is_call_site;
-        }
-        false
-    })?;
-
-    let decl = lines[start];
-    let indent = decl.len() - decl.trim_start().len();
-    let opens = decl.matches('{').count();
-    let closes = decl.matches('}').count();
-
-    if opens > closes {
-        let mut depth = opens - closes;
-        for (offset, line) in lines.iter().enumerate().skip(start + 1) {
-            depth += line.matches('{').count();
-            depth = depth.saturating_sub(line.matches('}').count());
-            if depth == 0 {
-                return Some((start, offset + 1));
-            }
-        }
-        return Some((start, lines.len()));
-    }
-
-    // No brace opened here: the body is whatever follows at a deeper
-    // indentation, which covers Python and `fun f() = expr`.
-    let mut end = start + 1;
-    while end < lines.len() {
-        let line = lines[end];
-        if !line.trim().is_empty() {
-            let this_indent = line.len() - line.trim_start().len();
-            if this_indent <= indent {
-                break;
-            }
-        }
-        end += 1;
-    }
-    Some((start, end.max(start + 1)))
+/// A symbol, broken: what its file would read.
+pub struct Mutation {
+    pub file: PathBuf,
+    pub mutated: String,
 }
 
-/// Apply the first swap that matches, within the symbol's own lines.
+/// The first swap that can be made in the symbol's own lines, or `None` when
+/// there is none, or when it cannot be told which lines are its own.
 ///
-/// Restricted to the symbol's own body so the failure can be attributed to it.
-/// Editing anywhere else in the file would mean the tests that broke might have
-/// broken because of a different symbol entirely, which is exactly the false
-/// accusation that `source_range` produced.
-pub fn mutate_lines(content: &str, short_name: &str) -> Option<(String, String)> {
-    let lines: Vec<&str> = content.lines().collect();
-    let (start, end) = symbol_lines(&lines, short_name)?;
+/// Only there, because the tests that fail are then put down to this symbol,
+/// and being right about that is the entire value of the tool. The lines come from
+/// the parser that indexed the symbol, reading the file as it is now. They were
+/// once taken from `source_range`, and then from the first declaration in the
+/// file with the same short name, and both broke one symbol and blamed another.
+pub fn plan(index: &AstIndex, symbol: &str) -> Option<Mutation> {
+    let file = PathBuf::from(index.file_of_symbol(symbol)?);
+    let content = std::fs::read_to_string(&file).ok()?;
+    let (start, end) = index.locate_source(symbol, &content).ok()?;
+    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
 
-    for (from, to) in SWAPS {
-        for i in start..end {
-            let line = lines[i];
-            // Comment lines change nothing when edited, so a mutation there is
-            // an equivalent mutant by construction and wastes a whole test run.
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') {
-                continue;
-            }
-            if !line.contains(from) {
-                continue;
-            }
-            let mut out = lines.clone();
-            let replaced = line.replacen(from, to, 1);
-            out[i] = &replaced;
-            let joined = out.join("\n");
-            let description = format!("line {}: {from:?} -> {to:?}", i + 1);
-            return Some((joined + "\n", description));
-        }
-    }
-    None
+    // Comment lines change nothing when edited, so a mutation there is an
+    // equivalent mutant by construction and wastes a whole test run.
+    let code: Vec<usize> = (start..end)
+        .filter(|i| {
+            let line = lines[*i].trim_start();
+            !["//", "#", "*"].iter().any(|mark| line.starts_with(mark))
+        })
+        .collect();
+    let (at, broken) = SWAPS.iter().find_map(|(from, to)| {
+        let at = *code.iter().find(|i| lines[**i].contains(from))?;
+        Some((at, lines[at].replacen(from, to, 1)))
+    })?;
+    lines[at] = broken;
+    Some(Mutation {
+        file,
+        mutated: lines.join("\n") + "\n",
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::mutate_lines;
+    use super::plan;
+    use axiom_ast::AstIndex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// What breaking `symbol` makes of a file with this text.
+    fn mutate(name: &str, text: &str, symbol: &str) -> Option<String> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "axiom-mutate-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("directory");
+        std::fs::write(dir.join(name), text).expect("source");
+        let index = AstIndex::new();
+        index.scan_directory(&dir).expect("scan");
+        assert!(
+            index.get_symbol(symbol).is_some(),
+            "{symbol} is not indexed"
+        );
+        let planned = plan(&index, symbol).map(|m| m.mutated);
+        let _ = std::fs::remove_dir_all(&dir);
+        planned
+    }
 
     const SOURCE: &str = "pub fn is_open(depth: i32) -> bool {\n    depth > 0\n}\n\npub fn unrelated() -> i32 {\n    7\n}\n";
 
-    /// The bug this module exists because of.
-    ///
     /// `unrelated` has nothing to swap in its own body, so the honest answer is
-    /// that it cannot be mutated. Locating it by `source_range` back when that
-    /// field held `(0, signature length)` edited from line 0 to line 27
-    /// instead, hit `depth > 0` inside `is_open`, and produced a run blaming
-    /// `unrelated` for breaking a test it does not touch.
+    /// that it cannot be mutated. Located by `source_range`, back when that held
+    /// `(0, signature length)`, it had `is_open` broken in its name.
     #[test]
     fn a_mutation_never_escapes_the_symbol_it_is_attributed_to() {
-        let mutated = mutate_lines(SOURCE, "unrelated");
-        assert!(
-            mutated.is_none(),
-            "there is nothing swappable inside unrelated, so no mutation may be \
-             claimed for it: {mutated:?}"
-        );
+        assert_eq!(mutate("lib.rs", SOURCE, "unrelated"), None);
     }
 
     #[test]
     fn a_symbol_with_a_swappable_line_is_mutated_in_place() {
-        let (mutated, description) = mutate_lines(SOURCE, "is_open").expect("is_open has one");
+        let mutated = mutate("lib.rs", SOURCE, "is_open").expect("is_open has one");
+        assert_eq!(mutated, SOURCE.replace("depth > 0", "depth < 0"));
+    }
 
-        assert!(mutated.contains("depth < 0"), "{mutated}");
-        assert!(
-            mutated.contains("pub fn unrelated() -> i32 {") && mutated.contains("    7"),
-            "the other symbol must be untouched: {mutated}"
-        );
-        assert!(description.contains("line 2"), "{description}");
+    /// Going by the short name, breaking either of these broke the first.
+    #[test]
+    fn two_methods_of_one_name_are_told_apart() {
+        let source = "impl Door {\n    fn is_open(&self) -> bool {\n        self.angle > 0\n    }\n}\n\nimpl Shop {\n    fn is_open(&self) -> bool {\n        self.hour > 9\n    }\n}\n";
+        let door = mutate("lib.rs", source, "Door::is_open").expect("a mutation");
+        assert_eq!(door, source.replace("angle > 0", "angle < 0"));
+        let shop = mutate("lib.rs", source, "Shop::is_open").expect("a mutation");
+        assert_eq!(shop, source.replace("hour > 9", "hour < 9"));
+    }
+
+    /// One key for two declarations does not say which of them a test covers.
+    #[test]
+    fn a_symbol_declared_twice_is_not_mutated() {
+        let source = "#[cfg(unix)]\nfn is_open(n: i32) -> bool {\n    n > 0\n}\n#[cfg(windows)]\nfn is_open(n: i32) -> bool {\n    n > 1\n}\n";
+        assert_eq!(mutate("lib.rs", source, "is_open"), None);
     }
 
     /// Python and expression-bodied Kotlin and Scala open no brace, so the body
@@ -243,32 +185,26 @@ mod tests {
     fn a_body_with_no_brace_is_bounded_by_indentation() {
         let source =
             "def compute(items):\n    return len(items) > 0\n\ndef other():\n    return True\n";
-        let (mutated, _) = mutate_lines(source, "compute").expect("compute has one");
-
-        assert!(mutated.contains("return len(items) < 0"), "{mutated}");
-        assert!(
-            mutated.contains("return True"),
-            "the next function must be untouched: {mutated}"
-        );
+        let mutated = mutate("app.py", source, "compute").expect("compute has one");
+        assert_eq!(mutated, source.replace("> 0", "< 0"));
     }
 
     #[test]
     fn a_generic_symbol_is_found_and_call_site_is_ignored() {
         let source = "fn caller() {\n    let x = is_open(10);\n}\n\npub fn is_open<T: Ord>(val: T) -> bool {\n    val > 0\n}\n";
-        let (mutated, _) = mutate_lines(source, "is_open").expect("is_open has one");
-        assert!(mutated.contains("val < 0"), "{mutated}");
-        assert!(mutated.contains("let x = is_open(10);"), "{mutated}");
+        let mutated = mutate("lib.rs", source, "is_open").expect("is_open has one");
+        assert_eq!(mutated, source.replace("val > 0", "val < 0"));
     }
 
     #[test]
     fn reverse_comparisons_and_python_booleans_are_swapped() {
-        let rs_source = "pub fn check(x: i32) -> bool {\n    x <= 10 && false\n}\n";
-        let (mutated_rs, _) = mutate_lines(rs_source, "check").expect("check has one");
-        assert!(mutated_rs.contains("x >= 10"), "{mutated_rs}");
+        let source = "pub fn check(x: i32) -> bool {\n    x <= 10 && false\n}\n";
+        let mutated = mutate("lib.rs", source, "check").expect("check has one");
+        assert_eq!(mutated, source.replace("<=", ">="));
 
-        let py_source = "def is_ready():\n    return True\n";
-        let (mutated_py, _) = mutate_lines(py_source, "is_ready").expect("is_ready has one");
-        assert!(mutated_py.contains("return False"), "{mutated_py}");
+        let source = "def is_ready():\n    # True\n    return True\n";
+        let mutated = mutate("app.py", source, "is_ready").expect("is_ready has one");
+        assert_eq!(mutated, source.replace("return True", "return False"));
     }
 }
 
