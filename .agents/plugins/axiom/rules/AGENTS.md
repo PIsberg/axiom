@@ -20,6 +20,7 @@ When interacting with a codebase equipped with the Axiom engine, ALWAYS follow t
 
 5. **Atomic Multi-Agent Mutation (`axiom_apply_mutation`)**:
    - Apply Tree-CRDT atomic symbol updates to prevent textual diff conflicts in multi-agent swarms.
+   - Set `write_source` to change the file as well. `edit` replaces a symbol, adds one after it (`insert_after`) or deletes it. What other agents wrote there meanwhile is kept, or the answer is `CONFLICT` and the file is as it was.
 
 6. **Cryptographic Attestation (`axiom_attest_commit`)**:
    - Seal verified changes with prompt, symbol, and execution verification in the tamper-evident Merkle ledger.

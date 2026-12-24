@@ -196,3 +196,58 @@ fn an_arrow_function_keeps_the_body_below_its_parameters() {
     let got = located("a.ts", src, "target", src).unwrap();
     assert_eq!(got, "export const target = ({ a, b }) =>\n  a +\n  b;");
 }
+
+/// What is edited or deleted together with a symbol: its attributes and the
+/// comments that are about it, and nothing that belongs to the file or to the
+/// item before.
+#[test]
+fn a_symbol_leads_with_its_own_attributes_and_comments() {
+    let cases = [
+        (
+            "a.rs",
+            "fn before() {} // done\n\n// ---- section ----\n\n",
+            "/// Doc.\n#[inline]\n",
+            "fn target() {}\n",
+        ),
+        ("b.rs", "//! The file.\n", "/// Doc.\n", "fn target() {}\n"),
+        (
+            "c.rs",
+            "// A note.\n\n",
+            "/// Doc.\n\n#[inline]\n\n",
+            "fn target() {}\n",
+        ),
+        ("d.rs", "fn before() {}\n", "", "fn target() {}\n"),
+        (
+            "e.py",
+            "#!/usr/bin/env python\n",
+            "# About it.\n@cache\n",
+            "def target():\n    pass\n",
+        ),
+        (
+            "f.c",
+            "#ifdef X\nvoid before(void) {\n}\n#endif\n",
+            "/* Two\n\n   paragraphs. */\n",
+            "void target(void) {\n}\n",
+        ),
+        (
+            "G.java",
+            "class G {\n    int x;\n\n",
+            "    /**\n     * Doc.\n     */\n    @Override\n",
+            "    public int target() {\n        return 1;\n    }\n",
+        ),
+    ];
+    for (name, before, own, declaration) in cases {
+        let text = format!("{before}{own}{declaration}");
+        let dir = TempDir::new("leading");
+        std::fs::write(dir.path().join(name), &text).expect("write the fixture");
+        let index = AstIndex::new();
+        index.scan_directory(dir.path()).expect("scan");
+        let at = index.source_extent("target", &text).expect("located");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[at.leading..at.start].join("\n"),
+            own.strip_suffix('\n').unwrap_or_default(),
+            "{name}"
+        );
+    }
+}

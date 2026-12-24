@@ -121,7 +121,7 @@ recorded no position, which is what a node inserted by hand through
 `source_text` is the symbol as its file reads now, from the declaration line to
 the end of its body, found again in the file rather than taken from the index's
 line numbers. Attributes, annotations, decorators and doc comments above the
-declaration are not part of it. It is what `axiom_apply_mutation` expects back
+declaration are not part of it unless the request sets `with_attributes`. It is what `axiom_apply_mutation` expects back
 as `base_content` when it writes the file. When the symbol cannot be located,
 because it was renamed or deleted since the scan, is declared twice under one
 key, or has a body whose end the brackets do not show, `source_text_unavailable`
@@ -390,8 +390,15 @@ take leaves the change staged; one it took cannot be rolled back.
 #### Writing the source file
 
 By default a mutation changes axiom's own records, the index and the op log,
-and no source file. With `write_source` it rewrites the symbol in its file too,
-and this is the mode for several agents working on the same code:
+and no source file. With `write_source` it changes the symbol in its file too,
+and this is the mode for several agents working on the same code. `edit` says
+what to do:
+
+| `edit` | Sends | Does |
+|---|---|---|
+| `replace` (default) | `base_content`, `content` | Writes the symbol's new text, merged with what changed there since |
+| `insert_after` | `content` | Adds a symbol below this one, which stays as it is |
+| `delete` | `base_content` | Takes the symbol out, with its attributes and doc comment |
 
 * **Request**: `{"symbol_path": "validate_token", "write_source": true, "base_content": "<source_text as you read it>", "content": "<the whole symbol as you want it>"}`
 * **Response**, written:
@@ -417,7 +424,7 @@ and this is the mode for several agents working on the same code:
   }
   ```
 
-`base_content` is required. The symbol is found again in the file as it reads
+`base_content` is required to replace a symbol. The symbol is found again in the file as it reads
 now and your change is merged with whatever changed there since you read it:
 edits to different lines are both kept, in the order the lines already had, and
 edits to the same lines, or an insertion touching another agent's edit, are
@@ -425,6 +432,28 @@ refused with the file untouched. Writing `content` as sent would put back every
 line another agent changed in between, which is the loss this exists to
 prevent. On `CONFLICT`, make your change to `current_content` and send it again
 with `current_content` as the new `base_content`.
+
+To change what is written above the declaration, set `with_attributes` on the
+query and on the write. Both texts then start at the attributes, decorators and
+doc comment. A comment set apart by a blank line is not taken for the symbol's
+own, except Rust's `///`.
+
+A deletion always takes those along, since left behind they would belong to the
+next symbol. So its `base_content` is what a query with `with_attributes`
+returns, and anything else is a `CONFLICT` whose `current_content` is what would
+go. It answers `DELETED`. Ask for the blast radius first: afterwards nothing is
+left to ask about.
+
+`insert_after` adds `content` as you indent it, and answers with the new symbol's
+key as `symbol_path`. Two agents adding different symbols in the same place both
+get theirs in. A symbol the file already declares is refused, so a request sent
+twice adds it once.
+
+No edit may change what the rest of the file declares. Text whose brackets do
+not close each other, whose comment runs on, or that takes a neighbour out of its
+class is refused with the file untouched. A replacement under a new name is a
+rename, and the answer lists what it declares in `now_declares`; the callers are
+yours to change.
 
 Writes to source files are serialised per workspace, so a second writer always
 merges against the first one's result. Every outcome, `CONFLICT` included, is

@@ -1,4 +1,5 @@
 use crate::resolve::Unresolved;
+use crate::source_write::SourceEdit;
 use anyhow::Result;
 use axiom_ast::{AstIndex, SearchMode};
 pub use axiom_crdt;
@@ -66,8 +67,9 @@ axiom_run_tests, then axiom_attest_commit. Report a check axiom could not run \
 with axiom_record_verification. A record is only issued for a check that \
 happened and passed, and says whether axiom ran it or an agent reported it.
 
-axiom_apply_mutation records a Tree-CRDT change, and axiom_search_regex searches \
-source text.";
+axiom_apply_mutation records a Tree-CRDT change. With write_source it changes, adds \
+or deletes a symbol in its file, and keeps what other agents wrote there meanwhile. \
+axiom_search_regex searches source text.";
 
 /// The identity a caller asked to be recorded as, or an error naming the field.
 ///
@@ -234,7 +236,7 @@ fn is_array_format(path: &std::path::Path) -> bool {
 /// loaders skip, and which is closed off here first: appended to, it would take
 /// this record with it. Callers hold the index lock across the read-check-append, so
 /// two agents do not interleave.
-fn append_record<T: Serialize + DeserializeOwned>(
+pub(crate) fn append_record<T: Serialize + DeserializeOwned>(
     path: &std::path::Path,
     record: &T,
 ) -> std::io::Result<()> {
@@ -469,7 +471,7 @@ fn optional_count(args: &Value, name: &str, default: usize) -> Result<usize, Str
 ///
 /// `"true"` is a string, and `as_bool()` reads it as absent, so a caller who
 /// quoted the value was silently given the default and the opposite behaviour.
-fn optional_flag(args: &Value, name: &str, default: bool) -> Result<bool, String> {
+pub(crate) fn optional_flag(args: &Value, name: &str, default: bool) -> Result<bool, String> {
     match args.get(name) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(b)) => Ok(*b),
@@ -678,28 +680,34 @@ impl AxiomMcpServer {
         self.axiom_dir.join("fix_cache.json")
     }
 
+    /// Where this server's files are.
+    pub(crate) fn axiom_dir(&self) -> &std::path::Path {
+        &self.axiom_dir
+    }
+
     /// Add a symbol's source, as its file reads now, to a query answer.
     ///
-    /// This is the `base_content` a write with `write_source` needs, so it is
-    /// cut by the same `locate_source` the write uses. A symbol that cannot be
-    /// located gets the reason instead, which is also why a write would refuse.
-    fn attach_source_text(&self, answer: &mut Value, symbol: &str) {
-        match self.source_now(symbol) {
+    /// This is the `base_content` a source write needs, so it is cut by the same
+    /// `source_extent` the write uses. A symbol that cannot be located gets the
+    /// reason instead, which is also why a write would refuse.
+    fn attach_source_text(&self, answer: &mut Value, symbol: &str, with_attributes: bool) {
+        let source = self.locate_now(symbol).map(|(text, at)| {
+            let from = if with_attributes {
+                at.leading
+            } else {
+                at.start
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            lines[from..at.end].join("\n")
+        });
+        match source {
             Ok(source) => answer["source_text"] = json!(source),
             Err(why) => answer["source_text_unavailable"] = json!(why),
         }
     }
 
-    /// A symbol's source, as its file reads now.
-    fn source_now(&self, symbol: &str) -> Result<String, String> {
-        let (_, source) = self.source_and_what_is_above(symbol)?;
-        Ok(source)
-    }
-
-    /// What is written above a symbol's declaration, and its source. The first
-    /// holds its attributes, annotations and decorators, which decide whether
-    /// and how the second is compiled.
-    fn source_and_what_is_above(&self, symbol: &str) -> Result<(String, String), String> {
+    /// A symbol's file as it reads now, and where the symbol is in it.
+    fn locate_now(&self, symbol: &str) -> Result<(String, axiom_ast::SourceExtent), String> {
         let file = self
             .ast_index
             .file_of_symbol(symbol)
@@ -708,6 +716,14 @@ impl AxiomMcpServer {
             .map_err(|e| format!("could not read {file}: {e}"))?
             .replace("\r\n", "\n");
         let at = self.ast_index.source_extent(symbol, &text)?;
+        Ok((text, at))
+    }
+
+    /// What is written above a symbol's declaration, and its source. The first
+    /// holds its attributes, annotations and decorators, which decide whether
+    /// and how the second is compiled.
+    fn source_and_what_is_above(&self, symbol: &str) -> Result<(String, String), String> {
+        let (text, at) = self.locate_now(symbol)?;
         let lines: Vec<&str> = text.lines().collect();
         // Whatever touches the declaration counts too, read as an attribute or
         // not: an `#if` or a spelling the walk does not know is no less a change.
@@ -757,154 +773,6 @@ impl AxiomMcpServer {
             ));
         }
         Ok(())
-    }
-
-    /// Write one symbol's new text into its file, merged with whatever changed
-    /// there since the caller read it.
-    ///
-    /// `base` is the symbol's text as the caller read it, `content` the text it
-    /// wants. The symbol is found again in the file as it reads now, and the
-    /// caller's change is merged with every change made there since: applied
-    /// when the two touch different lines, refused with both versions when they
-    /// touch the same ones. Writing `content` as sent would discard whatever
-    /// another agent wrote in between, silently, which is the one outcome this
-    /// exists to prevent.
-    ///
-    /// Writes to source are serialised through one lock per workspace, held
-    /// from the read through the op-log append, so a second writer always reads
-    /// the first one's result and the op log orders the writes as the file did.
-    fn write_symbol_source(
-        &self,
-        symbol: &str,
-        base: &str,
-        content: &str,
-        node_id: Option<&str>,
-        agent: &str,
-    ) -> Value {
-        let node = match self.resolve_symbol(symbol) {
-            Ok(node) => node,
-            Err(refused) => return refused.answer(),
-        };
-        let canonical = node.symbol_path.clone();
-        let Some(file) = self.ast_index.file_of_symbol(&canonical) else {
-            return json!({ "error": format!("{canonical} was not indexed from a file, so there is nothing to write") });
-        };
-
-        let _lock = match axiom_ast::IndexLock::acquire(&self.axiom_dir.join("source_writes")) {
-            Ok(lock) => lock,
-            Err(e) => {
-                return json!({ "error": format!("could not lock the workspace for a source write: {e}") });
-            }
-        };
-
-        let raw = match std::fs::read_to_string(&file) {
-            Ok(text) => text,
-            Err(e) => return json!({ "error": format!("could not read {file}: {e}") }),
-        };
-        // A file is written back with the line endings it had. One that mixes
-        // them cannot be, without rewriting lines nobody touched.
-        let crlf = raw.contains("\r\n");
-        let text = raw.replace("\r\n", "\n");
-        if crlf && raw.matches("\r\n").count() != raw.matches('\n').count() {
-            return json!({ "error": format!("{file} mixes CRLF and LF line endings; writing it would change lines outside {canonical}") });
-        }
-
-        let (start, end) = match self.ast_index.locate_source(&canonical, &text) {
-            Ok(range) => range,
-            Err(why) => return json!({ "error": why }),
-        };
-        let lines: Vec<&str> = text.lines().collect();
-        let current = lines[start..end].join("\n");
-        let norm = |s: &str| s.replace("\r\n", "\n").trim_end_matches('\n').to_string();
-        let (base, content) = (norm(base), norm(content));
-
-        let (merged, has_conflicts) = axiom_crdt::merge_statements_3way(&base, &current, &content);
-        if has_conflicts {
-            let mut answer = json!({
-                "error": format!("CONFLICT: {canonical} changed since you read it, on the lines you are changing. {file} was not written."),
-                "status": "CONFLICT",
-                "symbol_path": canonical,
-                "file": file,
-                "current_content": current,
-                "conflict_preview": merged,
-                "how_to_resolve": "In conflict_preview, LOCAL is the file as it reads now and REMOTE is your content. Make your change to current_content and send it again with base_content set to current_content."
-            });
-            self.log_source_write(&mut answer, &canonical, agent, "conflict");
-            return answer;
-        }
-        let merged_since_read = base != current;
-
-        // Before the write, because a log that cannot be read is a reason not to.
-        if let Err(e) = self.replay_op_log() {
-            return json!({ "error": format!("{file} was not written: {e}") });
-        }
-
-        if merged != current {
-            let mut out: Vec<&str> = lines[..start].to_vec();
-            out.extend(merged.lines());
-            out.extend(&lines[end..]);
-            let mut written = out.join("\n");
-            if text.ends_with('\n') {
-                written.push('\n');
-            }
-            if crlf {
-                written = written.replace('\n', "\r\n");
-            }
-            if let Err(e) =
-                axiom_ast::write_atomically(std::path::Path::new(&file), written.as_bytes())
-            {
-                return json!({ "error": format!("could not write {file}: {e}") });
-            }
-        }
-
-        let op = self.tree_crdt.insert_node(
-            "root",
-            node_id.unwrap_or(&canonical),
-            &canonical,
-            &node.kind,
-            &merged,
-        );
-        if let Err(e) = append_crdt_op(&self.op_log_path(), &op) {
-            return json!({
-                "error": format!("{file} was written, but the mutation could not be recorded in the op log: {e}"),
-                "status": "WRITTEN",
-                "file": file
-            });
-        }
-
-        let declaration = merged.lines().next().unwrap_or_default().trim().to_string();
-        self.ast_index.index_node_at(
-            &canonical,
-            &node.kind,
-            &declaration,
-            &merged,
-            node.dependencies.clone(),
-            Some((start, start)),
-        );
-        // What was staged on the symbol was staged on text that is gone.
-        self.staged_mutations.write().unwrap().remove(&canonical);
-        let mut answer = json!({
-            "status": "WRITTEN",
-            "symbol_path": canonical,
-            "file": file,
-            "lines": [start + 1, start + merged.lines().count().max(1)],
-            "merged_with_changes_since_read": merged_since_read,
-            "crdt_op": op,
-            "new_merkle_root": self.tree_crdt.compute_tree_merkle_root()
-        });
-        if let Err(e) = self
-            .ast_index
-            .persist_symbol(&self.index_path(), &canonical)
-        {
-            answer["index_not_saved"] = json!(e.to_string());
-        }
-        let outcome = if merged_since_read {
-            "merged"
-        } else {
-            "written"
-        };
-        self.log_source_write(&mut answer, &canonical, agent, outcome);
-        answer
     }
 
     /// Catch up with what other agents recorded, so the next operation's Lamport
@@ -962,35 +830,6 @@ impl AxiomMcpServer {
     fn unstage_if_recorded(&self, symbol: &str, answer: &Value) {
         if answer.get("crdt_op").is_some() {
             self.staged_mutations.write().unwrap().remove(symbol);
-        }
-    }
-
-    /// Where every source write and every refusal is recorded, one JSON line
-    /// each, for `axiom dashboard` to show where agents collided.
-    pub fn source_writes_path(&self) -> PathBuf {
-        self.axiom_dir.join("source_writes.jsonl")
-    }
-
-    /// Record one outcome of `write_symbol_source`. Called under the source
-    /// lock, so the log's order is the order the writes happened in.
-    ///
-    /// A refused write leaves no trace in the file, the index or the op log, so
-    /// without this a conflict is known to the one agent that received it and
-    /// to nobody else. The write has already happened or been refused by the
-    /// time this runs, so a failure to log is reported beside the answer
-    /// rather than turned into one.
-    fn log_source_write(&self, answer: &mut Value, symbol: &str, agent: &str, outcome: &str) {
-        let record = SourceWrite {
-            at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            agent: agent.to_string(),
-            symbol: symbol.to_string(),
-            outcome: outcome.to_string(),
-        };
-        if let Err(e) = append_record(&self.source_writes_path(), &record) {
-            answer["write_not_logged"] = json!(e.to_string());
         }
     }
 
@@ -1313,7 +1152,8 @@ impl AxiomMcpServer {
                                 "type": "object",
                                 "properties": {
                                     "symbol_path": { "type": "string", "description": "Symbol path e.g. auth::service::validate_token" },
-                                    "token_budget": { "type": "integer", "description": "Optional token budget for adaptive context slicing (default 500)" }
+                                    "token_budget": { "type": "integer", "description": "Optional token budget for adaptive context slicing (default 500)" },
+                                    "with_attributes": { "type": "boolean", "description": "If true, source_text starts at the attributes, decorators and doc comment above the declaration, not at the declaration" }
                                 },
                                 "required": ["symbol_path"]
                             }
@@ -1360,14 +1200,16 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_apply_mutation",
-                            "description": "Apply a Tree-CRDT mutation to one symbol and persist it, or stage/commit/rollback speculative in-memory mutations. Only that symbol is written, so a concurrent agent sharing the workspace does not lose its work. With write_source, the symbol's source file is rewritten too: your change is merged with whatever other agents changed in that symbol since you read it, and refused as CONFLICT, file untouched, when both changed the same lines.",
+                            "description": "Apply a Tree-CRDT mutation to one symbol and persist it, or stage/commit/rollback speculative in-memory mutations. Only that symbol is written, so a concurrent agent sharing the workspace does not lose its work. With write_source, the symbol's source file is changed too, and edit says how: replace writes the symbol's new text, merged with whatever other agents changed in it since you read it; insert_after adds a new symbol below it; delete takes it out. Two changes to the same lines are refused as CONFLICT, and so is text that would change what the rest of the file declares, with the file untouched.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
                                     "node_id": { "type": "string", "description": "Tree-CRDT node identifier" },
                                     "symbol_path": { "type": "string", "description": "Symbol path being modified" },
-                                    "content": { "type": "string", "description": "New source content of the symbol" },
-                                    "write_source": { "type": "boolean", "description": "If true, write content into the symbol's source file, from its declaration line to the end of its body, merged with changes made there since base_content was read. Requires base_content." },
+                                    "content": { "type": "string", "description": "New source content of the symbol. With edit insert_after: the text to add, indented as it should be in the file." },
+                                    "write_source": { "type": "boolean", "description": "If true, make the change in the symbol's source file, as edit says." },
+                                    "edit": { "type": "string", "enum": SourceEdit::KINDS, "default": SourceEdit::KINDS[0], "description": "With write_source. replace: content is the symbol's new text, from its declaration line to the end of its body, and is merged with changes made there since base_content was read. insert_after: content is added below the symbol, which stays as it is; no base_content. delete: the symbol goes, with its attributes and doc comment; base_content is what you read with with_attributes set, and no content." },
+                                    "with_attributes": { "type": "boolean", "description": "With write_source and edit replace: base_content and content start at the attributes, decorators and doc comment above the declaration, as axiom_query_symbol returns them when with_attributes is set there too." },
                                     "base_content": { "type": "string", "description": "With write_source: the symbol's text as you read it, the source_text returned by axiom_query_symbol. On CONFLICT, resend with the current_content the refusal returned." },
                                     "agent_identity": { "type": "string", "description": "With write_source: who is writing, recorded in .axiom/source_writes.jsonl beside the outcome so axiom dashboard can show which agents collided. Omit to be recorded as unattributed." },
                                     "speculative": { "type": "boolean", "description": "If true, stage mutation in memory without persisting to disk or CRDT log" },
@@ -1845,6 +1687,11 @@ impl AxiomMcpServer {
                     },
                 };
 
+                let with_attributes = match optional_flag(&args, "with_attributes", false) {
+                    Ok(with) => with,
+                    Err(e) => return Ok(json!({ "error": e })),
+                };
+
                 let node = match self.resolve_symbol(raw_symbol) {
                     Ok(node) => node,
                     Err(refused) => {
@@ -1872,7 +1719,7 @@ impl AxiomMcpServer {
                 if let Some(slice) = self.ast_index.get_symbol_slice(&canonical, token_budget) {
                     val["context_slice"] = json!(slice);
                 }
-                self.attach_source_text(&mut val, &canonical);
+                self.attach_source_text(&mut val, &canonical, with_attributes);
                 Ok(val)
             }
 
@@ -2190,25 +2037,23 @@ impl AxiomMcpServer {
                             "error": "write_source writes the file now; it cannot be combined with speculative, commit_staged or rollback_staged"
                         }));
                     }
-                    let content = match args.get("content").and_then(|v| v.as_str()) {
-                        Some(c) => c,
-                        None => {
-                            return Ok(
-                                json!({ "error": "content is required with write_source: it is the symbol's new text" }),
-                            );
-                        }
-                    };
-                    let Some(base) = args.get("base_content").and_then(|v| v.as_str()) else {
-                        return Ok(json!({
-                            "error": "base_content is required with write_source: it is the symbol's text as you read it, the source_text axiom_query_symbol returns. Without it, a change another agent made since cannot be told apart from one you are making, and writing over it would lose it."
-                        }));
+                    let edit = match SourceEdit::from_args(&args) {
+                        Ok(edit) => edit,
+                        Err(e) => return Ok(json!({ "error": e })),
                     };
                     let node_id = args.get("node_id").and_then(|v| v.as_str());
                     let agent = match agent_identity_of(&args) {
                         Ok(a) => a,
                         Err(e) => return Ok(json!({ "error": e })),
                     };
-                    return Ok(self.write_symbol_source(symbol, base, content, node_id, &agent));
+                    return Ok(self.write_source(symbol, &edit, node_id, &agent));
+                }
+                for only in ["edit", "with_attributes"] {
+                    if args.get(only).is_some_and(|v| !v.is_null()) {
+                        return Ok(json!({
+                            "error": format!("{only} is about the symbol's source file, so it needs write_source set to true")
+                        }));
+                    }
                 }
 
                 // One key for the symbol whichever name was sent, or a mutation

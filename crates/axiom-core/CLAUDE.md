@@ -116,12 +116,16 @@ symbol a hash it never had, and `AstIndex::set_content` changes content without 
 
 `axiom_apply_mutation` changed only the index and the op log until `write_source`, so two agents
 on one symbol had nothing to merge: the second overwrote the first in the index and the code saw
-neither. `write_symbol_source` now takes the caller's `base_content` (the `source_text` a query
-returned) and its `content`, finds the symbol in the file as it reads now through
-`AstIndex::locate_source`, and runs `merge_statements_3way(base, current, content)`. A clean
+neither. `write_source` in `src/source_write.rs` now takes the caller's `base_content` (the `source_text`
+a query returned) and its `content`, finds the symbol in the file as it reads now through
+`AstIndex::source_extent`, and runs `merge_statements_3way(base, current, content)`. A clean
 merge is written; a conflict is returned with `current_content` and the file untouched.
 
-Three things hold it together, and each has a test that goes red without it:
+`edit` makes it add a symbol or delete one, which agents did in an editor before, past the merge and
+the lock (#106). A deletion merges nothing: whatever changed there is in the lines that go, so its base has
+to be all of the current text, attributes included.
+
+Four things hold it together, and each has a test that goes red without it:
 
 - **The workspace lock** (`.axiom/source_writes.lock`), held from the read through the op-log
   append. Without it, `edited` in `concurrent_agents_check.py` lost 4 or 5 of 8 edits in every
@@ -131,6 +135,10 @@ Three things hold it together, and each has a test that goes red without it:
 - **A merge that refuses what it cannot order.** Writing `content` as sent, the obvious shortcut,
   fails three of the tests in `tests/mutation_writes_source.rs`; the merge's own cases are in
   `axiom-crdt/tests/merge_refuses_what_it_cannot_order.rs`.
+
+- **The rest of the file stays what it was.** `AstIndex::replace_lines` reads the result with the parser
+  before it is written, and refuses it when the code around the new lines reads differently, their
+  brackets do not close each other, a symbol outside them is gone, or one is declared twice.
 
 Every outcome, a refusal included, is appended to `.axiom/source_writes.jsonl` under the same
 lock, with the caller's `agent_identity` run through `agent_identity_of`: it is caller-set and

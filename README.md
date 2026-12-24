@@ -331,7 +331,7 @@ For Claude Code, Cursor and custom agents:
 | `axiom_query_symbol` | Symbol metadata: kind, signature, docstring, hash, line range, direct dependencies, and `source_text`, the symbol as its file reads now. On a miss it also returns `total_symbols_in_index`, which tells a real index from an empty one |
 | `axiom_get_blast_radius` | The tests that can reach a symbol, with deeper layers surveyed and reported separately |
 | `axiom_eval_patch` | Compiles and runs a snippet in the symbol's own language and reports the real outcome |
-| `axiom_apply_mutation` | Records a mutation to the shared, commutative operation log. With `write_source` it also writes the symbol's file, merging with other agents' edits to that symbol and refusing as `CONFLICT` when both changed the same lines |
+| `axiom_apply_mutation` | Records a mutation to the shared, commutative operation log. With `write_source` it also changes the symbol's file: `edit` replaces a symbol, adds one after it or deletes it. Other agents' edits are kept, and two changes to the same lines are refused as `CONFLICT` |
 | `axiom_run_tests` | Runs the project's own test command and records the outcome as an `executed` verification, or `NO_TESTS_RAN` when it ran none |
 | `axiom_record_verification` | Records a check an agent ran elsewhere, as a `reported` verification |
 | `axiom_attest_commit` | Writes a sealed, chained provenance record against a check that passed |

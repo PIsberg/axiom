@@ -23,6 +23,7 @@ thread_local! {
 }
 
 mod drift;
+mod edit;
 /// Ingesting a precise SCIP index in place of the heuristic parsers.
 pub mod scip_ingest;
 mod sources;
@@ -31,6 +32,7 @@ mod trigram;
 
 pub use drift::Drift;
 use drift::{Source, Sources, Stamp, digest, portable_root, real_path, root_in, stamp};
+pub use edit::Edited;
 use sources::{Listing, SourceFile, files_named, inside, source_files};
 pub use trigram::ZoektIndex;
 
@@ -1142,17 +1144,8 @@ impl AstIndex {
                 format!("{symbol_path} is not in the index, or names more than one symbol")
             })?
             .symbol_path;
-        let file = self
-            .symbol_to_file
-            .read()
-            .unwrap()
-            .get(&canonical)
-            .cloned()
-            .ok_or_else(|| format!("{canonical} was not indexed from a file"))?;
-        let ext = Path::new(&file)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
+        let (file, ext) = self.file_and_language(&canonical)?;
+        let ext = ext.as_str();
 
         let now = AstIndex::new();
         now.parse_file_content(&file, ext, content, &mut 0);
@@ -1197,11 +1190,50 @@ impl AstIndex {
         while end > start + 1 && raw.get(end - 1).is_some_and(|l| l.trim().is_empty()) {
             end -= 1;
         }
+        let above = Self::above_start(&structure, start);
         Ok(SourceExtent {
-            above: Self::above_start(&structure, start),
+            above,
+            leading: Self::leading_start(&raw, &structure, above, start),
             start,
             end,
         })
+    }
+
+    /// Where a symbol's own attributes and comments begin, in what is written
+    /// between `above` and its declaration on line `start`. The rest of that
+    /// belongs to the file, to the section or to the item before.
+    fn leading_start(raw: &[&str], structure: &[&str], above: usize, start: usize) -> usize {
+        // An `#if` around the item before is closed here, and a file starts with
+        // its shebang and its own documentation.
+        let not_its_own = |i: &usize| {
+            let directive = structure[*i].trim_start().strip_prefix('#');
+            directive.is_some_and(|d| {
+                let d = d.trim_start();
+                ["if", "el", "endif"].iter().any(|word| d.starts_with(word))
+            }) || ["#!", "//!"]
+                .iter()
+                .any(|mark| raw[*i].trim_start().starts_with(mark))
+        };
+        let floor = (above..start)
+            .rev()
+            .find(not_its_own)
+            .map_or(above, |i| i + 1);
+
+        // An attribute counts across a blank line, and so does Rust's doc
+        // comment, which is one. Any other comment has to touch.
+        let mut leading = (floor..start)
+            .find(|i| !structure[*i].trim().is_empty() || raw[*i].trim_start().starts_with("///"))
+            .unwrap_or(start);
+        while leading > floor && !raw[leading - 1].trim().is_empty() {
+            leading -= 1;
+            // A comment that ends on this line can have blank ones in it.
+            if raw[leading].contains("*/") {
+                while leading > floor && !raw[leading].contains("/*") {
+                    leading -= 1;
+                }
+            }
+        }
+        leading
     }
 
     /// Where what is written above the declaration on line `start` begins: its
@@ -4563,6 +4595,9 @@ pub struct SourceExtent {
     /// The first line of its attributes and of the comments and blank lines
     /// around them, or `start` when it has none.
     pub above: usize,
+    /// The first line that belongs to it: of its attributes, its doc comment or
+    /// a comment that touches those, or `start` when it has none.
+    pub leading: usize,
     /// The line its declaration starts on.
     pub start: usize,
     pub end: usize,

@@ -425,3 +425,272 @@ fn an_agent_name_that_could_forge_a_log_line_is_refused() {
     );
     assert!(logged(&ws).is_empty());
 }
+
+/// Call `axiom_apply_mutation` with `write_source` and these arguments.
+fn edit(server: &AxiomMcpServer, symbol: &str, mut args: Value) -> (Value, bool) {
+    args["symbol_path"] = json!(symbol);
+    args["write_source"] = json!(true);
+    call(server, "axiom_apply_mutation", args)
+}
+
+fn whole(server: &AxiomMcpServer, symbol: &str) -> String {
+    let (reply, is_error) = call(
+        server,
+        "axiom_query_symbol",
+        json!({ "symbol_path": symbol, "with_attributes": true }),
+    );
+    assert!(!is_error, "{reply}");
+    reply["source_text"].as_str().expect("source_text").into()
+}
+
+const DOOR: &str = "impl Door {\n    /// Whether it opens.\n    #[inline]\n    fn is_open(&self) -> bool {\n        self.angle > 0\n    }\n\n    fn shut(&mut self) {\n        self.angle = 0;\n    }\n}\n\nfn after() {}\n";
+
+/// The attributes and the doc comment could only be changed in an editor,
+/// past the merge that keeps two agents from losing each other's work.
+#[test]
+fn what_is_above_a_symbol_can_be_read_and_written_with_it() {
+    let ws = Workspace::with("lib.rs", DOOR);
+    let (docs, attribute) = (ws.agent(), ws.agent());
+    let base = whole(&docs, "is_open");
+    assert!(base.starts_with("    /// Whether it opens.\n    #[inline]\n    fn is_open"));
+
+    for (agent, from, to) in [
+        (&docs, "it opens", "it is ajar"),
+        (&attribute, "#[inline]", "#[inline]\n    #[must_use]"),
+    ] {
+        let (reply, is_error) = edit(
+            agent,
+            "is_open",
+            json!({ "with_attributes": true, "base_content": base, "content": base.replace(from, to) }),
+        );
+        assert!(!is_error, "{reply}");
+    }
+    let expected = DOOR
+        .replace("it opens", "it is ajar")
+        .replace("#[inline]", "#[inline]\n    #[must_use]");
+    assert_eq!(ws.read("lib.rs"), expected);
+
+    // The declaration is still the declaration.
+    let (reply, _) = call(
+        &docs,
+        "axiom_query_symbol",
+        json!({ "symbol_path": "is_open" }),
+    );
+    assert_eq!(reply["signature"], "fn is_open(&self) -> bool {", "{reply}");
+}
+
+#[test]
+fn a_symbol_is_added_after_another() {
+    let ws = Workspace::with("lib.rs", DOOR);
+    let (first, second) = (ws.agent(), ws.agent());
+    let lock =
+        "    /// Turns the key.\n    fn lock(&mut self) {\n        self.locked = true;\n    }";
+    let (reply, is_error) = edit(
+        &first,
+        "is_open",
+        json!({ "edit": "insert_after", "content": lock }),
+    );
+    assert!(!is_error, "{reply}");
+    assert_eq!(reply["symbol_path"], "src/lib.rs::Door::lock", "{reply}");
+    assert!(source_text(&second, "lock").contains("self.locked = true"));
+
+    // The last in its block, and a second agent at the same place.
+    for (agent, name) in [(&first, "bar"), (&second, "chain")] {
+        let (reply, is_error) = edit(
+            agent,
+            "shut",
+            json!({ "edit": "insert_after", "content": format!("    fn {name}(&self) {{}}\n") }),
+        );
+        assert!(!is_error, "{reply}");
+    }
+    let shut = "        self.angle = 0;\n    }\n";
+    let expected = DOOR
+        .replace(
+            "        self.angle > 0\n    }\n",
+            &format!("        self.angle > 0\n    }}\n\n{lock}\n"),
+        )
+        .replace(
+            shut,
+            &format!("{shut}\n    fn chain(&self) {{}}\n\n    fn bar(&self) {{}}\n"),
+        );
+    assert_eq!(ws.read("lib.rs"), expected);
+
+    // Sent twice, as after an answer that got lost.
+    let (reply, is_error) = edit(
+        &first,
+        "is_open",
+        json!({ "edit": "insert_after", "content": lock }),
+    );
+    assert!(
+        is_error && reply["error"].as_str().unwrap().contains("already"),
+        "{reply}"
+    );
+    let (reply, is_error) = edit(
+        &first,
+        "is_open",
+        json!({ "edit": "insert_after", "content": "    // nothing in here" }),
+    );
+    assert!(is_error, "{reply}");
+    assert_eq!(ws.read("lib.rs"), expected);
+}
+
+#[test]
+fn a_symbol_is_deleted_with_what_is_above_it() {
+    let ws = Workspace::with("lib.rs", DOOR);
+    let agent = ws.agent();
+
+    // Left behind, the attributes would land on the next function. The caller
+    // is shown what goes with it first.
+    let (reply, is_error) = edit(
+        &agent,
+        "is_open",
+        json!({ "edit": "delete", "base_content": source_text(&agent, "is_open") }),
+    );
+    assert!(is_error && reply["status"] == "CONFLICT", "{reply}");
+    assert_eq!(reply["current_content"], whole(&agent, "is_open"));
+
+    // Nor is a change somebody made in the meantime thrown away.
+    let read = whole(&agent, "is_open");
+    std::fs::write(ws.file("lib.rs"), DOOR.replace("> 0", "> 5")).expect("an edit");
+    let (reply, is_error) = edit(
+        &agent,
+        "is_open",
+        json!({ "edit": "delete", "base_content": read }),
+    );
+    assert!(is_error && reply["status"] == "CONFLICT", "{reply}");
+
+    let (reply, is_error) = edit(
+        &agent,
+        "is_open",
+        json!({ "edit": "delete", "base_content": reply["current_content"] }),
+    );
+    assert!(!is_error, "{reply}");
+    assert_eq!(reply["status"], "DELETED", "{reply}");
+    assert_eq!(
+        ws.read("lib.rs"),
+        "impl Door {\n    fn shut(&mut self) {\n        self.angle = 0;\n    }\n}\n\nfn after() {}\n"
+    );
+    let (reply, is_error) = call(
+        &agent,
+        "axiom_query_symbol",
+        json!({ "symbol_path": "is_open" }),
+    );
+    assert!(is_error, "{reply}");
+
+    for symbol in ["after", "shut"] {
+        let (reply, is_error) = edit(
+            &agent,
+            symbol,
+            json!({ "edit": "delete", "base_content": whole(&agent, symbol) }),
+        );
+        assert!(!is_error, "{reply}");
+    }
+    assert_eq!(ws.read("lib.rs"), "impl Door {\n}\n");
+}
+
+/// A block needs something in it in Python, so taking the last thing out leaves
+/// a file that does not parse.
+#[test]
+fn python_keeps_its_blocks_filled_and_its_blank_lines() {
+    let source = "class Door:\n    def is_open(self):\n        return self.angle > 0\n\n\nclass Shop:\n    def hours(self):\n        return 9\n\n    def staff(self):\n        return 2\n\n\ndef after():\n    pass\n";
+    let ws = Workspace::with("app.py", source);
+    let agent = ws.agent();
+    let (reply, is_error) = edit(
+        &agent,
+        "is_open",
+        json!({ "edit": "delete", "base_content": whole(&agent, "is_open") }),
+    );
+    assert!(is_error, "{reply}");
+    assert_eq!(ws.read("app.py"), source);
+
+    // Not indented, it would end the class and take the next method with it.
+    let (reply, is_error) = edit(
+        &agent,
+        "hours",
+        json!({ "edit": "insert_after", "content": "def between():\n    return 1" }),
+    );
+    assert!(is_error, "{reply}");
+    assert_eq!(ws.read("app.py"), source);
+
+    let (reply, is_error) = edit(
+        &agent,
+        "staff",
+        json!({ "edit": "delete", "base_content": whole(&agent, "staff") }),
+    );
+    assert!(!is_error, "{reply}");
+    let (reply, is_error) = edit(
+        &agent,
+        "Shop",
+        json!({ "edit": "insert_after", "content": "def between():\n    return 1" }),
+    );
+    assert!(!is_error, "{reply}");
+    assert_eq!(
+        ws.read("app.py"),
+        source.replace(
+            "\n    def staff(self):\n        return 2\n",
+            "\n\ndef between():\n    return 1\n"
+        )
+    );
+}
+
+/// The lines of one symbol are all a write was asked to change. Text with a
+/// bracket too few or too many moves everything below it somewhere else.
+#[test]
+fn a_write_that_would_change_the_rest_of_the_file_is_refused() {
+    let text = format!("{DOOR}/* the end */\n");
+    let ws = Workspace::with("lib.rs", &text);
+    let agent = ws.agent();
+    let base = source_text(&agent, "is_open");
+    let brace = "    fn is_open(&self) -> bool {\n        true\n    }\n}";
+    let refused = [
+        json!({ "base_content": base, "content": base.replace("self.angle > 0\n    }", "self.angle > 0") }),
+        json!({ "base_content": base, "content": brace }),
+        json!({ "base_content": base, "content": base.replace("> 0", "> 0 /* why") }),
+        json!({ "base_content": base, "content": "" }),
+        json!({ "edit": "insert_after", "content": "}\n\nfn loose() {" }),
+        json!({ "edit": "insert_after", "content": "    fn one() {}", "base_content": base }),
+        json!({ "edit": "delete", "content": "    fn one() {}", "base_content": whole(&agent, "is_open") }),
+        json!({ "edit": "delete" }),
+        json!({ "edit": "remove", "base_content": base }),
+    ];
+    for args in refused {
+        let (reply, is_error) = edit(&agent, "is_open", args.clone());
+        assert!(is_error, "{args} was accepted: {reply}");
+        assert_eq!(ws.read("lib.rs"), text, "{args}");
+    }
+
+    // Asking for a source edit and not for a source write is neither.
+    let (reply, is_error) = call(
+        &agent,
+        "axiom_apply_mutation",
+        json!({ "symbol_path": "is_open", "edit": "delete", "content": base }),
+    );
+    assert!(is_error, "{reply}");
+}
+
+/// A new name is a change like any other, and the answer says what it is.
+#[test]
+fn a_write_can_rename_its_symbol() {
+    let ws = Workspace::with("lib.rs", DOOR);
+    let agent = ws.agent();
+    let base = source_text(&agent, "is_open");
+    let (reply, is_error) = write(
+        &agent,
+        "is_open",
+        &base,
+        &base.replace("is_open", "is_ajar"),
+    );
+    assert!(!is_error, "{reply}");
+    assert_eq!(
+        reply["now_declares"],
+        json!(["src/lib.rs::Door::is_ajar"]),
+        "{reply}"
+    );
+    assert!(source_text(&agent, "is_ajar").contains("angle > 0"));
+    let (reply, is_error) = call(
+        &agent,
+        "axiom_query_symbol",
+        json!({ "symbol_path": "is_open" }),
+    );
+    assert!(is_error, "{reply}");
+}
