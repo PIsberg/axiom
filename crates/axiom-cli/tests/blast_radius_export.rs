@@ -15,15 +15,21 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// A directory name no other call has produced.
+fn workspace_path() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "axiom_blast_export_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
 
 fn workspace() -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "axiom_blast_export_{:x}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let d = workspace_path();
+    let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(d.join("src")).expect("temp dir");
     std::fs::write(
         d.join("src").join("lib.rs"),
@@ -87,6 +93,34 @@ fn parse_dot(dot: &str) -> (BTreeMap<String, String>, BTreeSet<(String, String)>
         }
     }
     (nodes, edges)
+}
+
+/// The tests here run in parallel and each builds its own workspace, so two of
+/// them asking at one moment must not be handed one directory.
+///
+/// They were. The name was the clock alone, and Windows ticks it every 100 ns.
+/// Two tests that landed on one tick shared a tree, and one scanned `src/lib.rs`
+/// between the other truncating it and writing it: "Symbol 'helper' not found",
+/// on the windows runner, in a pull request that only bumped an action (#129).
+#[test]
+fn two_workspaces_asked_for_at_once_are_two_directories() {
+    const ASKING: usize = 16;
+    let start = std::sync::Barrier::new(ASKING);
+    let names: BTreeSet<PathBuf> = std::thread::scope(|s| {
+        let asking: Vec<_> = (0..ASKING)
+            .map(|_| {
+                s.spawn(|| {
+                    start.wait();
+                    (0..64).map(|_| workspace_path()).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        asking
+            .into_iter()
+            .flat_map(|t| t.join().expect("naming thread"))
+            .collect()
+    });
+    assert_eq!(names.len(), ASKING * 64, "two workspaces share a directory");
 }
 
 #[test]
