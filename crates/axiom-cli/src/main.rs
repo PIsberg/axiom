@@ -1789,13 +1789,10 @@ fn run_cache_validate(
 
     // A test's key moves exactly when the mutated symbol is in its closure, so
     // the closures are computed once here rather than re-scanned per mutation.
-    let closures: std::collections::HashMap<String, std::collections::HashSet<String>> = tests
-        .iter()
-        .filter_map(|t| {
-            index
-                .forward_closure(t, axiom_ast::AstIndex::CLOSURE_DEPTH)
-                .map(|c| (t.clone(), c.reachable.into_iter().collect()))
-        })
+    let closures: std::collections::HashMap<String, std::collections::HashSet<String>> = index
+        .test_closures()
+        .into_iter()
+        .map(|(test, closure)| (test, closure.reachable.into_iter().collect()))
         .collect();
 
     // Deterministic sampling, evenly spaced through the sorted symbols, so two

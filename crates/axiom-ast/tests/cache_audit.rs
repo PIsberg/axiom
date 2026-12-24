@@ -673,3 +673,20 @@ fn two_identically_declared_functions_with_different_bodies_hash_differently() {
         "one returns true and the other false, so they are not the same content"
     );
 }
+
+/// Tests share the names they reach, so the closures of all of them are walked
+/// with one set of answers. A key made from a closure that another test's walk
+/// has changed would be stable for the wrong code.
+#[test]
+fn the_closure_of_a_test_is_the_same_whichever_way_it_is_asked_for() {
+    let index = AstIndex::new();
+    index
+        .scan_directory(Path::new(env!("CARGO_MANIFEST_DIR")))
+        .expect("scan this crate");
+    let all = index.test_closures();
+    assert!(all.len() > 100, "{} tests", all.len());
+    for (test, closure) in all.iter().step_by(10) {
+        let alone = index.forward_closure(test, AstIndex::CLOSURE_DEPTH);
+        assert_eq!(alone.as_ref(), Some(closure), "{test}");
+    }
+}

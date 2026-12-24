@@ -419,3 +419,24 @@ on its second mutation.
 this change was: it recorded calls that were being dropped, it did not give the
 parsers type information. Resolving a bare `new` still needs the receiver's type.
 Item 4 above is still the next thing worth doing.
+
+## On a tree nine times the size (2026-12-24)
+
+By now every test looked up every name it reaches by reading all the keys of the
+index, and did so twice, which took about 14 minutes on this repository. The
+closures share those lookups now and the audit takes 9.5 s. The same binary
+change moved none of the counts:
+
+```
+ Symbols indexed              1255
+ Tests with a usable key      479 of 479
+ Keyed without guessing       11 of 479
+ Both mechanisms agree        15314
+ Cache would wrongly skip     13
+ Cache would run unselected   113954
+ Agreement                    11.85%
+ Unknown-extent run           103.0 of 479
+```
+
+"Would wrongly skip" was 0 when the tree had 54 tests and is 13 now, so the
+condition this document sets for building a cache is not met.

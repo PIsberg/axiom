@@ -4650,7 +4650,7 @@ pub struct SymbolContextSlice {
 /// does its outcome depend on? If that set is unchanged since the last run, the
 /// previous verdict is still valid and neither the test nor the compilation
 /// behind it has to happen again.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ForwardClosure {
     pub symbol: String,
     /// Indexed symbols reachable from `symbol`, including itself. Sorted, so the
@@ -4848,16 +4848,49 @@ impl AstIndex {
     /// Every indexed symbol reachable from `symbol_path` by following
     /// dependencies, plus the names that resolved to nothing.
     pub fn forward_closure(&self, symbol_path: &str, max_depth: usize) -> Option<ForwardClosure> {
-        let start = self.get_symbol(symbol_path)?;
+        let start = self.get_symbol(symbol_path)?.symbol_path;
         let nodes = self.nodes.read().unwrap();
+        Some(Self::closure_of(
+            start,
+            max_depth,
+            &nodes,
+            &mut HashMap::new(),
+        ))
+    }
 
+    /// The forward closure of every test, by its key.
+    ///
+    /// Most of the work is finding which symbols answer to a name, which reads
+    /// every key there is, and tests share most of the names they reach. So each
+    /// is looked up once for all of them.
+    pub fn test_closures(&self) -> BTreeMap<String, ForwardClosure> {
+        let nodes = self.nodes.read().unwrap();
+        let mut resolved = HashMap::new();
+        nodes
+            .values()
+            .filter(|node| node.kind == "test")
+            .map(|node| {
+                let test = node.symbol_path.clone();
+                let closure =
+                    Self::closure_of(test.clone(), Self::CLOSURE_DEPTH, &nodes, &mut resolved);
+                (test, closure)
+            })
+            .collect()
+    }
+
+    fn closure_of<'a>(
+        start: String,
+        max_depth: usize,
+        nodes: &'a HashMap<String, AstNode>,
+        resolved: &mut HashMap<&'a str, Resolution>,
+    ) -> ForwardClosure {
         let mut reachable: BTreeSet<String> = BTreeSet::new();
         let mut over_approximated: BTreeMap<String, usize> = BTreeMap::new();
         let mut outside: BTreeSet<String> = BTreeSet::new();
         let mut queue: VecDeque<(String, usize)> = VecDeque::new();
 
-        reachable.insert(start.symbol_path.clone());
-        queue.push_back((start.symbol_path.clone(), 0));
+        reachable.insert(start.clone());
+        queue.push_back((start.clone(), 0));
 
         while let Some((current, depth)) = queue.pop_front() {
             if depth >= max_depth {
@@ -4893,10 +4926,13 @@ impl AstIndex {
                 // the closure would cover symbols the rest of the system cannot
                 // reach by that name. An ambiguous name resolves to nothing,
                 // which makes the closure incomplete rather than picking one.
-                match Self::resolve_within(&nodes, name) {
-                    Resolution::One(resolved) => {
-                        if reachable.insert(resolved.clone()) {
-                            queue.push_back((resolved, depth + 1));
+                let resolution = resolved
+                    .entry(name)
+                    .or_insert_with(|| Self::resolve_within(nodes, name));
+                match resolution {
+                    Resolution::One(only) => {
+                        if reachable.insert(only.clone()) {
+                            queue.push_back((only.clone(), depth + 1));
                         }
                     }
                     Resolution::Several(candidates) => {
@@ -4905,7 +4941,7 @@ impl AstIndex {
                         over_approximated.insert(name.to_string(), candidates.len());
                         for candidate in candidates {
                             if reachable.insert(candidate.clone()) {
-                                queue.push_back((candidate, depth + 1));
+                                queue.push_back((candidate.clone(), depth + 1));
                             }
                         }
                     }
@@ -4916,12 +4952,12 @@ impl AstIndex {
             }
         }
 
-        Some(ForwardClosure {
-            symbol: start.symbol_path,
+        ForwardClosure {
+            symbol: start,
             reachable: reachable.into_iter().collect(),
             over_approximated: over_approximated.into_iter().collect(),
             outside: outside.into_iter().collect(),
-        })
+        }
     }
 
     /// Resolve a dependency name against an already-held read guard.
@@ -5006,8 +5042,13 @@ impl AstIndex {
     /// dependency changed behind an unresolved name. Refusing to produce a key
     /// is what makes the miss happen.
     pub fn closure_hash(&self, symbol_path: &str, environment: &EnvironmentKey) -> Option<String> {
-        let closure = self.forward_closure(symbol_path, Self::CLOSURE_DEPTH)?;
+        self.key_of(
+            &self.forward_closure(symbol_path, Self::CLOSURE_DEPTH)?,
+            environment,
+        )
+    }
 
+    fn key_of(&self, closure: &ForwardClosure, environment: &EnvironmentKey) -> Option<String> {
         // The one thing that still refuses a key. An ambiguous name is safe,
         // because every candidate was taken; a name from outside the tree is
         // safe only while something pins what it means. When the environment
@@ -5066,44 +5107,32 @@ impl AstIndex {
         max_depth: usize,
         example_limit: usize,
     ) -> CacheAudit {
-        let (test_symbols, all_symbols) = {
-            let nodes = self.nodes.read().unwrap();
-            let tests: Vec<String> = nodes
-                .values()
-                .filter(|n| n.kind == "test")
-                .map(|n| n.symbol_path.clone())
-                .collect();
-            let all: Vec<String> = nodes.keys().cloned().collect();
-            (tests, all)
-        };
-
+        let of_tests = self.test_closures();
         let mut audit = CacheAudit {
-            tests_in_index: test_symbols.len(),
+            tests_in_index: of_tests.len(),
             ..Default::default()
         };
 
         // One closure per test, computed once and reused across every symbol.
-        let mut closures: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut closures: BTreeMap<String, HashSet<String>> = BTreeMap::new();
         let mut ambiguous_counts: HashMap<String, usize> = HashMap::new();
         let mut outside_counts: HashMap<String, usize> = HashMap::new();
-        for test in &test_symbols {
-            if let Some(closure) = self.forward_closure(test, Self::CLOSURE_DEPTH) {
-                if closure.is_precise() {
-                    audit.tests_with_precise_closure += 1;
-                }
-                audit.over_approximation_cost += closure.over_approximation_cost();
-                if self.closure_hash(test, environment).is_some() {
-                    audit.tests_with_a_key += 1;
-                }
-                for (name, candidates) in &closure.over_approximated {
-                    let entry = ambiguous_counts.entry(name.clone()).or_insert(0);
-                    *entry = (*entry).max(*candidates);
-                }
-                for name in &closure.outside {
-                    *outside_counts.entry(name.clone()).or_insert(0) += 1;
-                }
-                closures.insert(test.clone(), closure.reachable.into_iter().collect());
+        for (test, closure) in of_tests {
+            if closure.is_precise() {
+                audit.tests_with_precise_closure += 1;
             }
+            audit.over_approximation_cost += closure.over_approximation_cost();
+            if self.key_of(&closure, environment).is_some() {
+                audit.tests_with_a_key += 1;
+            }
+            for (name, candidates) in &closure.over_approximated {
+                let entry = ambiguous_counts.entry(name.clone()).or_insert(0);
+                *entry = (*entry).max(*candidates);
+            }
+            for name in &closure.outside {
+                *outside_counts.entry(name.clone()).or_insert(0) += 1;
+            }
+            closures.insert(test, closure.reachable.into_iter().collect());
         }
 
         // By count, then by name, so two runs over the same tree report the same
@@ -5117,7 +5146,7 @@ impl AstIndex {
         audit.top_ambiguous = rank(ambiguous_counts);
         audit.top_outside = rank(outside_counts);
 
-        for symbol in &all_symbols {
+        for symbol in &self.symbol_paths() {
             let Some(radius) = self.compute_blast_radius(symbol, max_depth) else {
                 continue;
             };
@@ -5125,10 +5154,7 @@ impl AstIndex {
 
             let selected: HashSet<&String> = radius.impacted_tests.iter().collect();
 
-            for test in &test_symbols {
-                let Some(reachable) = closures.get(test) else {
-                    continue;
-                };
+            for (test, reachable) in &closures {
                 let key_moves = reachable.contains(symbol);
                 if key_moves {
                     audit.tests_whose_key_moves += 1;
