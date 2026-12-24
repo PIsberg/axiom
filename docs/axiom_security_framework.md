@@ -132,21 +132,31 @@ chain, described next, not the filesystem.
 
 `axiom_attest_commit` writes a record tying together the prompt, the symbol, the
 check that verified it, both Merkle roots, the caller's claimed identity, and the
-time. `seal_over` in `axiom-proto` hashes ten fields, each length-prefixed:
+time. `digest_for` in `axiom-proto` hashes every stored field but the seal and the
+signature, each length-prefixed:
 
 ```
-parent_merkle_root, commit_merkle_root, agent_identity, symbol_path,
-ctop_proof_hash, verified_by, verification_detail, timestamp,
-previous_seal, prompt
+verified_by, verification_detail, previous_seal, public_key, symbol_path,
+parent_merkle_root, commit_merkle_root, agent_identity, prompt_digest,
+sandbox_trace_hash, ctop_proof_hash, timestamp
 ```
 
 Length-prefixing matters: without it, two different field splits could hash the
-same. The seal once covered five of those ten, and editing `verified_by` from
+same. The seal once covered five fields, and editing `verified_by` from
 `reported` to `sandbox` in an unsigned ledger left a record that still printed
 VALID, which forges the whole distinction the record exists to carry.
-`crates/axiom-core/tests/seal_covers_the_record.rs` pins one edited-field-fails
-case per field. **Any new stored field on `ProvenanceAttestation` has to be added
-to `seal_over`, or it is forgeable.**
+`crates/axiom-proto/tests/seal_covers_the_record.rs` edits every field a record
+has, one at a time. **Any new stored field on `ProvenanceAttestation` has to be
+added to `digest_for`, or it is forgeable**, and the code does not compile until
+it is decided.
+
+The seal is over a digest of the prompt, so it can be checked by anyone holding
+the ledger: the dashboard, `axiom git-hook --verify` and `axiom verify` do. In the
+first format, whose seals have no `v2` in them, it was over the prompt, which the
+ledger does not hold. Those records still verify with their prompt, and are
+reported as unchecked without it. `axiom git-hook` with `--strict` or
+`--trusted-key` fails on them, since an edited record could be given such a seal
+to escape the check.
 
 `previous_seal` is what makes the ledger a chain. A signature stops a record
 being forged or edited; it does nothing about one being removed, since what is
@@ -157,9 +167,9 @@ the tail, because nothing points at the last record. Catching that needs the
 expected head stored where whoever can write the ledger cannot reach.
 
 Signing is optional and separates two claims. The seal shows a record has not
-been altered, and says nothing about who wrote it: anyone with the same inputs
-recomputes it. An Ed25519 signature over the record plus the symbol and prompt
-says a particular key issued it, and cannot be moved onto a different record.
+been altered, and says nothing about who wrote it: anyone can recompute it. An Ed25519
+signature over the same fields says a particular key issued it, and cannot be
+moved onto a different record or taken off this one unseen.
 `axiom verify --trusted-key <pub>` requires a signature from the key you name; an
 unsigned record does not satisfy it, because producing an unsigned record takes
 no key at all.
@@ -272,15 +282,16 @@ axiom verify --symbol auth.service.validateToken \
 ```
 
 This looks up the record for that symbol and prompt, recomputes the seal from the
-record's stored fields together with the symbol and prompt being claimed, checks
-the chain back through `previous_seal`, and checks the Ed25519 signature against
+record's stored fields, compares the prompt with the digest the record has of it,
+checks the chain back through `previous_seal`, and checks the Ed25519 signature against
 the key you named. It exits non-zero when the record is missing, when the seal
 does not re-derive, when the chain is broken, or when the signature is absent or
 from another key.
 
-A seal that fails to re-derive does not say *why*, and `verify` does not pretend
-it does. The prompt is not stored, only a digest covering it, so there is no
-prompt-independent copy to compare against: a failure means either the prompt is
-not the one the record was issued for, or a stored field has been edited since.
-`verify` names both causes. A broken chain is the one piece of evidence that does
-point specifically at tampering, and it is reported separately.
+When nothing matches, `verify` says which it was: a record that was altered, or a
+prompt that is not the one the record was issued for. For a record in the first
+format it names both, because there nothing in the ledger can tell them apart.
+
+`axiom git-hook --verify --trusted-key <pub>` checks every record's seal, link and
+signature. Until 2026-12-24 it compared the public key a record names with the one
+given and did not check the signature, so anybody could name that key.

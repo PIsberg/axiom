@@ -140,7 +140,7 @@ that touches one.
    same number. → `axiom-ast/CLAUDE.md`, `axiom-cli/CLAUDE.md`
 
 6. **Everything stored must be covered by the seal; everything caller-set and displayed must be
-   sanitised where it enters.** A new field on `ProvenanceAttestation` that is not in `seal_over`
+   sanitised where it enters.** A new field on `ProvenanceAttestation` that is not in `digest_for`
    is forgeable. → `axiom-proto/CLAUDE.md`, `axiom-core/CLAUDE.md`
 
 7. **Keys are portable or the index is machine-local.** Symbol keys are relative to the scan root,

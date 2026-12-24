@@ -279,10 +279,13 @@ measurement.
 
 ### 2.9 The provenance record
 
-`seal_over` in `axiom-proto` hashes ten length-prefixed fields: both Merkle
-roots, the agent identity, the symbol path, the CTOP proof hash, `verified_by`,
-`verification_detail`, the timestamp, the previous record's seal, and the prompt.
-Signing with Ed25519 is optional and adds a claim about *who*, which the seal
+`digest_for` in `axiom-proto` hashes every stored field but the seal and the
+signature, each preceded by its length: both Merkle roots, the agent identity,
+the symbol path, the CTOP proof hash, `verified_by`, `verification_detail`, the
+trace hash, the timestamp, the previous record's seal, the signer's public key,
+and the digest of the prompt. The ledger holds all of those, so a record can be
+checked from the ledger alone. Seals without `v2` in them are from the first
+format, over the prompt itself, and need it. Signing with Ed25519 is optional and adds a claim about *who*, which the seal
 alone cannot make.
 
 $$\text{Verify}(A) \implies \text{this record has not been altered since it was written}$$

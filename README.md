@@ -437,8 +437,9 @@ you trust, or set `AXIOM_EVAL_NATIVE=off` to run WebAssembly only.
 things together: the prompt that asked for the change, the symbol it touched,
 the check that verified it, two real Merkle roots (the CRDT tree and the AST
 index of the code being attested), and when it happened. Every one of those is
-covered by the record's seal, so editing any of them after the fact breaks
-verification. A record is only issued against a check that happened, passed, and
+covered by the record's seal, so editing any of them after the fact shows, to
+anyone holding the ledger: the seal is over a digest of the prompt, which is in
+the record, and not over the prompt, which is not. A record is only issued against a check that happened, passed, and
 was about that symbol if it named one.
 
 **There are three kinds of check, and the record says which it rests on.**
@@ -487,9 +488,9 @@ axiom keygen --out ~/.config/axiom/agent.key
 export AXIOM_SIGNING_KEY_FILE=~/.config/axiom/agent.key
 ```
 
-Records issued after that carry an Ed25519 signature over the record's contents
-together with the symbol and prompt, so a signature cannot be moved onto a
-different record, and editing a stored one breaks it. A reader holding only the
+Records issued after that carry an Ed25519 signature over the whole record, its
+symbol and the digest of its prompt included, so a signature cannot be moved
+onto a different record, and editing or removing a stored one shows. A reader holding only the
 public key can check who issued a record, from anywhere:
 
 ```bash
@@ -516,7 +517,21 @@ blake3_seal_0147bb.... A record has been removed or reordered.
 ```
 
 `verify` reports the chain alongside the record, and when `--trusted-key` was
-given it only calls a record trusted on an intact ledger.
+given it only calls a record trusted on an intact ledger. To check a whole
+ledger without any prompt, in a commit hook or in CI:
+
+```bash
+axiom git-hook --verify --strict --trusted-key ~/.config/axiom/agent.pub
+```
+
+That checks every record's seal, link and signature. Before 2026-12-24 it
+compared the key a record names with the one given and did not check the
+signature, so a ledger that only this command vouched for is worth checking
+again. Records written before that date have seals over the prompt itself. They
+still verify with `axiom verify --prompt`. This command cannot check them, so
+with `--strict` or `--trusted-key` it fails on them, and otherwise counts them as
+not checked and leaves them out of `--slsa`. Check each with its prompt, then
+move the ledger aside to start a new one.
 
 ---
 

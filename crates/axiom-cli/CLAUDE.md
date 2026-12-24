@@ -47,8 +47,8 @@ one (mutually exclusive `cfg` spellings of one function being the honest case).
 `dashboard.rs` is a pure `render` over a `View` that `gather` reads from `.axiom`: the index, the
 source-write log, the ledger. It replaced a panel that printed constants as measurements ("100+
 Indexed Symbols"), so a panel that cannot know something says so rather than showing a number. The
-ledger panel checks that each record links to the one before it and does not claim to check seals,
-which need the prompt the ledger does not hold. The blast tree draws `export::paths_to_tests`, the
+ledger panel checks each record's seal, signature and link, and marks a record in the first seal format
+`?` rather than `✓`, since that seal needs the prompt the ledger does not hold. The blast tree draws `export::paths_to_tests`, the
 same paths the DOT export writes, so the two pictures cannot disagree.
 `tests/dashboard_shows_the_workspace.rs` drives real writes, cuts a ledger record out, and reads
 the piped frame.

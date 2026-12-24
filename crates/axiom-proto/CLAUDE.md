@@ -5,38 +5,35 @@ graph; nothing here may depend on another axiom crate.
 
 ## The seal covers every stored field, and it did not always
 
-`seal_over` hashes the two roots, the agent identity, the symbol, the task id, `verified_by`,
-`verification_detail`, the timestamp and the previous seal, each length-prefixed, plus the prompt.
+`digest_for` hashes every stored field but `seal` and `signature`, each length-prefixed, for the seal
+and again under another context for the signature. It takes the record apart by name with no `..`, so a
+field added to `ProvenanceAttestation` does not compile until somebody decides whether it is covered,
+and one that is not covered is forgeable. `tests/seal_covers_the_record.rs` edits every field the
+record serialises, one at a time, and reads that list off the record.
 
-It once covered the roots, the identity, the prompt, the symbol and the task id only, so editing
-`verified_by` from `reported` to `sandbox` in an unsigned ledger left a record that still printed
-VALID, which forges the whole distinction the record exists to carry. `generate` and `verify` both
-go through `seal_over` so they cannot drift, and `tests/seal_covers_the_record.rs` pins one
-edited-field-fails case per field.
+The seal has been too narrow twice. It once left out `verified_by`, so editing `reported` to `sandbox`
+in an unsigned ledger left a record that printed VALID, which forges the whole distinction the record
+exists to carry. Then `prompt_digest` and `sandbox_trace_hash` were outside it and unchecked (#80),
+and `prompt_digest` is published in the SLSA statement.
 
-**Any new stored field on `ProvenanceAttestation` has to be covered, or it is forgeable.** There
-are two ways to cover one, and which applies depends on the field.
+The signer's `public_key` is inside the seal, which is why `sign_with` seals again. Outside it, taking
+the signature and the key off a record made it an unsigned one that nothing could be said against.
 
-A field the record carries independently goes into `seal_over`. A field that is a pure function of
-fields the seal already covers is re-derived by `verify` instead, which costs nothing and does not
-change the seal format. `prompt_digest` and `sandbox_trace_hash` are the second kind: the first is
-a digest of the prompt, the second of `verified_by`, `verification_detail` and `ctop_proof_hash`,
-all of which are sealed.
+## A record can be checked without its prompt, except an old one
 
-Both were outside the seal and unchecked until 2026-09-11 (#80), so editing either in a ledger left
-a record that still printed VALID while naming a verification that never happened. `prompt_digest`
-is worse than it looks because it is published: it is exported as
-`externalParameters.promptDigest` in the SLSA statement, so an edited one goes out as though the
-seal vouched for it. Adding them to `seal_over` would have invalidated every record ever issued;
-re-deriving them does not.
+The seal was over the prompt until 2026-12-24, and the ledger does not hold prompts (#110). So the
+dashboard could not check a seal, `axiom verify` could not tell an edited record from a wrong prompt,
+and `git-hook --trusted-key` reported "Verified signatures" having compared public keys, which anybody
+can copy. Now the seal is over `prompt_digest`, the whole digest and not half of one, and `state()`
+answers from the record alone: `Intact`, `Altered` or `NeedsPrompt`.
 
-## A seal that fails to re-derive does not say why
+`NeedsPrompt` is the first format, told by a seal without `v2` in it. `verify_first_format` and
+`signing::first_format` have to go on accepting those: a ledger is append-only and nobody can seal its
+old records again. `tests/fixtures/ledger_v1.jsonl` was written by the last axiom that made them, so do
+not regenerate it.
 
-The seal is recomputed from a record's stored fields together with the symbol and prompt being
-claimed, so it fails both when the prompt is not the one the record was issued for and when a
-stored field has been edited since. There is no prompt-independent copy to compare against,
-because the prompt is not stored, only a digest covering it.
-
-So the no-match path names both causes rather than picking one. It used to report "none for this
-prompt", which sent anyone holding an altered ledger looking for a typo. A broken chain is the one
-piece of evidence that does point at tampering, and it is reported there too.
+**`NeedsPrompt` is not a pass.** Anybody can edit a record and give it a seal of the first format, which
+its own fields cannot contradict. The next record's `previous_seal` does, but the last record has
+none, and the fields of one that was old all along say nothing either. So `git-hook` with `--strict` or
+`--trusted-key` fails on such a record, and `--slsa` leaves it out. A new caller of `state()` has to say
+what it does with that answer.

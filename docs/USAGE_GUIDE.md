@@ -466,8 +466,9 @@ Record the provenance of a change.
     "ctop_proof_hash": "eval_1f4",
     "parent_merkle_root": "merkle_root_prev_77a1",
     "commit_merkle_root": "merkle_root_1a9dab4c",
-    "previous_seal": "blake3_seal_0147bb",
-    "seal": "blake3_seal_26ba03bb89e57ade9e0ca6214daeb22f",
+    "prompt_digest": "blake3:94acb43d669d4517402dbc86ce8fe36a0b1c17e18a41f0cfab306d09e53943b3",
+    "previous_seal": "blake3_seal_v2_0147bb",
+    "seal": "blake3_seal_v2_26ba03bb",
     "signature": "ddcc139ce344",
     "public_key": "2c37bfc05ad1",
     "agent_identity": "claude-code",
@@ -487,8 +488,10 @@ it started counts. A symbol the index does not hold has no file to compare, and 
 request used. `axiom verify` takes either, and refuses a shorter name that several
 symbols answer to, recorded or only indexed.
 
-`seal` is a BLAKE3 digest over the record, so it shows the record is unaltered
-and nothing about who wrote it. `signature` and `public_key` are present when a
+`seal` is a BLAKE3 digest over every other field but `signature`, so it shows,
+without the prompt, that the record is unaltered, and nothing about who wrote it.
+A seal without `v2` is from an older axiom and was made over the prompt itself:
+only `axiom verify --prompt` can check that one. `signature` and `public_key` are present when a
 signing key was configured through `AXIOM_SIGNING_KEY_FILE`. `previous_seal`
 chains the record to the one before it, so removing a record from the ledger is
 visible.
@@ -644,7 +647,7 @@ LEDGER  3 records · chain breaks at #2 · none signed · 3 reported
   ✗ #2  target  reported  unsigned  alice  8m ago
       names predecessor 2b32c1a129, but #1 seals as 2b32fe4773: a record was removed or reordered
   ✓ #3  target  reported  unsigned  alice  7m ago
-    links are checked here; a seal needs its prompt: axiom verify --symbol S --prompt P
+    whether a record is for a prompt: axiom verify --symbol S --prompt P
 
 BLAST  src/lib.rs::helper  2 of 2 tests · 0.0% pruned
   helper  src/lib.rs
@@ -661,11 +664,11 @@ BLAST  src/lib.rs::helper  2 of 2 tests · 0.0% pruned
   symbol was refused, and names them: Carol's write landed after Bob's was
   refused, but Bob's change is still not in the file. Yellow means several
   agents wrote the symbol; green, one.
-* **Ledger** reads `.axiom/attestations.json` and checks that each record names
-  the seal of the one before it, which is how a removed or reordered record
-  shows. It does not check seals or signatures: both are computed over the
-  prompt, which the ledger does not store, so that stays with `axiom verify
-  --prompt`.
+* **Ledger** reads `.axiom/attestations.json` and checks each record's seal and
+  signature, which is how an edited record shows, and that it names the seal of
+  the one before it, which is how a removed or reordered one does. A `?` marks a
+  record from an older axiom, whose seal needs its prompt. Whether a signature
+  is by somebody you trust stays with `--trusted-key`.
 * **Blast**, with `--symbol`, draws the path from the symbol to each test within
   `--depth`, from the same paths `axiom blast-radius --format dot` exports, and
   counts the tests that reach it deeper.

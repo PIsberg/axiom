@@ -1,6 +1,7 @@
 use anyhow::Result;
 use axiom_ast::SearchMode;
 use axiom_core::{AxiomMcpServer, mcp::JsonRpcRequest};
+use axiom_proto::RecordState;
 use clap::{Parser, Subcommand};
 
 mod dashboard;
@@ -1122,51 +1123,57 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
 
-                // Two different things land here and this used to name only one
-                // of them. A seal is re-derived from the record's stored fields
-                // together with the symbol and prompt being claimed, so it fails
-                // both when the prompt is not the one the record was issued for
-                // and when a stored field has been edited since. Reporting
-                // "none for this prompt" asserted the first, and sent anyone
-                // holding an altered record looking for a typo.
-                //
-                // Nothing here can separate the two. The prompt is not stored,
-                // only a digest over it and everything else, so there is no
-                // prompt-independent copy of the record to compare against.
-                // Saying so is the honest answer; picking one would be the
-                // confident wrong one.
+                // A record says by itself whether it is as it was written. When all
+                // of them are, what is left is that the prompt is another one.
+                // The first format cannot say, so for that both causes are named:
+                // reporting a wrong prompt sent anyone holding an altered record
+                // looking for a typo.
                 println!(
-                    "❌ NO MATCH: {for_symbol} record(s) exist for this symbol, and none of them"
+                    "❌ NO MATCH: {for_symbol} record(s) exist for this symbol, and none verifies"
                 );
-                println!("   verifies against this prompt. Two things do that, and this check");
-                println!("   cannot tell them apart:");
-                println!();
-                println!("     - the prompt is not the one the record was issued for, or");
-                println!("     - the record has been altered since it was written.");
-                println!();
-                println!("   The prompt itself is not stored, only a digest covering it, so the");
-                println!("   ledger cannot tell you which prompt was used.");
+                println!("   against this prompt.");
+                let (mut altered, mut old) = (0, 0);
+                for (i, record) in ledger.iter().enumerate() {
+                    if record.symbol_path != symbol {
+                        continue;
+                    }
+                    match record.state() {
+                        RecordState::Intact => {}
+                        RecordState::NeedsPrompt => old += 1,
+                        RecordState::Altered(how) => {
+                            altered += 1;
+                            println!("   Record {i} is not as it was written: {how}.");
+                        }
+                    }
+                }
+                if old > 0 {
+                    println!();
+                    println!(
+                        "   {old} of them were written by an older axiom. Two things do this to such a"
+                    );
+                    println!("   record, and nothing in the ledger can tell them apart:");
+                    println!();
+                    println!("     - the prompt is not the one the record was issued for, or");
+                    println!("     - the record has been altered since it was written.");
+                } else if altered < for_symbol {
+                    println!("   The prompt is not the one the record was issued for.");
+                }
+                if altered < for_symbol {
+                    println!();
+                    println!("   The prompt itself is not stored, only a digest of it, so the");
+                    println!("   ledger cannot tell you which prompt was used.");
+                }
 
-                // A broken chain is the one piece of evidence available here
-                // that points at tampering rather than at a wrong prompt, and it
-                // was previously reported only on the paths that found a record.
                 match &chain {
                     Ok(()) => println!(
-                        "   The ledger chain is intact across {} record(s), so no record has",
+                        "   The ledger's {} record(s) are linked, so none has been removed or reordered.",
                         ledger.len()
                     ),
                     Err(e) => {
                         println!();
                         println!("⚠  LEDGER ALTERED: {e}");
-                        println!(
-                            "   The ledger has been altered, which makes the second explanation"
-                        );
-                        println!("   the likelier of the two.");
-                        std::process::exit(1);
                     }
                 }
-                println!("   been removed or reordered; that says nothing about the fields");
-                println!("   inside one.");
                 std::process::exit(1);
             }
 
@@ -1232,8 +1239,8 @@ async fn main() -> Result<()> {
 
             if let (Err(broken), Some(_)) = (&chain, &expected) {
                 println!("❌ LEDGER ALTERED: {broken}");
-                println!("   Refusing to report a record as trusted from a ledger that has had");
-                println!("   records removed. Verify without --trusted-key to inspect it anyway.");
+                println!("   Refusing to report a record as trusted from a ledger that has been");
+                println!("   changed. Verify without --trusted-key to inspect it anyway.");
                 std::process::exit(1);
             }
 
@@ -1286,12 +1293,9 @@ async fn main() -> Result<()> {
                     println!();
                     println!("⚠  LEDGER ALTERED: {e}");
                     println!(
-                        "   This record verifies on its own, but the ledger it sits in has had"
+                        "   This record verifies on its own, but the ledger it sits in does not,"
                     );
-                    println!(
-                        "   a record removed or reordered, so treat what it says about history"
-                    );
-                    println!("   as incomplete.");
+                    println!("   so treat what it says about history as incomplete.");
                 }
             }
 
@@ -1692,6 +1696,24 @@ async fn main() -> Result<()> {
                             .unwrap_or_else(|_| k.trim().to_string())
                     });
 
+                    // Records in the first format, whose seals and signatures need
+                    // their prompts. An edited record can be made to look like one,
+                    // so a gate that was asked for more than the links stops here.
+                    let unchecked = records
+                        .iter()
+                        .filter(|r| r.state() == RecordState::NeedsPrompt)
+                        .count();
+                    if unchecked > 0 && (strict || expected_key.is_some()) {
+                        eprintln!(
+                            "❌ {unchecked} record(s) cannot be checked: they are in the format of an older axiom, which needs their prompts."
+                        );
+                        eprintln!(
+                            "   Check each with 'axiom verify --prompt', then move {} aside: the next record starts a new ledger.",
+                            ledger_path.display()
+                        );
+                        std::process::exit(1);
+                    }
+
                     if let Some(want_key) = &expected_key {
                         for (idx, r) in records.iter().enumerate() {
                             if r.signature.is_empty() {
@@ -1721,12 +1743,22 @@ async fn main() -> Result<()> {
 
                     println!(
                         "Verified {} cryptographic attestation seal(s) in unbroken ledger chain.",
-                        records.len()
+                        records.len() - unchecked
                     );
+                    if unchecked > 0 {
+                        println!(
+                            "Not checked: {unchecked} record(s) from an older axiom, whose seals need their prompts. Only their links were."
+                        );
+                    }
 
                     if let Some(out_path) = &slsa {
-                        let statements: Vec<_> =
-                            records.iter().map(|r| r.to_slsa_statement()).collect();
+                        // A statement goes to somebody who sees no more than
+                        // that, so it is made only of what was checked.
+                        let statements: Vec<_> = records
+                            .iter()
+                            .filter(|r| r.state() == RecordState::Intact)
+                            .map(|r| r.to_slsa_statement())
+                            .collect();
                         let json = serde_json::to_string_pretty(&statements)?;
                         std::fs::write(out_path, json)?;
                         println!(
