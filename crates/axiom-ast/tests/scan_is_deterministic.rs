@@ -146,3 +146,18 @@ fn a_key_many_files_declare_stands_for_all_of_them_every_time() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// An index is meant to be committed. Written in the order of a hash map, one of
+/// an unchanged tree was a new file every time, and its diff was all of it.
+#[test]
+fn an_unchanged_tree_writes_the_same_file() {
+    let root = tmp("file");
+    write_tree(&root);
+    let saved = |name: &str| {
+        let path = root.join(".axiom").join(name);
+        scan(&root).save_to_disk(&path).expect("save");
+        std::fs::read_to_string(path).expect("read")
+    };
+    assert!(saved("a.json") == saved("b.json"), "the files differ");
+    let _ = std::fs::remove_dir_all(&root);
+}

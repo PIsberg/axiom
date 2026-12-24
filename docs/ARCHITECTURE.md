@@ -114,7 +114,8 @@ symbol is `crates/axiom-ast/src/lib.rs::AstIndex`, not
 `C:/dev/.../lib.rs::AstIndex`. That is what makes an index committable and a
 Merkle root comparable across machines. The filesystem still needs the absolute
 path, so the scan root is kept separately and re-derived on load from the index's
-own location.
+own location. The file is written in key order, so scanning an unchanged tree
+again leaves a committed index without a diff.
 
 **One walk decides what the source is.** `source_files` lists it for a scan and
 for the fingerprint `axiom watch` polls: every file with a source extension that

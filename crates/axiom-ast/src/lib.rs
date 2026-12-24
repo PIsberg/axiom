@@ -320,21 +320,30 @@ const INDEX_FORMAT_VERSION: u32 = 2;
 struct PersistedIndex {
     #[serde(default)]
     format_version: u32,
+    #[serde(serialize_with = "in_key_order")]
     nodes: HashMap<String, AstNode>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "in_key_order")]
     method_return_types: HashMap<String, String>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "in_key_order")]
     file_call_names: HashMap<String, Vec<String>>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "in_key_order")]
     file_to_symbols: HashMap<String, Vec<String>>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "in_key_order")]
     type_hierarchy: HashMap<String, Vec<String>>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "in_key_order")]
     interface_implementors: HashMap<String, Vec<String>>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "in_key_order")]
     di_consumers: HashMap<String, Vec<String>>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "in_key_order")]
     di_providers: HashMap<String, Vec<String>>,
+}
+
+/// So that an index of an unchanged tree is an unchanged file.
+fn in_key_order<S: serde::Serializer, V: serde::Serialize>(
+    map: &HashMap<String, V>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(map.iter().collect::<std::collections::BTreeMap<_, _>>())
 }
 
 /// Merkle AST Content-Addressable Store (CAS), Symbol Graph & Zoekt Trigram Index
