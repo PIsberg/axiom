@@ -76,7 +76,7 @@ Dependencies run one way. `axiom-proto` is the leaf; nothing depends on `axiom-c
 
 ```
 axiom-proto ──► everything     wire types only: AstNode, CtopReport, ProvenanceAttestation
-axiom-ast   ──► core, crdt     the indexer: parsers, symbol graph, blast radius, Zoekt, disk I/O
+axiom-ast   ──► core           the indexer: parsers, symbol graph, blast radius, Zoekt, disk I/O
 axiom-vmm   ──► core           the evaluator: wasmtime (a sandbox) and native toolchains (not)
 axiom-crdt  ──► core           Tree-CRDT, the 3-way merge source writes use, swarm simulation
 axiom-core  ──► cli            the MCP server: tool schemas and dispatch
