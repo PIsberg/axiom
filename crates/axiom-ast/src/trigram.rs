@@ -64,6 +64,13 @@ impl ZoektIndex {
         }
     }
 
+    /// What is known as a file's text.
+    pub fn text_of(&self, path: &str) -> Option<&str> {
+        let id = *self.ids.get(path)?;
+        let document = self.documents[id as usize].as_ref()?;
+        Some(&document.text)
+    }
+
     /// Forget a file, so that nothing is found in it any more.
     pub fn remove_document(&mut self, path: &str) {
         let Some(id) = self.ids.remove(path) else {

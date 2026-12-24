@@ -70,6 +70,25 @@ were captured from a running server rather than written from memory.
 A tool that cannot answer returns an `error` field rather than a plausible
 answer. That distinction is the point of most of what follows.
 
+An answer is about the code as it is when you ask. Files edited, added or removed
+since the last call are read again first, whoever changed them, so there is no
+need to run `axiom scan` after an edit. Where that is not possible the answer is
+from before the change, and carries a field that says so:
+
+```json
+"index_stale": {
+  "reason": "this answer is from before these files changed, and C:/work/shop was indexed from a SCIP file, which only its indexer can make again. Run that, and 'axiom scan --scip' on the result",
+  "changed_files": ["src/main/java/com/example/OrderService.java"],
+  "changed_count": 1
+}
+```
+
+Treat anything such an answer says about a file it names as unknown. The other
+reasons are `AXIOM_AUTO_REFRESH=off`, a tree that cannot be read, an index that
+was scanned from a directory outside its workspace, which is not read again, and
+an index written by an axiom from before this was recorded, which one
+`axiom scan` settles.
+
 ---
 
 ### 3.1 `axiom_query_symbol`
@@ -361,7 +380,8 @@ to the symbol. When the op log was written and the index could not be, the
 answer has an `error` and the status `INDEX_NOT_SAVED`: no other server sees the
 change.
 
-With `speculative: true` nothing is written: the change is held in this server's
+A symbol recorded this way is answered from the record until its source file
+changes, after which the file is right. With `speculative: true` nothing is written: the change is held in this server's
 memory (`STAGED`), and shows in its answers until the same symbol is sent with
 `commit_staged: true` or `rollback_staged: true`. A rollback puts back the symbol
 as it was before the first of the staged changes. A commit the op log could not
@@ -410,10 +430,7 @@ Writes to source files are serialised per workspace, so a second writer always
 merges against the first one's result. Every outcome, `CONFLICT` included, is
 appended to `.axiom/source_writes.jsonl` with the caller's `agent_identity`
 (checked where it enters, as for attestations), which is what `axiom dashboard`
-shows. The file keeps its line endings. The
-index's line numbers for other symbols in the same file are not recomputed,
-since a write never relies on them; `axiom scan` refreshes them. `write_source`
-cannot be combined with `speculative`, `commit_staged` or `rollback_staged`.
+shows. The file keeps its line endings. `write_source` cannot be combined with `speculative`, `commit_staged` or `rollback_staged`.
 
 ---
 

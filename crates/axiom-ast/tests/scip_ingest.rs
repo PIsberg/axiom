@@ -321,3 +321,26 @@ fn a_member_from_scip_is_located_in_its_file() {
         .expect_err("Gate is gone");
     assert!(refused.contains("is not declared"), "{refused}");
 }
+
+/// The indexer runs on the project, but the file it wrote is only a file.
+#[test]
+fn a_document_outside_the_project_is_not_read() {
+    let dir = std::env::temp_dir().join(format!("axiom-scip-outside-{}", std::process::id()));
+    let project = dir.join("project");
+    std::fs::create_dir_all(&project).expect("project");
+    std::fs::write(dir.join("Gate.java"), "class Gate { /* NEEDLE */ }\n").expect("write");
+
+    let absolute = dir.join("Gate.java").to_string_lossy().into_owned();
+    for path in ["../Gate.java", absolute.as_str()] {
+        let mut index = tiny_index();
+        index.documents[0].relative_path = path.into();
+        let ast = AstIndex::new();
+        let summary = ast.ingest_scip_index(&index, &project).expect("ingest");
+        let found = ast
+            .search("NEEDLE", axiom_ast::SearchMode::Literal, 10)
+            .expect("search");
+        assert!(found.1.is_empty(), "{path}: {found:?}");
+        assert_eq!(summary.unread, [path.replace('\\', "/")], "{path}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

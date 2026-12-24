@@ -284,3 +284,25 @@ async fn a_record_of_a_symbol_not_in_the_index_says_nothing_was_compared() {
     assert!(!detail(&known).contains("not in the index"), "{known}");
     assert!(detail(&unknown).contains("not in the index"), "{unknown}");
 }
+
+/// Nor is a symbol that was there when the tests ran and is not any more one
+/// that nothing was known about.
+#[tokio::test]
+async fn a_symbol_deleted_since_the_tests_ran_has_not_been_tested() {
+    let (dir, server) = workspace();
+    let run = call(&server, "axiom_run_tests", json!({ "command": "exit 0" })).await;
+    let of_helper = json!({ "command": "exit 0", "symbol_path": "helper" });
+    let run_of_helper = call(&server, "axiom_run_tests", of_helper).await;
+    let without = "pub fn other() -> u32 {\n    2\n}\n";
+    std::fs::write(dir.join("src/lib.rs"), without).expect("delete helper");
+
+    for name in ["helper", "src/lib.rs::helper"] {
+        let answer = attest(&server, name, &run["task_id"]).await;
+        assert!(refusal(&answer).contains("changed since"), "{answer}");
+        refusal(&attest(&server, name, &run_of_helper["task_id"]).await);
+    }
+    let later = call(&server, "axiom_run_tests", json!({ "command": "exit 0" })).await;
+    let record = attest(&server, "helper", &later["task_id"]).await;
+    let detail = record["verification_detail"].as_str().expect("a record");
+    assert!(detail.contains("not in the index"), "{detail}");
+}

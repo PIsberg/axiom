@@ -306,12 +306,14 @@ rather than a silent skip; scip-java emits the same format and would slot in the
 
 ## Text search
 
-`src/trigram.rs` is rebuilt from the source on every scan and every server start, so its cost per file is
-time somebody waits. Each file's trigrams are sorted and freed of duplicates on their own, all files at
+`src/trigram.rs` is rebuilt from the source on every server start, and brought up to date by every scan, so
+its cost per file is time somebody waits. A file whose text did not change is left as it is: on 3,314
+files that took the first answer after an edit from 5.3 to 9.1 s down to 2.9 to 6.5 s. Each file's trigrams are sorted and freed of duplicates on their own, all files at
 once, and only then added. Hashing every byte into a set of ids on one thread was 2.6 of the 2.9 seconds a
 scan of 709 files took, measured 2026-12-24.
 
-Whatever `forget_file` drops has to leave the trigram index too, and `forget_missing_files` goes by
+A file that is gone has to leave the trigram index too, which is what `drop_file` is for, and
+`forget_missing_files` goes by
 `file_roots`, which lists every file read, and not by `file_to_symbols`, which lists those that declare
 something. A deleted file stayed searchable until both held. Hits come back by path and line, so a limited
 search gives the same ones every time. `tests/persistence.rs` pins both.
@@ -352,6 +354,24 @@ scan-then-query test passes with persistence completely broken.
 nothing only when the file is missing. A damaged index used to load as an empty one, answer "0
 symbols", and then be overwritten by the next one-symbol write. `persist_symbol` refuses now, and
 `save_to_disk` replaces a file that does not parse, because a scan is how one is repaired.
+
+**The index says what it was made from.** `Sources` in `src/drift.rs` keeps the BLAKE3 of every file
+read, per scanned tree, with line endings left out because git writes one file with either. `drift()`
+compares sizes and times first and reads only the files where those moved, so a `touch` is not a
+change; `rescan()` brings one tree up to date in place. An index from before this was recorded has
+`None`, which is "not known" and never "unchanged". Roots are saved relative to the workspace, and neither
+a root outside it nor a key that climbs out of its root is opened after a load: the index is a file
+somebody else may have written. The same goes for a document in a SCIP file.
+
+**A tree scanned again must give the index a first scan would.** What is derived from all files at once
+(`method_return_types`, the type hierarchy, the injection tables) starts over on a full scan, and
+`payload_to_update` does the same for what was saved, or a deleted method lends its return type to every
+later call of that name. `forget_file` clears a file's share of the graph, and `drop_file` its text as
+well. `tests/drift.rs` compares the two files line by line.
+
+**A symbol an agent recorded without writing it to a file is in no file.** `recorded` marks those, and
+a scan keeps each one for as long as the file it belongs to is unchanged. Once the file changes, the
+file is right.
 
 **The Merkle root that `scan` prints comes from the CRDT tree, not the AST index.** Keep the two
 apart when reading output. `test_e2e_dynamic_merkle_root_uniqueness` pins that the root varies

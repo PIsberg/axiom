@@ -22,12 +22,17 @@ thread_local! {
     static PARSING_FILE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+mod drift;
 /// Ingesting a precise SCIP index in place of the heuristic parsers.
 pub mod scip_ingest;
 mod sources;
 mod strip;
 mod trigram;
 
+pub use drift::Drift;
+use drift::{
+    Source, Sources, Stamp, digest, portable_root, real_path, root_in, stamp, stays_below_root,
+};
 pub use sources::{SourceFile, source_files};
 pub use trigram::ZoektIndex;
 
@@ -336,6 +341,23 @@ struct PersistedIndex {
     di_consumers: HashMap<String, Vec<String>>,
     #[serde(default, serialize_with = "write_in_key_order")]
     di_providers: HashMap<String, Vec<String>>,
+    /// What the index was made from, by root relative to the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sources: Sources<String>,
+    /// Symbols that hold what a mutation recorded and not what their file says.
+    #[serde(default)]
+    recorded: BTreeSet<String>,
+}
+
+/// The directory an index file is about: the parent of its `.axiom`, or the one
+/// it lies in when it is not under a `.axiom`.
+fn workspace_of(index: &Path) -> PathBuf {
+    let holds = index.parent().unwrap_or(Path::new("."));
+    let workspace = match holds.file_name().and_then(|n| n.to_str()) {
+        Some(".axiom") => holds.parent().unwrap_or(holds),
+        _ => holds,
+    };
+    real_path(workspace)
 }
 
 /// What a map holds, by key. Anything that ends up in an answer or a file goes
@@ -405,9 +427,8 @@ pub struct AstIndex {
     ///
     /// One index can hold two disjoint subtrees, scanned separately: their keys
     /// are each relative to their own scan root, so a file resolves and is
-    /// purged against the root it came from, not whichever scan ran last. On a
-    /// load the whole index shares one root, the workspace, so this maps every
-    /// file to it. Not persisted; rebuilt on load.
+    /// purged against the root it came from, not whichever scan ran last. Not
+    /// persisted; rebuilt from `sources` on load.
     file_roots: RwLock<HashMap<String, PathBuf>>,
     /// The file each symbol was indexed from, the inverse of `file_to_symbols`.
     ///
@@ -437,6 +458,13 @@ pub struct AstIndex {
     /// because a file that references a symbol defined in a file scanned later
     /// cannot be resolved when it is read.
     pending_refs: RwLock<HashMap<String, Vec<(usize, String)>>>,
+    /// The files this was made from, as they were. See `drift`.
+    sources: RwLock<Sources<PathBuf>>,
+    /// Symbols whose content was recorded without their file being written. A
+    /// scan of that file ends it.
+    recorded: RwLock<HashSet<String>>,
+    /// The index file as this last read or wrote it.
+    saved_as: RwLock<Stamp>,
 }
 
 impl Default for AstIndex {
@@ -466,6 +494,9 @@ impl AstIndex {
             symbol_to_file: RwLock::new(HashMap::new()),
             symbol_lines: RwLock::new(HashMap::new()),
             pending_refs: RwLock::new(HashMap::new()),
+            sources: RwLock::new(Some(Default::default())),
+            recorded: RwLock::new(HashSet::new()),
+            saved_as: RwLock::new(None),
         }
     }
 
@@ -738,6 +769,14 @@ impl AstIndex {
         node
     }
 
+    /// Give a symbol content that its file does not have. It holds until the file
+    /// changes or is scanned again.
+    pub fn record_content(&self, symbol: &str, content: &str) -> AstNode {
+        let node = self.set_content(symbol, content);
+        self.recorded.write().unwrap().insert(symbol.to_string());
+        node
+    }
+
     /// Put a symbol back to the node it was, or remove it when there was none.
     pub fn restore_symbol(&self, symbol: &str, node: Option<AstNode>) {
         let mut nodes = self.nodes.write().unwrap();
@@ -800,6 +839,7 @@ impl AstIndex {
             }
         }
 
+        self.recorded.write().unwrap().remove(symbol);
         let mut nodes = self.nodes.write().unwrap();
         let node = match nodes.remove(symbol) {
             Some(earlier) if parsing => Self::joined(earlier, node),
@@ -1046,12 +1086,28 @@ impl AstIndex {
             .read()
             .unwrap()
             .get(&canonical)
+            .filter(|file| stays_below_root(file))
             .cloned()?;
+        if self.is_outside(&rel) {
+            return None;
+        }
         // The stored path is relative to the scan root; callers open it, so the
         // absolute path is returned by joining the root back on. This is the
         // one accessor that resolves a key to a real file, so it is the one
         // place the join lives.
         Some(self.resolve_path(&rel))
+    }
+
+    /// Whether a file is from a tree outside the workspace, which a saved index
+    /// is not enough to go and read.
+    fn is_outside(&self, file: &str) -> bool {
+        let roots = self.file_roots.read().unwrap();
+        let sources = self.sources.read().unwrap();
+        roots
+            .get(file)
+            .zip(sources.as_ref())
+            .and_then(|(root, sources)| sources.get(root))
+            .is_some_and(|source| source.outside)
     }
 
     /// Where a symbol's source sits in `content`, the text of its file as it
@@ -1849,12 +1905,13 @@ impl AstIndex {
 
     /// Recursively scan and parse a real repository directory into the Merkle AST CAS
     pub fn scan_directory(&self, root: &Path) -> std::io::Result<ScanSummary> {
-        let listed = source_files(root)?;
-
         // The absolute root the relative keys are resolved against. Symbol keys
         // are stored relative to it, so joining it back on is the only place the
         // filesystem sees an absolute path.
-        let abs_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let abs_root = real_path(root);
+        // Listed before they are read, so that a file changed in between looks
+        // different the next time.
+        let listed = source_files(&abs_root)?;
         *self.scan_root.write().unwrap() = Some(abs_root.clone());
 
         // Read the files first, dropping what each contributed last time, so a
@@ -1863,6 +1920,16 @@ impl AstIndex {
             .par_iter()
             .map(|file| std::fs::read_to_string(&file.path).ok())
             .collect();
+        let source = Source {
+            scip: false,
+            files: listed
+                .par_iter()
+                .zip(&texts)
+                .map(|(file, text)| (file.key.clone(), digest(text.as_deref())))
+                .collect(),
+            seen: listed.clone(),
+            outside: false,
+        };
         let mut files: Vec<(String, String)> = Vec::new();
         let mut unread = Vec::new();
         for (file, text) in listed.iter().zip(texts) {
@@ -1876,12 +1943,27 @@ impl AstIndex {
                 None => unread.push(file.key.clone()),
             }
         }
-        self.zoekt_index
-            .write()
-            .unwrap()
-            .add_documents(files.clone());
+        {
+            // Most of a tree is as it was when it is scanned again.
+            let mut searched = self.zoekt_index.write().unwrap();
+            let changed = files
+                .iter()
+                .filter(|(file, text)| searched.text_of(file) != Some(text))
+                .cloned()
+                .collect();
+            searched.add_documents(changed);
+        }
         let visited: HashSet<String> = listed.into_iter().map(|file| file.key).collect();
         let files_scanned = files.len();
+
+        // The files have the last word on every symbol they declare.
+        {
+            let file_of = self.symbol_to_file.read().unwrap();
+            self.recorded
+                .write()
+                .unwrap()
+                .retain(|symbol| !file_of.get(symbol).is_some_and(|f| visited.contains(f)));
+        }
 
         // Record which root each file was scanned under, so a later scan of a
         // different subtree resolves and purges this one against its own root.
@@ -1906,6 +1988,27 @@ impl AstIndex {
                 (part, n)
             })
             .collect();
+        // What is derived from all files together starts over when these are all
+        // there are. A method that is gone would otherwise go on lending its
+        // return type to every call of its name.
+        let only_this = |sources: &Sources<PathBuf>| {
+            sources
+                .as_ref()
+                .is_some_and(|all| all.keys().all(|root| *root == abs_root))
+        };
+        if unread.is_empty() && only_this(&self.sources.read().unwrap()) {
+            self.method_return_types.write().unwrap().clear();
+            for derived in [
+                &self.file_call_names,
+                &self.type_hierarchy,
+                &self.interface_implementors,
+                &self.di_consumers,
+                &self.di_providers,
+            ] {
+                derived.write().unwrap().clear();
+            }
+        }
+
         let mut nodes_extracted = 0;
         let mut declared = HashSet::new();
         for ((rel, _), (part, n)) in files.iter().zip(parts) {
@@ -1926,6 +2029,11 @@ impl AstIndex {
         self.resolve_reference_edges();
         self.symbol_lines.write().unwrap().clear();
         self.rebuild_reverse_deps();
+        self.sources
+            .write()
+            .unwrap()
+            .get_or_insert_default()
+            .insert(abs_root, source);
 
         Ok(ScanSummary {
             files_scanned,
@@ -2017,13 +2125,18 @@ impl AstIndex {
             .to_string()
     }
 
-    /// Remove everything a single file contributed to the index.
+    /// Remove a file that is gone, its text along with what it declared.
+    fn drop_file(&self, file_path: &str) {
+        self.forget_file(file_path);
+        self.zoekt_index.write().unwrap().remove_document(file_path);
+    }
+
+    /// Remove everything a single file contributed to the graph.
     fn forget_file(&self, file_path: &str) {
         let previous = self.file_to_symbols.write().unwrap().remove(file_path);
         self.file_call_names.write().unwrap().remove(file_path);
         self.pending_refs.write().unwrap().remove(file_path);
         self.file_roots.write().unwrap().remove(file_path);
-        self.zoekt_index.write().unwrap().remove_document(file_path);
         self.forgotten_files
             .write()
             .unwrap()
@@ -2106,7 +2219,7 @@ impl AstIndex {
             // If the key is an absolute path, it is a non-portable key
             // that must be purged when rescanning.
             if Path::new(&file_path).is_absolute() || file_path.contains(':') {
-                self.forget_file(&file_path);
+                self.drop_file(&file_path);
                 continue;
             }
             // Resolve against the root this file was scanned under, not the
@@ -2119,7 +2232,7 @@ impl AstIndex {
                 .unwrap_or(abs_root);
             let on_disk = root.join(&file_path);
             if root == abs_root || !on_disk.exists() {
-                self.forget_file(&file_path);
+                self.drop_file(&file_path);
             }
         }
     }
@@ -4102,7 +4215,10 @@ impl AstIndex {
     /// is written next would replace it.
     fn payload_to_update(path: &Path) -> std::io::Result<PersistedIndex> {
         match Self::load_payload(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PersistedIndex::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PersistedIndex {
+                sources: Some(BTreeMap::new()),
+                ..Default::default()
+            }),
             read => read,
         }
     }
@@ -4134,14 +4250,24 @@ impl AstIndex {
 
         let _lock = IndexLock::acquire(&abs_path).map_err(|e| explain_denied(&abs_path, e))?;
 
+        let up_to_date = !self.is_behind(&abs_path);
         let mut payload = Self::payload_to_update(&abs_path)?;
 
         payload.format_version = INDEX_FORMAT_VERSION;
+        if self.recorded.read().unwrap().contains(symbol) {
+            payload.recorded.insert(symbol.to_string());
+        } else {
+            payload.recorded.remove(symbol);
+        }
         payload.nodes.insert(symbol.to_string(), node);
 
         let json = serde_json::to_string_pretty(&payload)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         write_atomically(&abs_path, json.as_bytes()).map_err(|e| explain_denied(&abs_path, e))?;
+        // Unless somebody else wrote there first, and has something to be read.
+        if up_to_date {
+            *self.saved_as.write().unwrap() = stamp(&abs_path);
+        }
         Ok(abs_path)
     }
 
@@ -4158,6 +4284,8 @@ impl AstIndex {
         }
 
         let _lock = IndexLock::acquire(&abs_path).map_err(|e| explain_denied(&abs_path, e))?;
+
+        let up_to_date = !self.is_behind(&abs_path);
 
         // Merge over whatever is on disk now rather than replacing it. Another
         // agent may have recorded a symbol since this process loaded, and
@@ -4178,6 +4306,24 @@ impl AstIndex {
         for file in self.forgotten_files.read().unwrap().iter() {
             payload.file_call_names.remove(file);
             payload.file_to_symbols.remove(file);
+        }
+
+        // The same for what is derived from all files together, when this index
+        // was made from every tree that one was.
+        if let (Some(theirs), Some(ours)) = (&payload.sources, &*self.sources.read().unwrap()) {
+            let workspace = workspace_of(&abs_path);
+            let known: HashSet<String> = ours
+                .keys()
+                .map(|root| portable_root(root, &workspace))
+                .collect();
+            if theirs.keys().all(|root| known.contains(root)) {
+                payload.method_return_types.clear();
+                payload.file_call_names.clear();
+                payload.type_hierarchy.clear();
+                payload.interface_implementors.clear();
+                payload.di_consumers.clear();
+                payload.di_providers.clear();
+            }
         }
 
         payload.format_version = INDEX_FORMAT_VERSION;
@@ -4203,11 +4349,31 @@ impl AstIndex {
         payload
             .di_providers
             .extend(self.di_providers.read().unwrap().clone());
+        {
+            let nodes = self.nodes.read().unwrap();
+            payload
+                .recorded
+                .retain(|symbol| !nodes.contains_key(symbol));
+            payload
+                .recorded
+                .extend(self.recorded.read().unwrap().iter().cloned());
+        }
+        if let Some(sources) = self.sources.read().unwrap().as_ref() {
+            let workspace = workspace_of(&abs_path);
+            let stored = payload.sources.get_or_insert_default();
+            for (root, source) in sources {
+                stored.insert(portable_root(root, &workspace), source.clone());
+            }
+        }
 
         let json = serde_json::to_string_pretty(&payload)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
         write_atomically(&abs_path, json.as_bytes()).map_err(|e| explain_denied(&abs_path, e))?;
+
+        if up_to_date {
+            *self.saved_as.write().unwrap() = stamp(&abs_path);
+        }
 
         // Recorded so the next save does not have to re-apply them.
         self.forgotten_symbols.write().unwrap().clear();
@@ -4232,39 +4398,46 @@ impl AstIndex {
             std::env::current_dir()?.join(file_path)
         };
 
+        let saved_as = stamp(&abs_path);
         let payload = Self::load_payload(&abs_path)?;
 
-        // The keys are relative to the workspace, so a repository that moved
-        // still resolves. The workspace is where the index lives: the parent of
-        // its `.axiom` directory. `<workspace>/.axiom/index.json` gives
-        // `<workspace>`; anything shallower falls back to the index's own
-        // parent, which is correct when the index is not under a `.axiom`.
-        let scan_root = abs_path
-            .parent()
-            .and_then(|axiom_dir| {
-                if axiom_dir.file_name().and_then(|n| n.to_str()) == Some(".axiom") {
-                    axiom_dir.parent()
-                } else {
-                    Some(axiom_dir)
+        // The roots in the index are relative to the workspace it lives in, so a
+        // repository that moved still resolves. An index from before roots were
+        // recorded is taken to be of the whole workspace.
+        let workspace = workspace_of(&abs_path);
+        let mut file_roots: HashMap<String, PathBuf> = payload
+            .file_to_symbols
+            .keys()
+            .map(|file| (file.clone(), workspace.clone()))
+            .collect();
+        let sources: Sources<PathBuf> = payload.sources.map(|stored| {
+            let resolve = |(root, source): (String, Source)| match root_in(&workspace, &root) {
+                Some(root) => (root, source),
+                None => {
+                    let outside = true;
+                    (PathBuf::from(root), Source { outside, ..source })
                 }
-            })
-            .map(|p| p.to_path_buf());
+            };
+            stored.into_iter().map(resolve).collect()
+        });
+        let is_outside = |root: &PathBuf| {
+            let named = sources.as_ref().and_then(|all| all.get(root));
+            named.is_some_and(|source| source.outside)
+        };
+        for (root, source) in sources.iter().flatten() {
+            file_roots.extend(source.files.keys().map(|f| (f.clone(), root.clone())));
+        }
 
         // The searchable text is not stored in the index: it would duplicate the
-        // working tree and go stale against it. The scan recorded which files it
-        // read, so re-read them here, joining the relative key back onto the
-        // workspace root. Files that have since moved or been deleted are
-        // skipped, which costs their text search rather than the whole load.
-        let recorded: Vec<&String> = payload.file_to_symbols.keys().collect();
-        let texts = recorded
+        // working tree and go stale against it. Every file the index was made
+        // from is read again here. One that has since moved or been deleted is
+        // skipped, which costs its text search rather than the whole load.
+        let texts = file_roots
             .par_iter()
-            .filter_map(|file_path| {
-                let on_disk = match (&scan_root, Path::new(file_path).is_absolute()) {
-                    (Some(root), false) => root.join(file_path),
-                    _ => PathBuf::from(file_path),
-                };
-                let text = std::fs::read_to_string(on_disk).ok()?;
-                Some((file_path.to_string(), text))
+            .filter(|(file, root)| stays_below_root(file) && !is_outside(root))
+            .filter_map(|(file, root)| {
+                let text = std::fs::read_to_string(root.join(file)).ok()?;
+                Some((file.clone(), text))
             })
             .collect();
         let mut zoekt = ZoektIndex::new();
@@ -4275,15 +4448,6 @@ impl AstIndex {
         for (file, symbols) in &payload.file_to_symbols {
             for symbol in symbols {
                 symbol_to_file.insert(symbol.clone(), file.clone());
-            }
-        }
-
-        // A loaded index shares one root, the workspace, so every file resolves
-        // against it. A subtree scanned separately later gets its own root then.
-        let mut file_roots = HashMap::new();
-        if let Some(root) = &scan_root {
-            for file in payload.file_to_symbols.keys() {
-                file_roots.insert(file.clone(), root.clone());
             }
         }
 
@@ -4311,13 +4475,16 @@ impl AstIndex {
             di_providers: RwLock::new(payload.di_providers),
             forgotten_symbols: RwLock::new(HashSet::new()),
             forgotten_files: RwLock::new(HashSet::new()),
-            scan_root: RwLock::new(scan_root),
+            scan_root: RwLock::new(Some(workspace)),
             file_roots: RwLock::new(file_roots),
             symbol_to_file: RwLock::new(symbol_to_file),
             // Both are scan-scoped. A loaded index already carries the edges
             // they were used to produce, in the nodes' own dependencies.
             symbol_lines: RwLock::new(HashMap::new()),
             pending_refs: RwLock::new(HashMap::new()),
+            sources: RwLock::new(sources),
+            recorded: RwLock::new(payload.recorded.into_iter().collect()),
+            saved_as: RwLock::new(saved_as),
         };
         index.rebuild_reverse_deps();
         Ok(index)
@@ -4401,8 +4568,9 @@ pub struct ScanSummary {
     pub files_scanned: usize,
     pub nodes_indexed: usize,
     pub total_symbols: usize,
-    /// Files that are part of the tree and could not be read as text. What the
-    /// index held about them from before is still there.
+    /// Files that are part of the tree and could not be read as text, or that a
+    /// SCIP index places outside it. What the index held about them from before is
+    /// still there.
     pub unread: Vec<String>,
 }
 

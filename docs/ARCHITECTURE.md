@@ -308,6 +308,15 @@ read came from. `axiom scan` and `axiom watch` are the deliberate exception: the
 anchor to the local `.axiom/index.json` and nothing above it, because a scan
 states what one tree contains and must not fold an ancestor index into it.
 
+The index records a hash of every file it was made from, and the server compares
+them with the tree before each request. When something changed it scans again, in
+memory: only `axiom scan` and mutations write `index.json`. When it cannot, as
+with an index that came from SCIP, the answer carries `index_stale` with the
+reason and the files. Listing the tree is most of what that comparison costs,
+and it is paid by every request: about 150 ms on 3,314 files, against 14 to 26 ms
+on 669. Watching the file system instead would be faster and would have to be
+trusted not to miss an event.
+
 ---
 
 ## Part 3: Designed, and not built

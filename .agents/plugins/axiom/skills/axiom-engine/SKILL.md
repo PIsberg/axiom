@@ -23,6 +23,8 @@ Before making edits, look up symbol dependencies, exact signatures, and hashes:
 }
 ```
 
+Answers follow edits, so there is no need to scan again after one. If any answer has an `index_stale` field, it is from before the files it names changed: do not rely on it for those.
+
 ### 2. Compute Predictive Blast Radius
 Determine which test suites are impacted by changes to the symbol:
 ```json

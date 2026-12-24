@@ -219,8 +219,31 @@ fn tool_payload(resp: &axiom_core::mcp::JsonRpcResponse) -> serde_json::Value {
         })
 }
 
+/// Say on stderr that an answer is older than the code, when it is.
+fn warn_if_stale(stale: Option<&serde_json::Value>) {
+    let Some(stale) = stale else { return };
+    eprintln!("Warning: {}", stale["reason"].as_str().unwrap_or_default());
+    for file in stale["changed_files"].as_array().into_iter().flatten() {
+        eprintln!("  {}", file.as_str().unwrap_or_default());
+    }
+}
+
+/// The server's index, in step with the code, for a command that reads it
+/// without going through a request.
+fn index_now(server: &AxiomMcpServer) -> &axiom_ast::AstIndex {
+    match server.catch_up() {
+        Ok(stale) => warn_if_stale(stale.as_ref()),
+        Err(damaged) => {
+            eprintln!("Error: {damaged}");
+            std::process::exit(2);
+        }
+    }
+    &server.ast_index
+}
+
 /// Report an error payload and stop, or hand back the payload.
 fn payload_or_exit(payload: serde_json::Value) -> serde_json::Value {
+    warn_if_stale(payload.get("index_stale"));
     if let Some(err) = payload.get("error").and_then(|e| e.as_str()) {
         eprintln!("Error: {err}");
         if let Some(candidates) = payload.get("candidates").and_then(|c| c.as_array()) {
@@ -1044,10 +1067,13 @@ async fn main() -> Result<()> {
             let symbol = if ledger.iter().any(|a| a.symbol_path == symbol) {
                 symbol
             } else {
-                if let Err(damaged) = server.check_workspace() {
-                    println!("❌ CANNOT TELL what '{symbol}' names: {damaged}");
-                    println!("   The symbol's full key does not need the index.");
-                    std::process::exit(2);
+                match server.catch_up() {
+                    Ok(stale) => warn_if_stale(stale.as_ref()),
+                    Err(damaged) => {
+                        println!("❌ CANNOT TELL what '{symbol}' names: {damaged}");
+                        println!("   The symbol's full key does not need the index.");
+                        std::process::exit(2);
+                    }
                 }
                 let indexed = server.ast_index.list_symbols();
                 let mut named: Vec<&str> = ledger
@@ -1320,7 +1346,7 @@ async fn main() -> Result<()> {
             println!(" Source Files Scanned:       {}", summary.files_scanned);
             if !summary.unread.is_empty() {
                 println!(
-                    " Not Readable as Text:       {} ({})",
+                    " Files Not Read:             {} ({})",
                     summary.unread.len(),
                     summary.unread.join(", ")
                 );
@@ -1369,32 +1395,30 @@ async fn main() -> Result<()> {
                 .unwrap_or(100)
                 .clamp(60, 160);
 
-            let index_file = axiom_dir.join("index.json");
-            let modified =
-                |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-            let mut index = server.ast_index.clone();
-            let mut seen = modified(&index_file);
             loop {
-                let view = dashboard::gather(&index, &axiom_dir, symbol.as_deref(), depth);
+                // Shown beside the frame, since a dashboard of a workspace that
+                // cannot be read is when somebody looks at one.
+                let behind = match server.catch_up() {
+                    Ok(stale) => {
+                        stale.map(|s| s["reason"].as_str().unwrap_or_default().to_string())
+                    }
+                    Err(damaged) => Some(damaged),
+                };
+                let index = &server.ast_index;
+                let view = dashboard::gather(index, &axiom_dir, symbol.as_deref(), depth);
                 let frame = dashboard::render(&view, width, color, live.then_some(interval));
+                if live {
+                    print!("\x1b[H\x1b[2J");
+                }
+                print!("{frame}");
+                io::stdout().flush()?;
+                if let Some(behind) = behind {
+                    eprintln!("{behind}");
+                }
                 if !live {
-                    print!("{frame}");
                     break;
                 }
-                print!("\x1b[H\x1b[2J{frame}");
-                io::stdout().flush()?;
                 tokio::time::sleep(std::time::Duration::from_secs(interval.max(1))).await;
-
-                // A scan rewrites the index. Showing the counts and the blast
-                // radius the dashboard started with would be a stale frame
-                // presented as a live one, so a changed index is read again.
-                let now = modified(&index_file);
-                if now != seen {
-                    if let Ok(fresh) = axiom_ast::AstIndex::load_from_disk(&index_file) {
-                        index = Arc::new(fresh);
-                    }
-                    seen = now;
-                }
             }
         }
 
@@ -1464,8 +1488,8 @@ async fn main() -> Result<()> {
             // "SLSA Level 4+ Seal: ed25519_verified" while touching nothing. The
             // name promises an export, so write one: a summary a human or a
             // commit hook can actually read.
+            let symbols = index_now(&server).list_symbols();
             let root = server.tree_crdt.compute_tree_merkle_root();
-            let symbols = server.ast_index.list_symbols();
             let out_dir = std::path::Path::new(".axiom");
             std::fs::create_dir_all(out_dir)?;
             let out = out_dir.join("export.md");
@@ -1551,7 +1575,7 @@ async fn main() -> Result<()> {
                     std::process::exit(2);
                 }
             };
-            let (applied, matches) = match server.ast_index.search(&query, parsed, max) {
+            let (applied, matches) = match index_now(&server).search(&query, parsed, max) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("Error: {}", e);

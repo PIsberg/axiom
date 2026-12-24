@@ -57,7 +57,7 @@ not fold an ancestor index into it. `tests/server_writes_where_it_reads.rs` and
 
 `read_log` is the one reader for the ledger and the op log: missing or blank is empty, content that
 yields no record is an error. `with_index` still builds a server over a damaged index or op log,
-because `axiom scan` builds one, and `check_workspace` makes every tool, resource and prompt answer
+because `axiom scan` builds one, and `catch_up` makes every tool, resource and prompt answer
 with the file's name until it is repaired. `append_record` closes off a torn last line before writing,
 or the next record becomes the end of it. Patch memory is advisory: a damaged `fix_cache.json` does
 not stop an attestation, which carries `fix_not_recorded` instead.
@@ -66,6 +66,26 @@ There is one op log, `crdt_ops.json`. A binary copy beside it was preferred on r
 its errors dropped, so whenever it fell behind, operations other agents had recorded were missing.
 A `crdt_ops.bin` in an old workspace is a leftover and is ignored.
 `tests/damaged_files_are_not_empty_ones.rs` pins each case.
+
+## Every request catches up with the code first
+
+`catch_up` in `src/fresh.rs` runs before each tool, resource and prompt, and before each CLI command
+that reads the index itself. It reloads an index another process wrote, replays an op log that grew,
+and scans again when a source file changed. The index used to be a snapshot of the last scan, so a
+server went on answering with a function that had been deleted, with nothing to show for it (#105).
+
+- **It does not write the index.** The file may be under version control, and asking a question is not
+  a reason to change it. Mutations and `axiom scan` write it.
+- **An answer it could not bring up to date says so**, in `index_stale` with a reason and the changed
+  files: a tree a SCIP indexer read (a scan would replace what the compiler resolved), one that cannot
+  be read, `AXIOM_AUTO_REFRESH=off`, or an index from before the files it was made from were recorded.
+- **A symbol that is gone is not one nobody had heard of.** `gone` remembers when each symbol left the
+  index, so a test run from before that does not attest it.
+- **Staged changes come off before a scan and go back on after**, or a rollback would restore the text
+  from before the edit.
+
+A new surface that reads the graph goes through `catch_up`; in the CLI that is `index_now`.
+`tests/answers_follow_the_code.rs` pins each of these.
 
 ## Seeding is asked for, not automatic
 
@@ -118,8 +138,8 @@ lock, with the caller's `agent_identity` run through `agent_identity_of`: it is 
 file, index or op log, so without this log a collision is seen by one agent and nobody else.
 
 The op log is replayed before the write's operation is stamped, so its Lamport time is later than
-every recorded one and last-writer-wins agrees with the file. Other symbols' positions in a
-written file are left stale in the index; nothing that writes relies on them.
+every recorded one and last-writer-wins agrees with the file. The saved index keeps the old positions
+of the other symbols in a written file; `catch_up` reads that file again before the next answer.
 
 ## A caller-supplied field that is printed is an injection surface
 

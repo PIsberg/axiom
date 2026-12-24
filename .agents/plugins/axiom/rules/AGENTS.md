@@ -5,6 +5,7 @@ When interacting with a codebase equipped with the Axiom engine, ALWAYS follow t
 1. **Symbol Navigation (`axiom_query_symbol`)**:
    - Query exact AST symbol metadata, declarations, and dependency graphs before modifying code.
    - Use short names or fully-qualified paths.
+   - Answers follow edits, so there is no need to scan again after one. If an answer has an `index_stale` field, it is from before the files it names changed: do not rely on it for those.
 
 2. **Predictive Test Selection (`axiom_get_blast_radius`)**:
    - Before running test suites, query `axiom_get_blast_radius` on target symbols.

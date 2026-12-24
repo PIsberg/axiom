@@ -49,10 +49,11 @@ async fn test_mcp_initialize() {
             "the instructions must name {tool}: {instructions:?}"
         );
     }
-    // And it must say the index is a snapshot, or an agent trusts a stale read.
+    // And how to tell an answer that is older than the code, or an agent trusts
+    // a stale read.
     assert!(
-        instructions.contains("snapshot") || instructions.contains("scan"),
-        "the instructions must say the index is a snapshot: {instructions:?}"
+        instructions.contains("index_stale"),
+        "the instructions must name the field that marks a stale answer: {instructions:?}"
     );
 }
 

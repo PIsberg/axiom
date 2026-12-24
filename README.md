@@ -231,6 +231,16 @@ with hidden directories, `target`, `node_modules` and the like. To index somethi
 git ignores, generated source for example, put it back with a `!` line in a
 `.ignore` file.
 
+**Scan once.** From then on every answer is about the code as it is: before each
+call the server looks for files that were edited, added or removed, and reads the
+tree again when there are any. That look costs 14 to 26 ms on a tree of 669
+files and about 150 ms on one of 3,314, and the first call after an edit 0.2 to
+0.5 s and 2.9 to 6.5 s (measured 2026-12-24). It happens in memory and leaves
+`.axiom/index.json` as it was; scan again to save it. An answer that cannot be
+brought up to date, because the index came from SCIP for example, says so in an
+`index_stale` field that names the changed files. `AXIOM_AUTO_REFRESH=off` makes
+every answer do that instead of reading the tree again.
+
 **The server finds that index by walking up from its own working directory.** It
 inherits the working directory of the agent that started it, which is your
 project. Start the server anywhere at or below the directory you scanned and it
@@ -258,7 +268,9 @@ axiom scan --scip index.scip --path .
 `--path` names the project root the index's relative paths resolve against. The
 index is written to `.axiom/index.json` exactly as a normal scan, so every MCP
 tool and CLI command works against it unchanged; `axiom_get_blast_radius` gains
-the most, since its edges are now the compiler's.
+the most, since its edges are now the compiler's. Only the indexer can make that
+index again, so after an edit the answers keep coming from it and say in
+`index_stale` which files have changed since.
 
 Other languages produce a SCIP index the same way, and axiom ingests any of them
 (the format is language-independent):

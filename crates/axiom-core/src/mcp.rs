@@ -47,9 +47,10 @@ const MAX_AGENT_IDENTITY: usize = 128;
 /// What an agent is meant to do with these tools, and in what order. Returned
 /// from `initialize`, which is where MCP expects a server to say so.
 const INSTRUCTIONS: &str = "\
-Axiom indexes a codebase into a symbol graph and answers queries against it. The \
-index is a snapshot from `axiom scan`; it does not track edits made since, so a \
-result reflects the code as last scanned.
+Axiom indexes a codebase into a symbol graph and answers queries against it. Files \
+edited since the last call are read again before a call is answered, so a result \
+is about the code as it is. When it cannot be, the answer has an index_stale \
+field that says why and names the changed files.
 
 A change to one symbol is checked like this:
 1. axiom_query_symbol to read a symbol, its signature and its dependencies. A \
@@ -594,12 +595,11 @@ pub struct AxiomMcpServer {
     /// the next read would not look. Recording the directory here and deriving
     /// every path from it keeps the two together.
     axiom_dir: PathBuf,
-    /// Why the workspace's own files cannot be read, when they cannot.
-    ///
-    /// Building the server still succeeds, since `axiom scan` builds one and is
-    /// how a damaged index is repaired. Answering from it does not: it would be
-    /// an empty index saying that nothing exists.
-    damaged: Option<String>,
+    /// The op log as this last replayed it, and the lock under which the index
+    /// is brought up to date. See `fresh.rs`.
+    pub(crate) replayed: std::sync::Mutex<crate::fresh::Replayed>,
+    /// The symbols that have left the index while this was running, and when.
+    pub(crate) gone: RwLock<HashMap<String, std::time::SystemTime>>,
 }
 
 impl AxiomMcpServer {
@@ -745,10 +745,10 @@ impl AxiomMcpServer {
         // file, which is all there is to go on.
         let changed = match (&check.source, check.started) {
             (Some(then), _) => self.source_and_what_is_above(symbol).as_ref() != Ok(then),
-            (None, Some(started)) => self
-                .ast_index
-                .file_of_symbol(symbol)
-                .is_some_and(|file| changed_after(&file, started)),
+            (None, Some(started)) => match self.ast_index.file_of_symbol(symbol) {
+                Some(file) => changed_after(&file, started),
+                None => self.gone_since(symbol, started),
+            },
             (None, None) => false,
         };
         if changed {
@@ -910,7 +910,7 @@ impl AxiomMcpServer {
     /// Catch up with what other agents recorded, so the next operation's Lamport
     /// stamp is later than theirs and last-writer-wins agrees with the order the
     /// changes were made in.
-    fn replay_op_log(&self) -> Result<()> {
+    pub(crate) fn replay_op_log(&self) -> Result<()> {
         for op in load_crdt_ops(&self.op_log_path())? {
             self.tree_crdt.apply_op(op);
         }
@@ -933,7 +933,7 @@ impl AxiomMcpServer {
         if let Err(e) = append_crdt_op(&self.op_log_path(), &op) {
             return json!({ "error": format!("could not record the mutation: {e}") });
         }
-        self.ast_index.set_content(symbol, content);
+        self.ast_index.record_content(symbol, content);
 
         let mut answer = json!({
             "status": status,
@@ -1076,20 +1076,6 @@ impl AxiomMcpServer {
     /// not depend on what happens to be above it. A test that constructs a
     /// server through `new` is really testing this machine's directory tree.
     pub fn with_index(index_path: Option<&std::path::Path>) -> Result<Self> {
-        let mut damaged = None;
-        let ast_index = match index_path.map(|path| (path, AstIndex::load_from_disk(path))) {
-            Some((_, Ok(index))) => index,
-            Some((path, Err(e))) if e.kind() != std::io::ErrorKind::NotFound => {
-                damaged = Some(format!(
-                    "{} exists but could not be read, so nothing can be answered from it: {e}. Run 'axiom scan' in the workspace to rebuild it.",
-                    path.display()
-                ));
-                AstIndex::new()
-            }
-            _ => AstIndex::new(),
-        };
-        let ast_index = Arc::new(ast_index);
-
         // Reads and writes share one directory. When an index was discovered,
         // it is that index's own `.axiom`; otherwise it is `<cwd>/.axiom`, so a
         // server started with no index still writes somewhere consistent.
@@ -1106,33 +1092,31 @@ impl AxiomMcpServer {
         // last-writer-wins rule cannot order a tie it cannot see.
         let tree_crdt = Arc::new(TreeCrdt::new(std::process::id()));
 
-        // Replay what other agents have recorded, so this server starts from the
-        // shared state rather than an empty tree of its own.
-        {
-            match load_crdt_ops(&axiom_dir.join("crdt_ops.json")) {
-                Ok(ops) => ops.into_iter().for_each(|op| {
-                    tree_crdt.apply_op(op);
-                }),
-                Err(e) => damaged = damaged.or(Some(e.to_string())),
-            }
-        }
-
         // Advisory, so a damaged one is reported and does not stop the server.
         let initial_fixes = load_fix_cache(&axiom_dir.join("fix_cache.json")).unwrap_or_else(|e| {
             eprintln!("Warning: patch memory is unavailable: {e}");
             FixCache::new()
         });
 
-        Ok(Self {
+        let server = Self {
             verifications: Arc::new(RwLock::new(HashMap::new())),
             staged_mutations: Arc::new(RwLock::new(HashMap::new())),
             verified_fix_cache: Arc::new(RwLock::new(initial_fixes)),
-            ast_index,
+            ast_index: Arc::new(AstIndex::new()),
             wasi_engine,
             tree_crdt,
             axiom_dir,
-            damaged,
-        })
+            replayed: Default::default(),
+            gone: Default::default(),
+        };
+        if index_path.is_none() {
+            // One that is there was not asked for. One written later is.
+            server.ast_index.disregard(&server.index_path());
+        }
+        // What cannot be read is refused by every request until it can be, and
+        // not here, since `axiom scan` builds a server too and is the repair.
+        let _ = server.read_workspace();
+        Ok(server)
     }
 
     /// Look for the toolchains of the languages in the index, so that the first
@@ -1212,9 +1196,7 @@ impl AxiomMcpServer {
                     },
                     // The loop these tools are for, in the field MCP provides so
                     // a client can put it in front of the model without the
-                    // agent having to discover the order by trial. The index is
-                    // a snapshot taken by `axiom scan`; a change on disk since
-                    // then is not reflected until the next scan.
+                    // agent having to discover the order by trial.
                     "instructions": INSTRUCTIONS
                 })),
                 error: None,
@@ -1499,7 +1481,15 @@ impl AxiomMcpServer {
     }
 
     fn handle_resource_read(&self, uri: &str) -> Result<Value, String> {
-        self.check_workspace()?;
+        let stale = self.catch_up()?;
+        let mut answer = self.resource(uri)?;
+        if let (Some(stale), Some(answer)) = (stale, answer.as_object_mut()) {
+            answer.insert("index_stale".to_string(), stale);
+        }
+        Ok(answer)
+    }
+
+    fn resource(&self, uri: &str) -> Result<Value, String> {
         if uri == "axiom://symbols" {
             let symbols = self.ast_index.symbol_paths();
             return Ok(json!({
@@ -1690,7 +1680,17 @@ impl AxiomMcpServer {
     }
 
     fn handle_prompt_get(&self, name: &str, args: &Value) -> Result<Value, String> {
-        self.check_workspace()?;
+        let stale = self.catch_up()?;
+        let mut prompt = self.prompt(name, args)?;
+        if let (Some(stale), Some(Value::String(text))) =
+            (stale, prompt.pointer_mut("/messages/0/content/text"))
+        {
+            text.push_str(&format!("\n\n### Index is stale:\n{stale}"));
+        }
+        Ok(prompt)
+    }
+
+    fn prompt(&self, name: &str, args: &Value) -> Result<Value, String> {
         Self::check_required_prompt_arguments(name, args)?;
 
         match name {
@@ -1816,15 +1816,21 @@ impl AxiomMcpServer {
         }
     }
 
-    /// Refuse to answer from a workspace whose own files could not be read.
-    pub fn check_workspace(&self) -> Result<(), String> {
-        self.damaged.clone().map_or(Ok(()), Err)
+    /// Run a tool on an index that is up to date, or with an answer that says how
+    /// it is not.
+    async fn execute_tool(&self, tool_name: &str, args: Value) -> Result<Value> {
+        let stale = match self.catch_up() {
+            Ok(stale) => stale,
+            Err(damaged) => return Ok(json!({ "error": damaged })),
+        };
+        let mut answer = self.run_tool(tool_name, args).await?;
+        if let (Some(stale), Some(answer)) = (stale, answer.as_object_mut()) {
+            answer.insert("index_stale".to_string(), stale);
+        }
+        Ok(answer)
     }
 
-    async fn execute_tool(&self, tool_name: &str, args: Value) -> Result<Value> {
-        if let Err(damaged) = self.check_workspace() {
-            return Ok(json!({ "error": damaged }));
-        }
+    async fn run_tool(&self, tool_name: &str, args: Value) -> Result<Value> {
         match tool_name {
             "axiom_query_symbol" => {
                 let raw_symbol = match required_str(&args, "symbol_path") {

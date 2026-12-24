@@ -17,7 +17,7 @@
 //! over them, rest on resolved edges rather than string matches a comment or a
 //! same-named local could forge.
 
-use crate::{AstIndex, ScanSummary};
+use crate::{AstIndex, ScanSummary, Source, digest, stays_below_root};
 use protobuf::Message;
 use scip::types::Index;
 use std::collections::{HashMap, HashSet};
@@ -140,9 +140,7 @@ impl AstIndex {
         index: &Index,
         project_root: &Path,
     ) -> std::io::Result<ScanSummary> {
-        let abs_root = project_root
-            .canonicalize()
-            .unwrap_or_else(|_| project_root.to_path_buf());
+        let abs_root = crate::real_path(project_root);
         *self.scan_root.write().unwrap() = Some(abs_root.clone());
 
         // Every symbol defined anywhere in the index. A reference to one of
@@ -198,20 +196,29 @@ impl AstIndex {
 
         let mut files_scanned = 0usize;
         let mut nodes_indexed = 0usize;
+        let mut read = HashMap::new();
+        let mut unread = Vec::new();
 
         for doc in &index.documents {
             let rel = doc.relative_path.replace('\\', "/");
             if rel.is_empty() {
                 continue;
             }
+            if !stays_below_root(&rel) {
+                unread.push(rel);
+                continue;
+            }
             files_scanned += 1;
-            self.forget_file(&rel);
+            self.drop_file(&rel);
 
+            let on_disk = std::fs::read_to_string(abs_root.join(&rel)).ok();
+            if let Some(text) = &on_disk {
+                read.insert(rel.clone(), digest(Some(text)));
+            }
             let content = if !doc.text.is_empty() {
                 doc.text.clone()
             } else {
-                let on_disk = abs_root.join(&rel);
-                std::fs::read_to_string(&on_disk).unwrap_or_default()
+                on_disk.unwrap_or_default()
             };
 
             if !content.is_empty() {
@@ -239,12 +246,25 @@ impl AstIndex {
         }
 
         self.rebuild_reverse_deps();
+        self.sources
+            .write()
+            .unwrap()
+            .get_or_insert_default()
+            .insert(
+                abs_root,
+                Source {
+                    scip: true,
+                    files: read,
+                    seen: Vec::new(),
+                    outside: false,
+                },
+            );
 
         Ok(ScanSummary {
             files_scanned,
             nodes_indexed,
             total_symbols: self.nodes.read().unwrap().len(),
-            unread: Vec::new(),
+            unread,
         })
     }
 }
