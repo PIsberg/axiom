@@ -18,6 +18,10 @@ use std::time::Duration;
 /// Feed the given lines to `axiom serve` and return the response lines it
 /// wrote to stdout.
 fn serve(lines: &[&str]) -> Vec<serde_json::Value> {
+    serve_bytes((lines.join("\n") + "\n").as_bytes())
+}
+
+fn serve_bytes(input: &[u8]) -> Vec<serde_json::Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_axiom"))
         .arg("serve")
         .stdin(Stdio::piped())
@@ -28,9 +32,7 @@ fn serve(lines: &[&str]) -> Vec<serde_json::Value> {
 
     {
         let mut stdin = child.stdin.take().expect("stdin");
-        for line in lines {
-            writeln!(stdin, "{line}").expect("write request");
-        }
+        stdin.write_all(input).expect("write requests");
         // Dropping stdin closes it, so the read loop reaches EOF and the
         // process exits rather than blocking this test.
     }
@@ -79,6 +81,53 @@ fn a_line_that_is_not_json_is_a_parse_error_with_a_null_id() {
     // The valid request that followed is still answered, so one bad line does
     // not derail the session.
     assert_eq!(responses[1]["id"], serde_json::json!(7));
+}
+
+/// Each of these left the client waiting for an answer to id 3, or for any
+/// answer at all: a request with no method was answered with no id, and one
+/// byte that is not text ended the session.
+#[test]
+fn a_message_that_makes_no_sense_costs_only_itself() {
+    let input = b"{\"jsonrpc\":\"2.0\",\"id\":3}\n\xff\xfe\n{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}\n";
+    let responses = serve_bytes(input);
+    let codes: Vec<_> = responses
+        .iter()
+        .map(|r| (r["id"].clone(), r["error"]["code"].clone()))
+        .collect();
+    let null = serde_json::Value::Null;
+    assert_eq!(
+        codes,
+        [
+            (3.into(), (-32600).into()),
+            (null.clone(), (-32700).into()),
+            (4.into(), null)
+        ],
+        "{responses:#?}"
+    );
+}
+
+/// A client asks with a ping whether the server is still there, and gives up on
+/// one that does not answer. That was every server with a test suite running,
+/// and the answer after it was "method not found".
+#[test]
+fn a_ping_is_answered_while_a_tool_runs() {
+    let slow = if cfg!(windows) {
+        "ping -n 5 127.0.0.1"
+    } else {
+        "sleep 4"
+    };
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "axiom_run_tests", "arguments": { "command": slow } }
+    });
+    let responses = serve(&[
+        &call.to_string(),
+        r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+    ]);
+    let ids: Vec<_> = responses.iter().map(|r| r["id"].clone()).collect();
+    assert_eq!(ids, [2, 1, 3], "the rest in the order they were sent");
+    assert_eq!(responses[0]["result"], serde_json::json!({}));
 }
 
 /// A WebAssembly guest runs inside the server, and it inherited the server's

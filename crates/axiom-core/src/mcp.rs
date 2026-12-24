@@ -1016,6 +1016,16 @@ impl AxiomMcpServer {
         }
     }
 
+    /// The answer to a ping, which needs nothing from the server but its being there.
+    pub fn pong(id: Value) -> JsonRpcResponse {
+        JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: Some(json!({})),
+            error: None,
+        }
+    }
+
     pub async fn handle_request(&self, req: JsonRpcRequest) -> JsonRpcResponse {
         let id = req.id.unwrap_or(Value::Null);
         match req.method.as_str() {
@@ -1040,6 +1050,8 @@ impl AxiomMcpServer {
                 })),
                 error: None,
             },
+
+            "ping" => Self::pong(id),
 
             "resources/list" => JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),

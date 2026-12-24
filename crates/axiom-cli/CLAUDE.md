@@ -59,6 +59,14 @@ The README's animation, `docs/images/dashboard.svg`, is recorded rather than dra
 `dashboard --once --color always` after each step. A change to the dashboard's layout makes it
 stale, so re-run the script in the same change.
 
+## `serve` always answers
+
+`src/serve.rs` reads on a thread of its own and handles one request at a time in the order they came,
+since a question asked after a change means the code as changed. Only a ping overtakes: a client uses
+it to find out whether the server is alive, and it used to wait behind a running test suite. A request
+that panics, a line that is not text and a message with no method each get an error with the id they
+came with, if there was one, and the session goes on. `tests/serve_protocol.rs` pins it.
+
 ## Driving the server by hand is often faster than writing a test
 
 It is a stdio program, so piping JSON-RPC lines into `axiom serve` gives a full session. See the
