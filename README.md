@@ -29,11 +29,11 @@ snippet in that symbol's own language, and gets an answer in milliseconds.
 
 ## Three Strengths
 
-### Run only the tests a change can reach
+### Run first the tests a change reaches
 
 The blast radius walks the reverse dependency graph from a changed symbol to the
-tests that can observe it, so an agent runs those tests and skips the rest. On a
-35,452-symbol Java tree with 10,312 tests, a change to one symbol selects a
+tests that use it, so an agent runs those while it works instead of the whole
+suite. On a 35,452-symbol Java tree with 10,312 tests, a change to one symbol selects a
 median of **14 tests** and prunes a median of **99.9%** of the suite (seeded
 sample of 60 symbols), and the selection itself takes a median of 0.33 to 0.45 s
 (measured 2026-12-24). A class that most of the suite goes through selects most
@@ -43,9 +43,12 @@ symbol: the mean pairwise Jaccard overlap between two symbols' selections is
 generic subset. The saving grows with the suite, which makes large, slow test
 suites exactly where the feature earns the most.
 
-Ground truth backs the graph. `axiom cache-validate` breaks symbols on purpose,
-runs the project's own suite, and confirms that every test that really failed
-was one the blast radius selected.
+It is a first pass and not a replacement for the suite, and that too is measured.
+`axiom cache-validate` breaks symbols on purpose and runs the project's own suite.
+On this repository on 2026-12-24 ten such changes made 240 tests fail, and the
+blast radius at depth 2 had picked 84 of them. Most of the others, 137, belong to
+two functions that nearly every request goes through. So run the whole suite once
+before a change is finished.
 
 ### Coordinate many agents on one codebase
 
@@ -62,7 +65,7 @@ every replica. The end-to-end suite pins the same property at larger scale:
 The server keeps an in-memory trigram index over the scanned tree. On 3,314
 source files a text search answers in a median of **0.12 s**, against 0.96 s for
 `git grep` and 1.27 s for `ripgrep` over the 3,229 of them that are Java, the
-three asked in turn for the same eight words. On this repository's 114 files it takes **7 ms**
+three asked in turn for the same eight words. On this repository's 115 files it takes **7 ms**
 (measured 2026-12-24). Nearly all of that is spent looking whether a file has
 changed, because an answer about code that is no longer there costs an agent more
 than the wait. The index is prepaid rather than free: on the Java tree a scan of
@@ -133,9 +136,9 @@ which 10,312 are tests.
 | `axiom bench` (Rust snippet) | 220 ms median with the compile cache off, 125 ms with it on | `rustc` dominates; a cache hit skips it and still runs the binary. 20 iterations. |
 | `axiom swarm --agents 10 --ops 50` | 9.5 ms for 1,000 operations | Zero merge conflicts, replicas converged. |
 
-**Tree B**, this repository: 114 source files, 1,259 indexed symbols, of which
-481 are tests. `axiom scan` took 77 to 236 ms, and a warm call takes a median of
-7 to 10 ms.
+**Tree B**, this repository: 115 source files, 1,273 indexed symbols, of which
+483 are tests. `axiom scan` took 77 to 236 ms, and a warm call takes a median of
+7 to 9 ms.
 
 The blast-radius figures and the latencies of both trees come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
@@ -143,11 +146,11 @@ which asks a running server about each non-test symbol in turn. Its output on
 this repository, at depth 1:
 
 ```text
-suite             481 tests
-non-test symbols  778
-reach >= 1 test   419 of 778 asked
-tests selected    mean 35.6, median 7, max 224
-pruned            mean 92.6%, median 98.5%
+suite             483 tests
+non-test symbols  790
+reach >= 1 test   428 of 790 asked
+tests selected    mean 37.4, median 7, max 235
+pruned            mean 92.2%, median 98.6%
 mean Jaccard      0.03
 ```
 
@@ -157,8 +160,8 @@ test when its own name began with `test_`, so 210 of this repository's own
 tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
-The two trees together show how the value scales: a median of 98.5% pruned on a
-481-test suite, 99.9% on a 10,312-test one, and the wall-clock saving grows with
+The two trees together show how the value scales: a median of 98.6% pruned on a
+483-test suite, 99.9% on a 10,312-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -362,7 +365,7 @@ for the other.
 | `axiom eval --symbol <SYM> -c <CODE>` | Compiles and runs a snippet in the symbol's own language and reports the real outcome |
 | `axiom blast-radius --symbol <SYM> [--depth N] [--format text\|json\|dot]` | The tests that can reach a symbol, and the percentage pruned. `json` is the whole answer with its causal paths; `dot` draws those paths for Graphviz, `\| dot -Tsvg > radius.svg` |
 | `axiom symbol --path <SYM>` | AST node metadata, signature and direct dependencies |
-| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and checks the blast radius selected every test that really failed |
+| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select |
 | `axiom cache-audit --path <DIR>` | Measures what a verdict cache would decide against what the blast radius selects, without caching anything or skipping any test. See [docs/verdict_cache_audit.md](docs/verdict_cache_audit.md) |
 | `axiom bench --iterations <N>` | Measures how long one Rust evaluation takes on this machine: min, median, max, mean |
 | `axiom demo` | Runs an end-to-end demonstration against a seeded fixture workspace |
@@ -380,9 +383,9 @@ for the other.
 
 ## Running Tests
 
-The suite is 478 test functions across 80 integration test files. 43 of those
+The suite is 480 test functions across 81 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 475 of the 478: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+Windows runs 477 of the 480: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
 `execve` race that has no Windows equivalent, so it compiles to nothing there.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is
 the same on every machine:

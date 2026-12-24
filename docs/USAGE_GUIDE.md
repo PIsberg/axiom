@@ -165,9 +165,11 @@ and is usually not worth it: at depth 2 one symbol went from 57 impacted tests t
 146 with no recall gain, and the overlap between the blast radii of unrelated
 symbols rose from 0.00 to 0.19.
 
-**Agent directive**: run the tests in `impacted_tests` rather than the whole
-suite. That is direct references plus calls through an accessor returning the
-type.
+**Agent directive**: while you work, run the tests in `impacted_tests` rather
+than the whole suite. That is direct references plus calls through an accessor
+returning the type. Run the whole suite once before the change is finished: when
+`axiom cache-validate` broke ten symbols of this repository on 2026-12-24, 240
+tests failed and depth 2 had named 84 of them.
 
 `tests_by_depth` goes further than `impacted_tests` does. Depth 2 and beyond are
 tests that reach the symbol through another function or class; they are surveyed
@@ -197,10 +199,10 @@ rather than to the file. Attribution by line is wrong for a nested function; the
 error it makes is charging a sibling rather than charging every test in the file.
 
 Measured on this repository on 2026-12-24 with
-`.github/scripts/blast_radius_stats.py`, 778 non-test symbols against 481 tests at
-depth 1: 419 symbols reach at least one test, and those select a mean of 35.6 and
-a median of 7, pruning a mean of 92.6% and a median of 98.5%. Mean pairwise
-Jaccard overlap between two symbols' answers is 0.03. The 359 symbols that reach
+`.github/scripts/blast_radius_stats.py`, 790 non-test symbols against 483 tests at
+depth 1: 428 symbols reach at least one test, and those select a mean of 37.4 and
+a median of 7, pruning a mean of 92.2% and a median of 98.6%. Mean pairwise
+Jaccard overlap between two symbols' answers is 0.03. The 362 symbols that reach
 no test are the honest answer for a helper nothing exercises directly, not a
 claim that changing one is safe.
 
@@ -638,7 +640,7 @@ carries a claim.
 | `axiom eval --symbol <SYM> -c <CODE>` | Compiles and runs a snippet in the symbol's own language, exiting non-zero if it fails or if nothing could be run. Not a sandbox outside WebAssembly |
 | `axiom symbol --path <SYM>` | Queries AST node metadata and type signatures |
 | `axiom blast-radius --symbol <SYM> [--depth N] [--format text\|json\|dot]` | The tests that can reach a symbol, and the percentage pruned. `json` is the whole answer with its causal paths; `dot` draws those paths for Graphviz, `\| dot -Tsvg > radius.svg` |
-| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and checks the blast radius selected every test that really failed |
+| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select. Tests that fail without a change are left out |
 | `axiom cache-audit --path <DIR>` | Measures what a verdict cache would decide against what the blast radius selects, without caching anything or skipping any test |
 | `axiom bench --iterations <N>` | Measures how long one Rust evaluation takes on this machine, reporting min, median, max and mean |
 | `axiom demo` | Runs live end-to-end agent workflow demonstration |

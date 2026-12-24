@@ -440,3 +440,39 @@ change moved none of the counts:
 
 "Would wrongly skip" was 0 when the tree had 54 tests and is 13 now, so the
 condition this document sets for building a cache is not met.
+
+## Ground truth again: most of what broke was not selected (2026-12-24)
+
+`cache-validate --samples 10 --depth 2` on this repository, with the binary and the
+tree of commit 7790af5. Two tests were red before anything was changed, because
+their counts in the docs were not updated yet, and the tool did not leave such
+tests out. It does now. They are subtracted here:
+
+| Symbol that was broken | Tests that failed | Not in the blast radius | Key did not move |
+|---|---|---|---|
+| `AstIndex::is_behind` | 44 | 42 | 0 |
+| `AstIndex::get_symbol` | 167 | 95 | 24 |
+| `AstIndex::register_inheritance` | 8 | 7 | 7 |
+| `IndexLock::drop` | 5 | 0 | 0 |
+| `Stripper::is_python_template` | 1 | 1 | 1 |
+| `blast_radius_dot` | 1 | 1 | 1 |
+| `AxiomMcpServer::resource` | 10 | 10 | 0 |
+| `TreeOp::decode_batch` | 3 | 0 | 0 |
+| `artifact_cache::enabled` | 0 | 0 | 0 |
+| `is_refused_secret` | 1 | 0 | 0 |
+| Total | 240 | 156 | 33 |
+
+Three causes were found:
+
+- **Depth.** A test that sends a request to the server is three or more calls away
+  from `is_behind` or `resource`. `tests_by_depth` lists tests to depth 3 whatever
+  the depth asked for, and this count is of `impacted_tests` at depth 2.
+- **A function that is only named in a constant.** The parsers are called through
+  the table `AstIndex::PARSERS`. Constants are not symbols, so nothing leads from
+  `register_inheritance`, which the parsers call, back to a test. It selects one
+  test at any depth, and 8 failed.
+- **A test that starts the binary.** No call leads from it into the code it runs.
+
+The selector of main was compared on the same tree. It names no test that this
+version does not, at depth 1 or 2, so these holes are not new. The earlier run
+that found none had six real failures to look at.

@@ -9,7 +9,8 @@ When interacting with a codebase equipped with the Axiom engine, ALWAYS follow t
 
 2. **Predictive Test Selection (`axiom_get_blast_radius`)**:
    - Before running test suites, query `axiom_get_blast_radius` on target symbols.
-   - Run ONLY the impacted test suites identified in `impacted_tests` (typically 80-99% pruned).
+   - While you work, run the tests in `impacted_tests` (typically 80-99% pruned).
+   - Before the change is finished, run the whole suite: a test that `impacted_tests` does not name can still fail.
 
 3. **Sub-Second Sandbox Validation (`axiom_eval_patch`)**:
    - Validate logic hypotheses and test snippets in the native multi-language sandbox.

@@ -14,8 +14,8 @@ superseded, and the two sets are not comparable.
 
 * **Tree A**, `async-test-lib`: 3,314 source files, 35,452 indexed symbols, of
   which 10,312 are tests.
-* **Tree B**, this repository: 114 source files, 1,259 indexed symbols, of which
-  481 are tests.
+* **Tree B**, this repository: 115 source files, 1,273 indexed symbols, of which
+  483 are tests.
 
 ![Nine measured axiom operations on a log scale, from 9.5 ms for a thousand CRDT operations to a 5 s index scan, with the unbuilt microVM tier called out](images/axiom_speed_comparison.svg)
 
@@ -40,7 +40,7 @@ Tree A unless noted.
 | Index the tree (`axiom scan`) | 3.7 s, 4.9 s, 6.3 s | Produces a 214 MB index. Paid once: a running server follows later edits by itself. Tree B: 77 to 236 ms. |
 | A server's first answer | 2.6 s, 2.8 s, 5.1 s | Loading that index and rebuilding the trigram index. Once per session. Three runs, same machine, same tree; the spread is real. Tree B: 40 ms. |
 | `axiom_search_regex`, warm | 127 to 166 ms median | Per call, in a running server, over MCP. Range of the median across three runs. Tree B: 7 ms. |
-| `axiom_query_symbol`, warm | 165 to 203 ms median | Per call. It also reads the symbol's file. Tree B: 10 ms. |
+| `axiom_query_symbol`, warm | 165 to 203 ms median | Per call. It also reads the symbol's file. Tree B: 9 ms. |
 | `axiom_get_blast_radius`, warm | 331 to 452 ms median | Per call. One in ten takes 2.6 to 3.3 s or more. Tree B: 8 ms. |
 | The first call after an edit | 2.9 to 6.5 s | The changed file is read again and the graph worked out anew. On a TypeScript tree of 669 files: 0.2 to 0.5 s. |
 | `git grep --no-index -n` over the same tree | 0.96 s median | For comparison with search. Eight words, three times each, taken in turn with axiom (0.12 s) and `ripgrep` 1.27 s. GNU `grep -rn` from Git for Windows takes 3.0 to 4.7 s, 2.5 s of it in system calls. |
@@ -50,12 +50,12 @@ Tree A unless noted.
 Blast-radius selection across many symbols, from
 `.github/scripts/blast_radius_stats.py` at depth 1:
 
-| | Tree A (sample of 60) | Tree B (all 778) |
+| | Tree A (sample of 60) | Tree B (all 790) |
 |---|---|---|
-| Suite | 10,312 tests | 481 tests |
-| Reach at least one test | 55 of 60 asked | 419 of 778 |
-| Tests selected | mean 309.6, median 14, max 5,930 | mean 35.6, median 7, max 224 |
-| Pruned | mean 97.0%, median 99.9% | mean 92.6%, median 98.5% |
+| Suite | 10,312 tests | 483 tests |
+| Reach at least one test | 55 of 60 asked | 428 of 790 |
+| Tests selected | mean 309.6, median 14, max 5,930 | mean 37.4, median 7, max 235 |
+| Pruned | mean 97.0%, median 99.9% | mean 92.2%, median 98.6% |
 | Mean pairwise Jaccard | 0.01 | 0.03 |
 
 The sample is seeded (`--seed 1`) so it repeats. The population of Tree B is
@@ -80,8 +80,10 @@ repeat: the one that comes with Git for Windows would have made this 25 times.
 
 **Test selection is where the saving is, and its size depends on your suite.**
 The fraction of a second it takes to compute a blast radius is beside the point.
-The point is running 14 tests instead of 10,312. How much wall-clock that saves
-depends entirely on how long those tests take, so no multiplier is offered here, and none should be
+The point is running 14 tests instead of 10,312 while a change is being made. The
+whole suite still has to run once at the end, since the selection misses tests:
+`cache-validate` in [verdict_cache_audit.md](verdict_cache_audit.md) counts them.
+How much wall-clock that saves depends entirely on how long those tests take, so no multiplier is offered here, and none should be
 quoted from this repository. Measure your own.
 
 Read the mean beside the median. A class that most of the suite goes through
@@ -94,8 +96,8 @@ returned the same tests for every symbol would report the same pruning
 percentage and predict nothing. At 0.01 on Tree A, two symbols' answers are
 almost disjoint.
 
-**Symbols that reach no test are not a defect and not a pass.** 359 of Tree B's
-778 reach nothing at depth 1. For a private helper nothing exercises directly
+**Symbols that reach no test are not a defect and not a pass.** 362 of Tree B's
+790 reach nothing at depth 1. For a private helper nothing exercises directly
 that is the honest answer. It is not a statement that changing it is safe.
 
 **Zero-clone setup is not free, it is prepaid.** Querying a running server does

@@ -16,7 +16,7 @@ answer rather than about coverage.
 
 ```bash
 cargo build --release --bin axiom     # Windows needs the MSVC env loaded first, see below
-cargo test --release --all-targets    # 478 tests over 86 binaries; 475 run on Windows, see README
+cargo test --release --all-targets    # 480 tests over 87 binaries; 477 run on Windows, see README
 cargo test --test e2e_test            # one test file
 cargo test test_e2e_same_package      # one test by name substring
 ```
@@ -83,8 +83,8 @@ axiom-core  ──► cli            the MCP server: tool schemas and dispatch
 axiom-cli                      clap subcommands, all of which drive AxiomMcpServer
 ```
 
-Source is 19,599 lines over 27 files as of 2026-12-24. Four files hold most of it:
-`axiom-ast/src/lib.rs` (5,388), `axiom-core/src/mcp.rs` (2,408), `axiom-cli/src/main.rs` (2,077),
+Source is 19,632 lines over 27 files as of 2026-12-24. Four files hold most of it:
+`axiom-ast/src/lib.rs` (5,388), `axiom-core/src/mcp.rs` (2,408), `axiom-cli/src/main.rs` (2,110),
 `axiom-vmm/src/native.rs` (2,051).
 The smaller ones are each one subject: in axiom-ast `strip.rs`, `sources.rs`, `drift.rs`, `edit.rs` and
 `trigram.rs`, in axiom-core `resolve.rs`, `fresh.rs` and `source_write.rs`, in axiom-cli `serve.rs`.
