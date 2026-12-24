@@ -225,7 +225,7 @@ is in `engine`.
 
 | Language of the symbol | Toolchain | `engine` |
 | --- | --- | --- |
-| Rust | `rustc`, then the compiled binary | `tier1_wasi_cranelift` |
+| Rust | `rustc`, then the compiled binary | `tier1_native_rustc` |
 | WAT or wasm snippet | wasmtime Cranelift | `tier1_wasi_cranelift` |
 | Python | `python3`, else `python` | `tier2_native_python` |
 | JavaScript | `node` | `tier2_native_node` |
@@ -252,6 +252,11 @@ the `rustc` tier always has. Set `AXIOM_EVAL_NATIVE=off` to refuse tier 2
 outright. A command that has not finished after `AXIOM_EVAL_TIMEOUT_SECS`
 (default 30) is killed and reported as `TIMEOUT`, so a snippet that never
 terminates cannot hold the session open.
+
+**A WebAssembly module exports its entry point as `run`**, taking and returning
+nothing. It may import WASI preview 1, and it is given no files, network or
+environment. What it prints is in the report's `stdout` and `stderr`. Its memory
+is capped at `AXIOM_SANDBOX_MEMORY_LIMIT_MB`, 256 when unset.
 
 **The compile step is cached; the verdict is not.** Byte-identical source under
 the same toolchain and platform reuses the compiled artifact, and the report's

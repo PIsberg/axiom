@@ -24,10 +24,21 @@ are described below. Nothing else confines what a snippet can do.
 ### The evaluator has two tiers, and only one of them is a sandbox
 
 **Tier 1, WebAssembly under wasmtime.** A `.wat` or `.wasm` snippet is compiled
-by Cranelift and run in a wasmtime instance with a fuel limit and no WASI host
-functions bound. It cannot open a file, make a syscall, or reach the network,
-because nothing is there for it to call. A snippet that loops forever exhausts
-its fuel and traps. This tier is a sandbox in the ordinary sense of the word.
+by Cranelift and run in a wasmtime instance. WASI preview 1 is linked, and the
+instance is given no directory, no socket and no environment, so a module that
+asks to open a file or a connection is told there is none. It can read the clock
+and random bytes, and it can print: its stdout and stderr are captured into the
+report, up to 1 MiB each, and never reach the server's own stdout, which is the
+JSON-RPC channel. A snippet that loops forever exhausts its fuel and traps, one
+asleep in a host call, or looping over an expensive one, is ended at the
+deadline, and it may declare one linear
+memory, capped at `AXIOM_SANDBOX_MEMORY_LIMIT_MB` (256 when unset), and four
+tables of 100,000 entries each. This tier is a
+sandbox in the ordinary sense of the word.
+
+Until 2026-12-24 this section said no WASI host functions were bound. They were,
+with stdout inherited, and a module that called any of them ended the server.
+`crates/axiom-vmm/tests/wasm_guest_is_contained.rs` pins what is described now.
 
 **Tier 2, the real toolchain.** Rust goes to `rustc`, and Python, JavaScript,
 TypeScript, Go, Java, Kotlin and Scala go to their own compilers and

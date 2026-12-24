@@ -1,7 +1,7 @@
 # axiom-vmm
 
 The evaluator. `src/native.rs` (1,776 lines) holds the toolchain recipes, `src/lib.rs` the tier
-selection, `src/artifact_cache.rs` the compiled-output cache, `src/daemon.rs` the pool and its
+selection, `src/wasm.rs` the WebAssembly host, `src/artifact_cache.rs` the compiled-output cache, `src/daemon.rs` the pool and its
 telemetry, `src/sandbox.rs` the kernel-level containment.
 
 Read this before touching a recipe, a timeout, the cache, or anything that decides a verdict.
@@ -34,6 +34,22 @@ widening them until they swallow real failures trades one wrong answer for anoth
 resolves the name first, because comparing the caller's spelling against the stored keys returned
 `None` for every short name, and `None` meant Rust. An ambiguous name is refused with
 `AmbiguousSymbol` and its candidates rather than compiled as whichever language won.
+
+## Tier 1 shares a process with the server, so the guest must not reach it
+
+`src/wasm.rs` uses wasmtime-wasi's async shims and never the sync ones: those call `block_on`, which
+panics inside a runtime, and that took the whole server down for any module that made a WASI call.
+Async also means the deadline ends the guest, since dropping the call drops the store, where a
+blocking one could only be abandoned with its memory. That needs the guest to yield, and fuel does
+not make it: a loop over `random_get` or `memory.fill` ran for four minutes past a 200 ms deadline
+before the epoch ticker. Output goes to memory pipes, because the
+process's stdout is the JSON-RPC channel. Memory is capped because fuel does not count
+`memory.grow`, and capped in total: wasmtime's `memory_size` is per memory, so the number of memories
+and tables is limited beside it. A panic is `EvaluatorUnavailable` and a missed deadline is
+`TIMEOUT`; neither is a verdict on the module.
+`tests/wasm_guest_is_contained.rs` and `a_guest_that_prints_neither_ends_the_session_nor_writes_into_it`
+in axiom-cli pin it. Every other test here used a module with no imports, which is why nothing had
+noticed.
 
 ## Tier 2 is not a sandbox, and the docs must not say it is
 

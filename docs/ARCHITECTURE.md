@@ -55,7 +55,7 @@ flowchart TB
     end
 
     subgraph Vmm ["axiom-vmm: evaluation"]
-        T1["Tier 1: wasmtime, fuel-limited"]
+        T1["Tier 1: wasmtime, fuel- and memory-limited"]
         T2["Tier 2: the real toolchain, host privileges"]
     end
 
@@ -191,9 +191,11 @@ cost four to six seconds, which takes roughly 50 queries to repay. Figures in
 
 ### 2.6 Evaluation, in two tiers
 
-**Tier 1** is `wasmtime` with Cranelift, a fuel limit, and no WASI host functions
-bound. A `.wat` or `.wasm` snippet runs there and can reach nothing outside its
-own linear memory.
+**Tier 1** is `wasmtime` with Cranelift, a fuel limit and a memory limit. WASI
+preview 1 is linked so a module built for it runs, and it is given nothing: no
+directory, no socket, no environment variable. Its stdout and stderr are captured
+into the report. The module runs as a task of its own inside the server, so one that
+crashes the host is an `EVALUATOR_UNAVAILABLE` rather than the end of the session.
 
 **Tier 2** is the real compiler or interpreter for the symbol's language: `rustc`
 for Rust, and the language's own toolchain for Python, JavaScript, TypeScript,
@@ -249,7 +251,7 @@ truth is that nobody looked at it.
 ```json
 {
   "task_id": "auth::service::validate_token",
-  "engine": "tier1_wasi_wasmtime",
+  "engine": "tier1_native_rustc",
   "status": "PASSED",
   "execution_duration_ms": 0.001,
   "blast_radius_nodes": 1,

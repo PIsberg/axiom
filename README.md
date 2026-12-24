@@ -409,8 +409,9 @@ Three properties hold for every evaluation, in every language:
   content-addressed, so a mutation produces a new root rather than overwriting
   the old one.
 
-WebAssembly snippets additionally run inside wasmtime with a fuel limit and no
-host access. The other languages run their real compiler or interpreter as an
+WebAssembly snippets additionally run inside wasmtime with a fuel limit, a memory
+limit (`AXIOM_SANDBOX_MEMORY_LIMIT_MB`, 256 when unset), and no files, network
+or environment to reach. What a module prints comes back in its report. The other languages run their real compiler or interpreter as an
 ordinary child process with the axiom process's own privileges, which is what
 makes their verdicts authentic runs of the code; reserve those tiers for code
 you trust, or set `AXIOM_EVAL_NATIVE=off` to run WebAssembly only.
