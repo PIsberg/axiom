@@ -1038,6 +1038,11 @@ async fn main() -> Result<()> {
             let symbol = if ledger.iter().any(|a| a.symbol_path == symbol) {
                 symbol
             } else {
+                if let Err(damaged) = server.check_workspace() {
+                    println!("❌ CANNOT TELL what '{symbol}' names: {damaged}");
+                    println!("   The symbol's full key does not need the index.");
+                    std::process::exit(2);
+                }
                 let indexed = server.ast_index.list_symbols();
                 let mut named: Vec<&str> = ledger
                     .iter()

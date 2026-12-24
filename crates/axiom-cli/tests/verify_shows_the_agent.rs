@@ -226,6 +226,13 @@ fn a_short_name_the_index_also_gives_another_symbol_is_refused() {
 
     let full = "auth::service::validate_token";
     let (stdout, ok) = verify_in(&dir, &[&args[..], &[full]].concat());
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(ok, "the full key means one symbol:\n{stdout}");
+
+    // An index that cannot be read cannot say there is only one.
+    std::fs::write(dir.join(".axiom/index.json"), "{").expect("damage it");
+    let (stdout, ok) = verify_in(&dir, &[&args[..], &["validate_token"]].concat());
+    assert!(!ok, "{stdout}");
+    let (stdout, ok) = verify_in(&dir, &[&args[..], &[full]].concat());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ok, "the full key does not need the index:\n{stdout}");
 }

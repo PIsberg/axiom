@@ -462,8 +462,7 @@ Record the provenance of a change.
 it has no record of, or one that failed, is refused with an `error` explaining
 which of the two paths to take. So is a check that named a different symbol, and
 a test run whose symbol has been edited since: the code as it is now is not the
-code those tests saw. An attribute or annotation directly above it counts as part
-of it. For a run that named no symbol, an edit anywhere in the symbol's file since
+code those tests saw. The attributes or annotations above it count as part of it. For a run that named no symbol, an edit anywhere in the symbol's file since
 it started counts. A symbol the index does not hold has no file to compare, and its
 `verification_detail` says so.
 

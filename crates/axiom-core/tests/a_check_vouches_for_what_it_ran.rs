@@ -255,10 +255,16 @@ async fn an_attribute_added_above_a_symbol_is_a_change_to_it() {
 
     let source = dir.join("src/lib.rs");
     let text = std::fs::read_to_string(&source).expect("read");
-    let gated = text.replace("pub fn other", "#[cfg(any())]\npub fn other");
-    std::fs::write(&source, gated).expect("edit");
-    let why = attest(&server, "other", &run["task_id"]).await;
-    assert!(refusal(&why).contains("changed since"), "{why}");
+    for gate in [
+        "#[cfg(any())]\n",
+        "# [cfg(any())]\n",
+        "#[cfg(\n    any()\n)]\n\n// Why.\n",
+    ] {
+        let gated = text.replace("pub fn other", &format!("{gate}pub fn other"));
+        std::fs::write(&source, gated).expect("edit");
+        let why = attest(&server, "other", &run["task_id"]).await;
+        assert!(refusal(&why).contains("changed since"), "{why}");
+    }
 
     std::fs::write(&source, text).expect("undo");
     let record = attest(&server, "other", &run["task_id"]).await;

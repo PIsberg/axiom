@@ -998,6 +998,12 @@ impl AstIndex {
         symbol_path: &str,
         content: &str,
     ) -> Result<(usize, usize), String> {
+        let extent = self.source_extent(symbol_path, content)?;
+        Ok((extent.start, extent.end))
+    }
+
+    /// As `locate_source`, with where the attributes above the symbol begin.
+    pub fn source_extent(&self, symbol_path: &str, content: &str) -> Result<SourceExtent, String> {
         let canonical = self
             .get_symbol(symbol_path)
             .ok_or_else(|| {
@@ -1059,7 +1065,103 @@ impl AstIndex {
         while end > start + 1 && raw.get(end - 1).is_some_and(|l| l.trim().is_empty()) {
             end -= 1;
         }
-        Ok((start, end))
+        Ok(SourceExtent {
+            above: Self::above_start(&structure, start),
+            start,
+            end,
+        })
+    }
+
+    /// Where what is written above the declaration on line `start` begins: its
+    /// attributes, annotations or decorators, and the comments and blank lines
+    /// around them. That is the line after the last one belonging to something
+    /// else. `structure` has comments and string literals blanked.
+    fn above_start(structure: &[&str], start: usize) -> usize {
+        let mut above = start;
+        while above > 0 {
+            let mut first = above - 1;
+            if !structure[first].trim().is_empty() {
+                // An attribute may run over several lines, so take lines until
+                // every bracket closed in them was opened in them.
+                let depth = |line: &str| -> i64 {
+                    line.chars()
+                        .map(|c| match c {
+                            '(' | '[' | '{' => 1,
+                            ')' | ']' | '}' => -1,
+                            _ => 0,
+                        })
+                        .sum()
+                };
+                let mut balance = depth(structure[first]);
+                while balance < 0 && first > 0 {
+                    first -= 1;
+                    balance += depth(structure[first]);
+                }
+                if !Self::is_only_attributes(&structure[first..above].join(" ")) {
+                    break;
+                }
+            }
+            above = first;
+        }
+        above
+    }
+
+    /// Whether `text` holds attributes, annotations, decorators or a C++
+    /// template header, and nothing they are attached to.
+    fn is_only_attributes(text: &str) -> bool {
+        let past = |s: &str, open: char, close: char| -> Option<usize> {
+            let mut depth = 0i64;
+            for (i, c) in s.char_indices() {
+                depth += i64::from(c == open) - i64::from(c == close);
+                if depth == 0 {
+                    return Some(i + c.len_utf8());
+                }
+            }
+            None
+        };
+        let mut rest = text.trim();
+        while !rest.is_empty() {
+            let after = if let Some(attribute) = rest.strip_prefix('#') {
+                let attribute = attribute.trim_start();
+                if ["if", "el", "endif"]
+                    .iter()
+                    .any(|d| attribute.starts_with(d))
+                {
+                    // A preprocessor condition, which takes its whole line.
+                    return true;
+                }
+                past(attribute, '[', ']')
+                    .filter(|_| attribute.starts_with('['))
+                    .map(|end| &attribute[end..])
+            } else if rest.starts_with("[[") {
+                past(rest, '[', ']').map(|end| &rest[end..])
+            } else if let Some(header) = rest.strip_prefix("template") {
+                let header = header.trim_start();
+                past(header, '<', '>')
+                    .filter(|_| header.starts_with('<'))
+                    .map(|end| &header[end..])
+            } else if let Some(name) = rest.strip_prefix('@') {
+                let end = name
+                    .find(|c: char| !(c.is_alphanumeric() || "_.:$".contains(c)))
+                    .unwrap_or(name.len());
+                let arguments = name[end..].trim_start();
+                match &name[..end] {
+                    // `@interface` declares a type.
+                    "" | "interface" => None,
+                    _ if arguments.starts_with('(') => {
+                        past(arguments, '(', ')').map(|end| &arguments[end..])
+                    }
+                    _ => Some(&name[end..]),
+                }
+            } else {
+                None
+            };
+            match after {
+                Some(after) => rest = after.trim_start(),
+                None => return false,
+            }
+        }
+        true
     }
 
     /// The end of the key a line parser gives the member a SCIP key names:
@@ -4366,6 +4468,17 @@ pub struct ZoektMatch {
     pub file_path: String,
     pub line_number: Option<usize>,
     pub line_content: String,
+}
+
+/// Where a symbol sits in a file's text, as zero-based, end-exclusive lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceExtent {
+    /// The first line of its attributes and of the comments and blank lines
+    /// around them, or `start` when it has none.
+    pub above: usize,
+    /// The line its declaration starts on.
+    pub start: usize,
+    pub end: usize,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

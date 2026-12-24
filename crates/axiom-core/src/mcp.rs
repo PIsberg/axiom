@@ -522,9 +522,9 @@ pub struct Verification {
     pub detail: String,
     /// The symbol the check was about, when it named one.
     pub symbol: Option<String>,
-    /// That symbol's source when axiom ran the check on it, after the lines
-    /// directly above it, so a record issued later can tell whether the code is
-    /// still the code that was checked.
+    /// What was written above that symbol and its source, when axiom ran the
+    /// check on it, so a record issued later can tell whether the code is still
+    /// the code that was checked.
     pub source: Option<(String, String)>,
     /// When the project's tests started, for the code they were run on.
     pub started: Option<std::time::SystemTime>,
@@ -696,9 +696,9 @@ impl AxiomMcpServer {
         Ok(source)
     }
 
-    /// The unbroken lines above a symbol's declaration, and its source. The
-    /// first hold its attributes, annotations and decorators, which decide
-    /// whether and how the second is compiled.
+    /// What is written above a symbol's declaration, and its source. The first
+    /// holds its attributes, annotations and decorators, which decide whether
+    /// and how the second is compiled.
     fn source_and_what_is_above(&self, symbol: &str) -> Result<(String, String), String> {
         let file = self
             .ast_index
@@ -707,13 +707,18 @@ impl AxiomMcpServer {
         let text = std::fs::read_to_string(&file)
             .map_err(|e| format!("could not read {file}: {e}"))?
             .replace("\r\n", "\n");
-        let (start, end) = self.ast_index.locate_source(symbol, &text)?;
+        let at = self.ast_index.source_extent(symbol, &text)?;
         let lines: Vec<&str> = text.lines().collect();
-        let above = lines[..start]
+        // Whatever touches the declaration counts too, read as an attribute or
+        // not: an `#if` or a spelling the walk does not know is no less a change.
+        let touching = lines[..at.start]
             .iter()
             .rposition(|line| line.trim().is_empty())
             .map_or(0, |blank| blank + 1);
-        Ok((lines[above..start].join("\n"), lines[start..end].join("\n")))
+        Ok((
+            lines[at.above.min(touching)..at.start].join("\n"),
+            lines[at.start..at.end].join("\n"),
+        ))
     }
 
     /// What a check and the record resting on it are compared by: the symbol's
@@ -1803,7 +1808,7 @@ impl AxiomMcpServer {
     }
 
     /// Refuse to answer from a workspace whose own files could not be read.
-    fn check_workspace(&self) -> Result<(), String> {
+    pub fn check_workspace(&self) -> Result<(), String> {
         self.damaged.clone().map_or(Ok(()), Err)
     }
 
