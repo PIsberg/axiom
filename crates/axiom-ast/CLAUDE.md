@@ -37,6 +37,16 @@ index has to be the same on every machine. A root that is not a directory is an 
 files from a mistyped path reads as an empty project, and a file that cannot be read is named in the
 summary and keeps what was known about it. `tests/scan_skips_vendor_dirs.rs` pins all of it.
 
+**Nothing outside the tree is read.** A repository can hold a link to anywhere on the machine it is
+cloned to, and an agent that may not open `~/.ssh` may still search the index. The walk follows a link to
+somewhere else in the tree and names one that leads out in the summary. A saved index and a SCIP file
+name files too, and `inside` holds those to the same rule; every path that comes out of either goes
+through it before it is opened, `file_of_symbol` included.
+
+The files of a tree that SCIP indexed are listed by name, through `files_named`. An indexer can read a
+language there is no parser for here, and the walk passes those over, so an edit to a C# file went
+unnoticed.
+
 ### A declaration is decided from stripped text; only what is stored comes from the raw line
 
 A repository whose subject is parsing writes source inside string literals constantly, and

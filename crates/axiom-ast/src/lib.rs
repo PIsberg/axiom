@@ -30,10 +30,8 @@ mod strip;
 mod trigram;
 
 pub use drift::Drift;
-use drift::{
-    Source, Sources, Stamp, digest, portable_root, real_path, root_in, stamp, stays_below_root,
-};
-pub use sources::{SourceFile, source_files};
+use drift::{Source, Sources, Stamp, digest, portable_root, real_path, root_in, stamp};
+use sources::{Listing, SourceFile, files_named, inside, source_files};
 pub use trigram::ZoektIndex;
 
 /// Hold an exclusive lock beside the index while it is read and rewritten.
@@ -1086,7 +1084,6 @@ impl AstIndex {
             .read()
             .unwrap()
             .get(&canonical)
-            .filter(|file| stays_below_root(file))
             .cloned()?;
         if self.is_outside(&rel) {
             return None;
@@ -1094,8 +1091,11 @@ impl AstIndex {
         // The stored path is relative to the scan root; callers open it, so the
         // absolute path is returned by joining the root back on. This is the
         // one accessor that resolves a key to a real file, so it is the one
-        // place the join lives.
-        Some(self.resolve_path(&rel))
+        // place the join lives, and where a file that is elsewhere is refused.
+        let roots = self.file_roots.read().unwrap();
+        let last = self.scan_root.read().unwrap();
+        let root = roots.get(&rel).or(last.as_ref())?;
+        Some(inside(root, &rel)?.to_string_lossy().replace('\\', "/"))
     }
 
     /// Whether a file is from a tree outside the workspace, which a saved index
@@ -1413,28 +1413,6 @@ impl AstIndex {
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
-    }
-
-    /// Join a stored, root-relative file path back onto the scan root, giving an
-    /// absolute path a caller can open. An already-absolute path, or a missing
-    /// scan root, is returned unchanged.
-    pub fn resolve_path(&self, file_path: &str) -> String {
-        if Path::new(file_path).is_absolute() {
-            return file_path.to_string();
-        }
-        // The file's own scan root first, then the last scan's root as a
-        // fallback, then the key unchanged when nothing is known.
-        let root = self
-            .file_roots
-            .read()
-            .unwrap()
-            .get(file_path)
-            .cloned()
-            .or_else(|| self.scan_root.read().unwrap().clone());
-        match root {
-            Some(root) => root.join(file_path).to_string_lossy().replace('\\', "/"),
-            None => file_path.to_string(),
-        }
     }
 
     /// Every test symbol in the index, sorted.
@@ -1911,7 +1889,10 @@ impl AstIndex {
         let abs_root = real_path(root);
         // Listed before they are read, so that a file changed in between looks
         // different the next time.
-        let listed = source_files(&abs_root)?;
+        let Listing {
+            files: listed,
+            links_out,
+        } = source_files(&abs_root)?;
         *self.scan_root.write().unwrap() = Some(abs_root.clone());
 
         // Read the files first, dropping what each contributed last time, so a
@@ -2039,7 +2020,7 @@ impl AstIndex {
             files_scanned,
             nodes_indexed: nodes_extracted,
             total_symbols: self.nodes.read().unwrap().len(),
-            unread,
+            unread: [unread, links_out].concat(),
         })
     }
 
@@ -4410,7 +4391,7 @@ impl AstIndex {
             .keys()
             .map(|file| (file.clone(), workspace.clone()))
             .collect();
-        let sources: Sources<PathBuf> = payload.sources.map(|stored| {
+        let mut sources: Sources<PathBuf> = payload.sources.map(|stored| {
             let resolve = |(root, source): (String, Source)| match root_in(&workspace, &root) {
                 Some(root) => (root, source),
                 None => {
@@ -4420,10 +4401,6 @@ impl AstIndex {
             };
             stored.into_iter().map(resolve).collect()
         });
-        let is_outside = |root: &PathBuf| {
-            let named = sources.as_ref().and_then(|all| all.get(root));
-            named.is_some_and(|source| source.outside)
-        };
         for (root, source) in sources.iter().flatten() {
             file_roots.extend(source.files.keys().map(|f| (f.clone(), root.clone())));
         }
@@ -4432,16 +4409,44 @@ impl AstIndex {
         // working tree and go stale against it. Every file the index was made
         // from is read again here. One that has since moved or been deleted is
         // skipped, which costs its text search rather than the whole load.
-        let texts = file_roots
-            .par_iter()
-            .filter(|(file, root)| stays_below_root(file) && !is_outside(root))
-            .filter_map(|(file, root)| {
-                let text = std::fs::read_to_string(root.join(file)).ok()?;
-                Some((file.clone(), text))
-            })
-            .collect();
+        let read = |files: Vec<SourceFile>| -> Vec<(SourceFile, String)> {
+            files
+                .into_par_iter()
+                .filter_map(|file| {
+                    let text = std::fs::read_to_string(&file.path).ok()?;
+                    Some((file, text))
+                })
+                .collect()
+        };
+        let mut texts = Vec::new();
+        match &mut sources {
+            None => {
+                let named = payload.file_to_symbols.par_iter().map(|(file, _)| file);
+                texts = read(files_named(&workspace, named));
+            }
+            Some(trees) => {
+                for (root, source) in trees.iter_mut().filter(|(_, tree)| !tree.outside) {
+                    let mut files = source.list(root).unwrap_or_default();
+                    files.retain(|file| source.files.contains_key(&file.key));
+                    let found = read(files);
+                    // These are as they were, so the first look for changes need
+                    // not read them again.
+                    source.seen = found
+                        .par_iter()
+                        .filter(|(file, text)| source.files[&file.key] == digest(Some(text)))
+                        .map(|(file, _)| file.clone())
+                        .collect();
+                    texts.extend(found);
+                }
+            }
+        }
         let mut zoekt = ZoektIndex::new();
-        zoekt.add_documents(texts);
+        zoekt.add_documents(
+            texts
+                .into_iter()
+                .map(|(file, text)| (file.key, text))
+                .collect(),
+        );
 
         // The inverse of file_to_symbols, rebuilt on load rather than persisted.
         let mut symbol_to_file = HashMap::new();

@@ -229,7 +229,8 @@ This parses all source files into the Merkle AST store and writes the persistent
 index to `.axiom/index.json`. Files your `.gitignore` names are left out, along
 with hidden directories, `target`, `node_modules` and the like. To index something
 git ignores, generated source for example, put it back with a `!` line in a
-`.ignore` file.
+`.ignore` file. A link that leads out of the folder is not followed, and the
+summary names it.
 
 **Scan once.** From then on every answer is about the code as it is: before each
 call the server looks for files that were edited, added or removed, and reads the

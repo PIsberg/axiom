@@ -17,7 +17,8 @@
 //! over them, rest on resolved edges rather than string matches a comment or a
 //! same-named local could forge.
 
-use crate::{AstIndex, ScanSummary, Source, digest, stays_below_root};
+use crate::sources::inside;
+use crate::{AstIndex, ScanSummary, Source, digest};
 use protobuf::Message;
 use scip::types::Index;
 use std::collections::{HashMap, HashSet};
@@ -204,14 +205,14 @@ impl AstIndex {
             if rel.is_empty() {
                 continue;
             }
-            if !stays_below_root(&rel) {
+            let Some(path) = inside(&abs_root, &rel) else {
                 unread.push(rel);
                 continue;
-            }
+            };
             files_scanned += 1;
             self.drop_file(&rel);
 
-            let on_disk = std::fs::read_to_string(abs_root.join(&rel)).ok();
+            let on_disk = std::fs::read_to_string(path).ok();
             if let Some(text) = &on_disk {
                 read.insert(rel.clone(), digest(Some(text)));
             }

@@ -143,3 +143,43 @@ fn a_file_that_cannot_be_read_is_named_and_not_forgotten() {
     assert!(index.get_symbol("lib").is_some());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Make `at` a link to the directory `to`. On Windows a junction, which unlike a
+/// symbolic link takes no privilege to make.
+fn link(to: &std::path::Path, at: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, at).expect("link");
+    #[cfg(windows)]
+    {
+        // To mklink a slash starts an option.
+        let plain = |path: &std::path::Path| path.to_string_lossy().replace('/', "\\");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([plain(at), plain(to)])
+            .output()
+            .expect("run mklink");
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+/// A repository can hold a link to anywhere on the machine it is cloned to, and
+/// what a scan reads is there for the asking.
+#[test]
+fn a_link_out_of_the_tree_is_not_followed() {
+    let dir = tmp("links");
+    let root = dir.join("tree");
+    write(&root, "pkg/app.py", "def app(): pass\n");
+    write(&dir, "private/secret.py", "def secret(): pass\n");
+    link(&dir.join("private"), &root.join("shared"));
+    link(&root.join("pkg"), &root.join("alias"));
+
+    let index = AstIndex::new();
+    let summary = index.scan_directory(&root).expect("scan");
+    assert_eq!(
+        index.symbol_paths(),
+        ["alias/app.py::app", "pkg/app.py::app"]
+    );
+    // Said rather than dropped, since somebody may have meant it to be read.
+    assert_eq!(summary.unread, ["shared"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

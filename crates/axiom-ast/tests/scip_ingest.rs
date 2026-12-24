@@ -344,3 +344,75 @@ fn a_document_outside_the_project_is_not_read() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Make `at` a link to the directory `to`. On Windows a junction, which unlike a
+/// symbolic link takes no privilege to make.
+fn link(to: &std::path::Path, at: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, at).expect("link");
+    #[cfg(windows)]
+    {
+        // To mklink a slash starts an option.
+        let plain = |path: &std::path::Path| path.to_string_lossy().replace('/', "\\");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([plain(at), plain(to)])
+            .output()
+            .expect("run mklink");
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+#[test]
+fn a_document_behind_a_link_out_of_the_project_is_not_read() {
+    let dir = std::env::temp_dir().join(format!("axiom-scip-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("project")).expect("project");
+    std::fs::create_dir_all(dir.join("private")).expect("private");
+    std::fs::write(
+        dir.join("private/Gate.java"),
+        "class Gate { /* NEEDLE */ }\n",
+    )
+    .expect("write");
+    link(&dir.join("private"), &dir.join("project/shared"));
+
+    let mut index = tiny_index();
+    index.documents[0].relative_path = "shared/Gate.java".into();
+    let ast = AstIndex::new();
+    let summary = ast
+        .ingest_scip_index(&index, &dir.join("project"))
+        .expect("ingest");
+    assert_eq!(summary.unread, ["shared/Gate.java"]);
+    let found = ast
+        .search("NEEDLE", axiom_ast::SearchMode::Literal, 10)
+        .expect("search");
+    assert!(found.1.is_empty(), "{found:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SCIP has indexers for languages there is no parser for here.
+#[test]
+fn a_file_no_parser_reads_changes_only_when_it_does() {
+    let dir = std::env::temp_dir().join(format!("axiom-scip-cs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("project");
+    let file = dir.join("Gate.cs");
+    std::fs::write(&file, "class Gate {}\n").expect("write");
+    let mut index = tiny_index();
+    index.documents[0].relative_path = "Gate.cs".into();
+    let ast = AstIndex::new();
+    ast.ingest_scip_index(&index, &dir).expect("ingest");
+    let saved = dir.join(".axiom/index.json");
+    ast.save_to_disk(&saved).expect("save");
+
+    let loaded = AstIndex::load_from_disk(&saved).expect("load");
+    for ast in [&ast, &loaded] {
+        let drift = ast.drift().expect("known");
+        assert!(drift.is_empty(), "{drift:?}");
+    }
+    std::fs::write(&file, "class Gate { void Open() {} }\n").expect("edit");
+    for ast in [&ast, &loaded] {
+        assert_eq!(ast.drift().expect("known")[0].changed, ["Gate.cs"]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

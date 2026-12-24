@@ -4,7 +4,8 @@
 //! hash of every file it read, so that it can say which have changed since, and
 //! a scan of those trees is what brings it up to date.
 
-use crate::{AstIndex, SourceFile, source_files, write_in_key_order};
+use crate::sources::{SourceFile, files_named, source_files};
+use crate::{AstIndex, write_in_key_order};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -91,7 +92,11 @@ pub(crate) fn root_in(workspace: &Path, stored: &str) -> Option<PathBuf> {
 /// Windows that is without the `\\?\` that resolving it adds, since agents are
 /// given these paths to open.
 pub(crate) fn real_path(path: &Path) -> PathBuf {
-    let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    path.canonicalize()
+        .map_or_else(|_| path.to_path_buf(), without_prefix)
+}
+
+pub(crate) fn without_prefix(real: PathBuf) -> PathBuf {
     match real.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
         Some(plain) if plain.as_bytes().get(1) == Some(&b':') => PathBuf::from(plain),
         _ => real,
@@ -247,6 +252,18 @@ impl AstIndex {
 }
 
 impl Source {
+    /// The files of this tree as they are now.
+    pub fn list(&self, root: &Path) -> std::io::Result<Vec<SourceFile>> {
+        if self.scip {
+            // What else is in the tree is not something the indexer had read,
+            // and what it had read need not be in a language there is a parser
+            // for here.
+            std::fs::metadata(root)?;
+            return Ok(files_named(root, self.files.par_iter().map(|(key, _)| key)));
+        }
+        Ok(source_files(root)?.files)
+    }
+
     /// The keys of the files whose text is not what it was, sorted.
     fn compare(&mut self, root: &Path) -> std::io::Result<Vec<String>> {
         if self.outside {
@@ -254,12 +271,10 @@ impl Source {
                 "it is outside the workspace, and a saved index is not a reason to read there. Run 'axiom scan' in that directory and ask from there",
             ));
         }
-        let mut now = source_files(root)?;
-        if self.scip {
-            // What else is in the tree is not something the indexer had read.
-            now.retain(|file| self.files.contains_key(&file.key));
-        }
-        if now == self.seen {
+        let now = self.list(root)?;
+        // All of them, since one that was gone before the index was loaded has
+        // not been seen and is not there now either.
+        if now == self.seen && now.len() == self.files.len() {
             return Ok(Vec::new());
         }
 

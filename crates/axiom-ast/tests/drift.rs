@@ -217,6 +217,51 @@ fn a_saved_index_does_not_name_a_tree_outside_its_workspace() {
     }
 }
 
+/// Make `at` a link to the directory `to`. On Windows a junction, which unlike a
+/// symbolic link takes no privilege to make.
+fn link(to: &Path, at: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, at).expect("link");
+    #[cfg(windows)]
+    {
+        // To mklink a slash starts an option.
+        let plain = |path: &Path| path.to_string_lossy().replace('/', "\\");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([plain(at), plain(to)])
+            .output()
+            .expect("run mklink");
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+/// Nor does a directory that has become a link since.
+#[test]
+fn a_saved_index_is_not_followed_through_a_link() {
+    let tree = Tree::new();
+    tree.write("private/secret.py", "def secret():\n    return 'NEEDLE'\n");
+    tree.write("inner/shared/secret.py", "def secret(): pass\n");
+    let index = AstIndex::new();
+    index.scan_directory(&tree.0.join("inner")).expect("scan");
+    let path = tree.0.join("inner/.axiom/index.json");
+    index.save_to_disk(&path).expect("save");
+    std::fs::remove_dir_all(tree.0.join("inner/shared")).expect("remove");
+    link(&tree.0.join("private"), &tree.0.join("inner/shared"));
+
+    let index = AstIndex::load_from_disk(&path).expect("load");
+    let found = index
+        .search("NEEDLE", axiom_ast::SearchMode::Literal, 10)
+        .expect("search");
+    assert!(found.1.is_empty(), "{found:?}");
+    assert_eq!(index.file_of_symbol("secret"), None);
+    assert_eq!(changed(&index), ["shared/secret.py"]);
+
+    // Nor when there is nothing behind it for now.
+    std::fs::remove_dir_all(tree.0.join("private")).expect("remove");
+    let index = AstIndex::load_from_disk(&path).expect("load");
+    assert_eq!(index.file_of_symbol("secret"), None);
+}
+
 /// A server that has followed a hundred edits has to say what one started now
 /// would.
 #[test]
@@ -268,4 +313,27 @@ fn a_tree_scanned_again_gives_the_index_a_first_scan_does() {
         }
         assert_eq!(again.len(), first.len(), "{name}");
     }
+}
+
+/// Everybody writes a source file by putting a new one in its place. For a
+/// moment the old one has no name, and asking the system where it is gets the
+/// answer that it is somewhere outside the tree.
+#[test]
+fn a_file_that_is_being_replaced_is_still_in_its_tree() {
+    let tree = Tree::new();
+    let index = tree.indexed("");
+    let file = tree.0.join("src/app.py");
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            for n in 0..2000 {
+                let text = format!("def app():\n    return {n}\n");
+                axiom_ast::write_atomically(&file, text.as_bytes()).expect("write");
+            }
+        });
+        let mut asked = 0;
+        while !writer.is_finished() {
+            assert!(index.file_of_symbol("app").is_some(), "lost after {asked}");
+            asked += 1;
+        }
+    });
 }
