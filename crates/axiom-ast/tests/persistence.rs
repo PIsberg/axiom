@@ -244,3 +244,51 @@ fn a_damaged_index_is_repaired_by_a_scan_and_by_nothing_less() {
     let repaired = AstIndex::load_from_disk(&file).expect("readable again");
     assert_eq!(repaired.compute_merkle_root(), index.compute_merkle_root());
 }
+
+/// The text of a file that was gone stayed searchable for as long as the
+/// process ran, and an agent that acted on a hit found no such file.
+#[test]
+fn text_search_answers_from_the_files_there_are() {
+    let dir = TempDir::new("search-gone");
+    dir.write("kept.py", "NEEDLE = 1\n");
+    let gone = dir.write("gone.py", "NEEDLE = 2\n");
+    let index = AstIndex::new();
+    let files = |query: &str| -> Vec<String> {
+        let hits = index
+            .search(query, axiom_ast::SearchMode::Literal, 10)
+            .expect("search")
+            .1;
+        hits.iter().map(|hit| hit.file_path.clone()).collect()
+    };
+    index.scan_directory(dir.path()).expect("scan");
+    assert_eq!(files("NEEDLE = "), ["gone.py", "kept.py"]);
+
+    std::fs::remove_file(gone).expect("delete");
+    // More scans than there are files, so what the index drops is dropped again.
+    for round in 0..4 {
+        dir.write("kept.py", &format!("NEEDLE = {round}{round}\n"));
+        index.scan_directory(dir.path()).expect("scan");
+        assert_eq!(files("NEEDLE = "), ["kept.py"]);
+        assert_eq!(files(&format!("= {round}{round}")), ["kept.py"]);
+        assert!(files("= 2\n").is_empty());
+    }
+}
+
+/// With more hits than were asked for, which ones came back was up to a hash.
+#[test]
+fn a_limited_search_returns_the_first_hits_every_time() {
+    let dir = TempDir::new("search-order");
+    for name in ["d", "a", "e", "c", "b", "f"] {
+        dir.write(&format!("{name}.py"), "NEEDLE = 1\n");
+    }
+    for _ in 0..8 {
+        let index = AstIndex::new();
+        index.scan_directory(dir.path()).expect("scan");
+        let hits = index
+            .search("NEEDLE", axiom_ast::SearchMode::Literal, 3)
+            .expect("search")
+            .1;
+        let files: Vec<&str> = hits.iter().map(|hit| hit.file_path.as_str()).collect();
+        assert_eq!(files, ["a.py", "b.py", "c.py"]);
+    }
+}

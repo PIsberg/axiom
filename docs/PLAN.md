@@ -57,7 +57,7 @@ attestation are not.
 ### Phase 2: Polyglot AST Merkle Storage & Native MCP Server — [COMPLETED ✅]
 * **Polyglot AST Extraction**: High-fidelity AST parsing for Java (packages, classes, methods, JUnit `@Test`), Rust, Python, Go, and TypeScript/JavaScript.
 * **Deterministic Merkle Root Calculation**: BLAKE3 Content-Addressable Storage over all indexed AST node hashes.
-* **Zoekt Trigram Search**: In-memory sliding trigram index (`[u8; 3] -> HashSet<Path>`) providing $<1\text{ms}$ regex and literal search without disk I/O.
+* **Zoekt Trigram Search**: In-memory trigram index (from each three bytes to the files that hold them) providing $<1\text{ms}$ regex and literal search without disk I/O.
 * **Predictive Blast-Radius Test Pruning**: Transitive reverse dependency reachability pruning $\ge 99.9\%$ of irrelevant tests.
 * **Native MCP Server (`stdio` JSON-RPC 2.0)**:
   - `axiom_query_symbol`

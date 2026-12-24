@@ -1,7 +1,9 @@
 //! Which files of a tree are its source.
 
 use crate::AstIndex;
+use ignore::WalkState;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// One file a scan reads.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,40 +48,46 @@ pub fn source_files(root: &Path) -> std::io::Result<Vec<SourceFile>> {
                 || !entry.file_type().is_some_and(|kind| kind.is_dir())
                 || !(name.starts_with('.') || AstIndex::SKIP_DIRS.contains(&name.as_ref()))
         })
-        .build();
+        .build_parallel();
 
-    let mut files = Vec::new();
-    for entry in walk {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) => match e.io_error().map(std::io::Error::kind) {
-                // A link that leads back up or nowhere, or a file that was gone
-                // by the time it was looked at.
-                None | Some(std::io::ErrorKind::NotFound) => continue,
-                Some(_) => return Err(e.into_io_error().unwrap_or_else(|| root_error(root))),
-            },
-        };
-        let path = entry.path();
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if !AstIndex::SOURCE_EXTS.contains(&ext)
-            || !entry.file_type().is_some_and(|kind| kind.is_file())
-        {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        files.push(SourceFile {
-            key: AstIndex::key_under_root(root, path),
-            path: path.to_path_buf(),
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        });
+    let files = Mutex::new(Vec::new());
+    let failed = Mutex::new(None);
+    walk.run(|| {
+        Box::new(|entry| {
+            match entry {
+                Ok(entry) => files.lock().unwrap().extend(source_file(root, &entry)),
+                Err(e) => match e.io_error().map(std::io::Error::kind) {
+                    // A link that leads back up or nowhere, or a file that was
+                    // gone by the time it was looked at.
+                    None | Some(std::io::ErrorKind::NotFound) => {}
+                    Some(_) => {
+                        *failed.lock().unwrap() = e.into_io_error();
+                        return WalkState::Quit;
+                    }
+                },
+            }
+            WalkState::Continue
+        })
+    });
+    if let Some(e) = failed.into_inner().unwrap() {
+        return Err(e);
     }
+    let mut files = files.into_inner().unwrap();
     files.sort();
     Ok(files)
 }
 
-fn root_error(root: &Path) -> std::io::Error {
-    std::io::Error::other(format!("could not walk {}", root.display()))
+fn source_file(root: &Path, entry: &ignore::DirEntry) -> Option<SourceFile> {
+    let path = entry.path();
+    let ext = path.extension()?.to_str()?;
+    if !AstIndex::SOURCE_EXTS.contains(&ext) || !entry.file_type()?.is_file() {
+        return None;
+    }
+    let meta = entry.metadata().ok()?;
+    Some(SourceFile {
+        key: AstIndex::key_under_root(root, path),
+        path: path.to_path_buf(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
 }

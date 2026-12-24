@@ -26,8 +26,10 @@ thread_local! {
 pub mod scip_ingest;
 mod sources;
 mod strip;
+mod trigram;
 
 pub use sources::{SourceFile, source_files};
+pub use trigram::ZoektIndex;
 
 /// Hold an exclusive lock beside the index while it is read and rewritten.
 ///
@@ -971,8 +973,10 @@ impl AstIndex {
         }
 
         let nodes = self.nodes.read().unwrap();
+        let mut in_order: Vec<_> = nodes.iter().collect();
+        in_order.sort_unstable_by_key(|(symbol, _)| *symbol);
         let mut results = Vec::new();
-        for (sym, node) in nodes.iter() {
+        for (sym, node) in in_order {
             let signature = node.signature.as_deref().unwrap_or("");
             let hit = match compiled {
                 Some(re) => re.is_match(sym) || re.is_match(signature),
@@ -1836,27 +1840,29 @@ impl AstIndex {
         let abs_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         *self.scan_root.write().unwrap() = Some(abs_root.clone());
 
-        // Read the files first, sequentially: dropping what each contributed
-        // last time, so a renamed symbol does not survive beside its new name,
-        // and adding it to the trigram store. These touch shared state and are
-        // cheap; the parse that follows is the expensive part and is done in
-        // parallel.
+        // Read the files first, dropping what each contributed last time, so a
+        // renamed symbol does not survive beside its new name.
+        let texts: Vec<Option<String>> = listed
+            .par_iter()
+            .map(|file| std::fs::read_to_string(&file.path).ok())
+            .collect();
         let mut files: Vec<(String, String)> = Vec::new();
         let mut unread = Vec::new();
-        for file in &listed {
+        for (file, text) in listed.iter().zip(texts) {
             // One that cannot be read may be open in an editor. What was known
             // about it stands, and the summary names it.
-            let Ok(content) = std::fs::read_to_string(&file.path) else {
-                unread.push(file.key.clone());
-                continue;
-            };
-            self.forget_file(&file.key);
-            self.zoekt_index
-                .write()
-                .unwrap()
-                .add_document(&file.key, &content);
-            files.push((file.key.clone(), content));
+            match text {
+                Some(text) => {
+                    self.forget_file(&file.key);
+                    files.push((file.key.clone(), text));
+                }
+                None => unread.push(file.key.clone()),
+            }
         }
+        self.zoekt_index
+            .write()
+            .unwrap()
+            .add_documents(files.clone());
         let visited: HashSet<String> = listed.into_iter().map(|file| file.key).collect();
         let files_scanned = files.len();
 
@@ -1896,12 +1902,13 @@ impl AstIndex {
         // a renamed method keeps its old name alongside the new one, and the
         // blast radius then names tests that no longer exist.
         self.forget_missing_files(&abs_root, &visited);
-        self.rebuild_reverse_deps();
 
         // Only now, with every file read, can a reference be matched against
         // the symbol it names. Doing it per file resolved nothing that was
         // defined further down the walk.
         self.resolve_reference_edges();
+        self.symbol_lines.write().unwrap().clear();
+        self.rebuild_reverse_deps();
 
         Ok(ScanSummary {
             files_scanned,
@@ -1999,6 +2006,7 @@ impl AstIndex {
         self.file_call_names.write().unwrap().remove(file_path);
         self.pending_refs.write().unwrap().remove(file_path);
         self.file_roots.write().unwrap().remove(file_path);
+        self.zoekt_index.write().unwrap().remove_document(file_path);
         self.forgotten_files
             .write()
             .unwrap()
@@ -2069,15 +2077,11 @@ impl AstIndex {
     /// to every recorded path makes one scan able to empty an unrelated project's
     /// entries out of a shared index.
     fn forget_missing_files(&self, abs_root: &Path, visited: &HashSet<String>) {
-        let recorded: Vec<String> = self
-            .file_to_symbols
-            .read()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-
         let file_roots = self.file_roots.read().unwrap().clone();
+        // Every file that was read, and not only those that declare something:
+        // the text of the others is searched too.
+        let mut recorded: HashSet<String> = file_roots.keys().cloned().collect();
+        recorded.extend(self.file_to_symbols.read().unwrap().keys().cloned());
         for file_path in recorded {
             if visited.contains(&file_path) {
                 continue;
@@ -2103,9 +2107,6 @@ impl AstIndex {
         }
     }
 
-    /// Rebuild the reverse graph from the nodes that remain. Purging by file
-    /// leaves dangling entries otherwise, and a stale caller list is how a
-    /// deleted test keeps showing up in a blast radius.
     /// The last identifier in a symbol key: the name a caller writes.
     ///
     /// Two shapes reach here. A package-keyed symbol, `pkg.Class::method`,
@@ -2228,18 +2229,24 @@ impl AstIndex {
                 node.dependencies.extend(fresh);
             }
         }
-        drop(nodes);
-
-        self.rebuild_reverse_deps();
-        self.symbol_lines.write().unwrap().clear();
     }
 
+    /// Rebuild the reverse graph from the nodes that remain. Purging by file
+    /// leaves dangling entries otherwise, and a stale caller list is how a
+    /// deleted test keeps showing up in a blast radius.
     fn rebuild_reverse_deps(&self) {
         let nodes = self.nodes.read().unwrap();
         let mut rebuilt: HashMap<String, Vec<String>> = HashMap::new();
         for (symbol, node) in nodes.iter() {
             for dep in &node.dependencies {
-                rebuilt.entry(dep.clone()).or_default().push(symbol.clone());
+                // Looked up before it is copied: a tree has millions of edges
+                // and thousands of names.
+                match rebuilt.get_mut(dep) {
+                    Some(dependents) => dependents.push(symbol.clone()),
+                    None => {
+                        rebuilt.insert(dep.clone(), vec![symbol.clone()]);
+                    }
+                }
             }
         }
         *self.reverse_deps.write().unwrap() = rebuilt;
@@ -4243,16 +4250,20 @@ impl AstIndex {
         // read, so re-read them here, joining the relative key back onto the
         // workspace root. Files that have since moved or been deleted are
         // skipped, which costs their text search rather than the whole load.
+        let recorded: Vec<&String> = payload.file_to_symbols.keys().collect();
+        let texts = recorded
+            .par_iter()
+            .filter_map(|file_path| {
+                let on_disk = match (&scan_root, Path::new(file_path).is_absolute()) {
+                    (Some(root), false) => root.join(file_path),
+                    _ => PathBuf::from(file_path),
+                };
+                let text = std::fs::read_to_string(on_disk).ok()?;
+                Some((file_path.to_string(), text))
+            })
+            .collect();
         let mut zoekt = ZoektIndex::new();
-        for file_path in payload.file_to_symbols.keys() {
-            let on_disk = match (&scan_root, Path::new(file_path).is_absolute()) {
-                (Some(root), false) => root.join(file_path),
-                _ => PathBuf::from(file_path),
-            };
-            if let Ok(text) = std::fs::read_to_string(&on_disk) {
-                zoekt.add_document(file_path, &text);
-            }
-        }
+        zoekt.add_documents(texts);
 
         // The inverse of file_to_symbols, rebuilt on load rather than persisted.
         let mut symbol_to_file = HashMap::new();
@@ -4303,140 +4314,6 @@ impl AstIndex {
             symbol_lines: RwLock::new(HashMap::new()),
             pending_refs: RwLock::new(HashMap::new()),
         })
-    }
-}
-
-/// Zoekt Trigram-based In-Memory Search Engine
-///
-/// A posting is a path id, not the path string. `add_document` used to insert
-/// `path.to_string()` into a set once per trigram, which is once per byte of
-/// the file: a megabyte of source meant a million path allocations, paid again
-/// on every server start, because the trigram index is rebuilt from the source
-/// on load. The path is interned to a `u32` once and the postings hold that.
-pub struct ZoektIndex {
-    /// Interned path for each id, indexed by the id.
-    paths: Vec<String>,
-    /// The id assigned to each path.
-    path_ids: HashMap<String, u32>,
-    /// The source of each path, kept for reading the matching line back out.
-    contents: HashMap<u32, String>,
-    /// Trigram to the ids of the documents that contain it.
-    trigrams: HashMap<[u8; 3], HashSet<u32>>,
-}
-
-impl Default for ZoektIndex {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ZoektIndex {
-    pub fn new() -> Self {
-        Self {
-            paths: Vec::new(),
-            path_ids: HashMap::new(),
-            contents: HashMap::new(),
-            trigrams: HashMap::new(),
-        }
-    }
-
-    /// The id for a path, assigning one the first time it is seen.
-    fn intern(&mut self, path: &str) -> u32 {
-        if let Some(id) = self.path_ids.get(path) {
-            return *id;
-        }
-        let id = self.paths.len() as u32;
-        self.paths.push(path.to_string());
-        self.path_ids.insert(path.to_string(), id);
-        id
-    }
-
-    pub fn add_document(&mut self, path: &str, content: &str) {
-        let id = self.intern(path);
-        self.contents.insert(id, content.to_string());
-        let bytes = content.as_bytes();
-        if bytes.len() >= 3 {
-            for i in 0..bytes.len() - 2 {
-                let tri = [bytes[i], bytes[i + 1], bytes[i + 2]];
-                // `id` is a Copy u32, so this inserts no allocation per byte.
-                self.trigrams.entry(tri).or_default().insert(id);
-            }
-        }
-    }
-
-    pub fn search(
-        &self,
-        query: &str,
-        compiled: Option<&Regex>,
-        max_results: usize,
-    ) -> Vec<ZoektMatch> {
-        let mut matches = Vec::new();
-        let query_bytes = query.as_bytes();
-
-        // Trigram prefiltering only holds for a literal query: the trigrams of a
-        // pattern are not text that appears in any file. A regex search scans
-        // every document instead, trading speed for not missing matches.
-        let all_ids = || -> Vec<u32> { (0..self.paths.len() as u32).collect() };
-        let candidates: Vec<u32> = if compiled.is_some() {
-            all_ids()
-        } else if query_bytes.len() >= 3 {
-            let mut candidate_set: Option<HashSet<u32>> = None;
-            let mut missing_trigram = false;
-            for i in 0..query_bytes.len() - 2 {
-                let tri = [query_bytes[i], query_bytes[i + 1], query_bytes[i + 2]];
-                match self.trigrams.get(&tri) {
-                    Some(set) => {
-                        if let Some(ref mut c) = candidate_set {
-                            c.retain(|id| set.contains(id));
-                            if c.is_empty() {
-                                missing_trigram = true;
-                                break;
-                            }
-                        } else {
-                            candidate_set = Some(set.clone());
-                        }
-                    }
-                    None => {
-                        missing_trigram = true;
-                        break;
-                    }
-                }
-            }
-            if missing_trigram {
-                Vec::new()
-            } else {
-                match candidate_set {
-                    Some(c) => c.into_iter().collect(),
-                    None => all_ids(),
-                }
-            }
-        } else {
-            all_ids()
-        };
-
-        for id in candidates {
-            if let Some(content) = self.contents.get(&id) {
-                for (line_no, line) in content.lines().enumerate() {
-                    let hit = match compiled {
-                        Some(re) => re.is_match(line),
-                        None => line.contains(query),
-                    };
-                    if hit {
-                        matches.push(ZoektMatch {
-                            match_kind: "text".to_string(),
-                            file_path: self.paths[id as usize].clone(),
-                            line_number: Some(line_no + 1),
-                            line_content: line.trim().to_string(),
-                        });
-                        if matches.len() >= max_results {
-                            return matches;
-                        }
-                    }
-                }
-            }
-        }
-
-        matches
     }
 }
 

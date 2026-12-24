@@ -152,8 +152,8 @@ Twins guarded by mutually exclusive `cfg` attributes stay one key on purpose: th
 one scope and only one is ever compiled, so a single node with both declaration lines recorded is
 honest rather than a gap.
 
-Before the enclosing-block fix, the two `search` methods in `lib.rs`, one on `AstIndex` and one on
-`ZoektIndex`, were one key: the second overwrote the first, and the declaration line recorded for
+Before the enclosing-block fix, the two `search` methods then in `lib.rs`, one on `AstIndex` and one
+on `ZoektIndex`, were one key: the second overwrote the first, and the declaration line recorded for
 the key moved with it, so every call inside the first was charged to whatever symbol preceded it.
 `symbol_lines` therefore keeps every declaration line for a key rather than the last one parsed.
 
@@ -298,6 +298,18 @@ misses, an implementation reaching its interface.
 `tests/scip_real_indexer.rs` runs a real rust-analyzer SCIP export (a rustup component CI
 installs) and ingests its output, gated on `AXIOM_REQUIRE_TOOLCHAINS` so a missing indexer is red
 rather than a silent skip; scip-java emits the same format and would slot in the same way.
+
+## Text search
+
+`src/trigram.rs` is rebuilt from the source on every scan and every server start, so its cost per file is
+time somebody waits. Each file's trigrams are sorted and freed of duplicates on their own, all files at
+once, and only then added. Hashing every byte into a set of ids on one thread was 2.6 of the 2.9 seconds a
+scan of 709 files took, measured 2026-12-24.
+
+Whatever `forget_file` drops has to leave the trigram index too, and `forget_missing_files` goes by
+`file_roots`, which lists every file read, and not by `file_to_symbols`, which lists those that declare
+something. A deleted file stayed searchable until both held. Hits come back by path and line, so a limited
+search gives the same ones every time. `tests/persistence.rs` pins both.
 
 ## Keys for a verdict cache
 

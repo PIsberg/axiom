@@ -188,8 +188,8 @@ so a call the parsers never recorded is invisible to both walks at once; see
 
 ### 2.5 Trigram search
 
-An in-memory sliding trigram index, `[u8; 3] -> HashSet<Path>`, built at server
-startup alongside the AST graph, answering literal and regex queries without
+An in-memory trigram index, from each three bytes to the files that hold them,
+built at server startup alongside the AST graph, answering literal and regex queries without
 touching disk. Warm, a query returns in about 0.3 ms on a 9,058-symbol tree. It
 is faster than `grep` only once warm: the scan and the startup that get it there
 cost four to six seconds, which takes roughly 50 queries to repay. Figures in
