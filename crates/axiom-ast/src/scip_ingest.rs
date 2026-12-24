@@ -244,6 +244,7 @@ impl AstIndex {
             files_scanned,
             nodes_indexed,
             total_symbols: self.nodes.read().unwrap().len(),
+            unread: Vec::new(),
         })
     }
 }

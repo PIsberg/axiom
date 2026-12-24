@@ -226,7 +226,10 @@ axiom scan --path .
 ```
 
 This parses all source files into the Merkle AST store and writes the persistent
-index to `.axiom/index.json`.
+index to `.axiom/index.json`. Files your `.gitignore` names are left out, along
+with hidden directories, `target`, `node_modules` and the like. To index something
+git ignores, generated source for example, put it back with a `!` line in a
+`.ignore` file.
 
 **The server finds that index by walking up from its own working directory.** It
 inherits the working directory of the agent that started it, which is your

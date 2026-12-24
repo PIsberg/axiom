@@ -27,6 +27,16 @@ evaluator in axiom-vmm goes red rather than silently shipping a language that ca
 not run. `SOURCE_EXTS` is wider on purpose: `json` and `toml` are walked for the environment
 fingerprint and have no parser.
 
+### `source_files` is the one list of what a tree's source is
+
+A scan, `tree_fingerprint` and anything else that asks "has the tree changed" take their files from
+`src/sources.rs`. There were two walks with a copy of the rules each. The list leaves out what the
+tree's `.gitignore` names: reading past it made a repository of 709 source files a scan of 6,634, with
+343 MB of generated JSON in the trigram index. It never reads the user's global excludes, because the
+index has to be the same on every machine. A root that is not a directory is an error, since zero
+files from a mistyped path reads as an empty project, and a file that cannot be read is named in the
+summary and keeps what was known about it. `tests/scan_skips_vendor_dirs.rs` pins all of it.
+
 ### A declaration is decided from stripped text; only what is stored comes from the raw line
 
 A repository whose subject is parsing writes source inside string literals constantly, and

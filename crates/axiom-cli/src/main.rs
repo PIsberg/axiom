@@ -1312,6 +1312,13 @@ async fn main() -> Result<()> {
                 "================================================================================"
             );
             println!(" Source Files Scanned:       {}", summary.files_scanned);
+            if !summary.unread.is_empty() {
+                println!(
+                    " Not Readable as Text:       {} ({})",
+                    summary.unread.len(),
+                    summary.unread.join(", ")
+                );
+            }
             println!(" AST Nodes Extracted:        {}", summary.nodes_indexed);
             println!(" Total Symbols in Merkle CAS:{}", summary.total_symbols);
             println!(

@@ -24,7 +24,10 @@ thread_local! {
 
 /// Ingesting a precise SCIP index in place of the heuristic parsers.
 pub mod scip_ingest;
+mod sources;
 mod strip;
+
+pub use sources::{SourceFile, source_files};
 
 /// Hold an exclusive lock beside the index while it is read and rewritten.
 ///
@@ -1381,18 +1384,9 @@ impl AstIndex {
     /// modification time. Comparing two of these says whether a re-scan is
     /// worth doing, at the cost of a stat per file rather than a parse.
     pub fn tree_fingerprint(&self, root: &Path) -> String {
-        let mut entries: Vec<String> = Vec::new();
-        Self::fingerprint_dir(root, &mut entries);
-        entries.sort();
-
         let mut hasher = blake3::Hasher::new();
-        for e in &entries {
-            hasher.update(e.as_bytes());
-            hasher.update(
-                b"
-",
-            );
-        }
+        // A tree that cannot be walked is not the one there was before.
+        hasher.update(format!("{:?}", source_files(root)).as_bytes());
         hasher.finalize().to_hex().to_string()
     }
 
@@ -1450,43 +1444,6 @@ impl AstIndex {
         "java", "rs", "py", "js", "ts", "jsx", "tsx", "mjs", "cjs", "go", "kt", "scala", "c",
         "cpp", "cc", "cxx", "h", "hpp", "json", "toml",
     ];
-
-    fn fingerprint_dir(dir: &Path, out: &mut Vec<String>) {
-        let read = match std::fs::read_dir(dir) {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-        for entry in read.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if name.starts_with('.') || Self::SKIP_DIRS.contains(&name) {
-                    continue;
-                }
-                Self::fingerprint_dir(&path, out);
-            } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if !Self::SOURCE_EXTS.contains(&ext) {
-                    continue;
-                }
-                let meta = match entry.metadata() {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                let modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                out.push(format!(
-                    "{}|{}|{}",
-                    path.to_string_lossy(),
-                    meta.len(),
-                    modified
-                ));
-            }
-        }
-    }
 
     /// Predictive Blast-Radius Calculation with Accessor Return-Type Resolution
     /// How far the traversal looks beyond what it reports, so a caller can see
@@ -1871,7 +1828,7 @@ impl AstIndex {
 
     /// Recursively scan and parse a real repository directory into the Merkle AST CAS
     pub fn scan_directory(&self, root: &Path) -> std::io::Result<ScanSummary> {
-        let mut visited: HashSet<String> = HashSet::new();
+        let listed = source_files(root)?;
 
         // The absolute root the relative keys are resolved against. Symbol keys
         // are stored relative to it, so joining it back on is the only place the
@@ -1879,19 +1836,35 @@ impl AstIndex {
         let abs_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         *self.scan_root.write().unwrap() = Some(abs_root.clone());
 
-        // Collect the files first, sequentially: reading the tree, dropping what
-        // each file contributed last time, and adding it to the trigram store.
-        // These touch shared state and are cheap; the parse that follows is the
-        // expensive part and is done in parallel.
-        let mut files: Vec<(String, String, String)> = Vec::new();
-        self.walk_dir(root, root, &mut files, &mut visited)?;
+        // Read the files first, sequentially: dropping what each contributed
+        // last time, so a renamed symbol does not survive beside its new name,
+        // and adding it to the trigram store. These touch shared state and are
+        // cheap; the parse that follows is the expensive part and is done in
+        // parallel.
+        let mut files: Vec<(String, String)> = Vec::new();
+        let mut unread = Vec::new();
+        for file in &listed {
+            // One that cannot be read may be open in an editor. What was known
+            // about it stands, and the summary names it.
+            let Ok(content) = std::fs::read_to_string(&file.path) else {
+                unread.push(file.key.clone());
+                continue;
+            };
+            self.forget_file(&file.key);
+            self.zoekt_index
+                .write()
+                .unwrap()
+                .add_document(&file.key, &content);
+            files.push((file.key.clone(), content));
+        }
+        let visited: HashSet<String> = listed.into_iter().map(|file| file.key).collect();
         let files_scanned = files.len();
 
         // Record which root each file was scanned under, so a later scan of a
         // different subtree resolves and purges this one against its own root.
         {
             let mut roots = self.file_roots.write().unwrap();
-            for (rel, _, _) in &files {
+            for (rel, _) in &files {
                 roots.insert(rel.clone(), abs_root.clone());
             }
         }
@@ -1901,19 +1874,18 @@ impl AstIndex {
         // key, and when they were parsed straight into this index the key stood
         // for whichever thread was done last. The reference resolution that
         // needs the whole tree runs afterwards.
-        files.sort();
         let parts: Vec<(AstIndex, usize)> = files
             .par_iter()
-            .map(|(rel, ext, content)| {
+            .map(|(rel, content)| {
                 let part = AstIndex::new();
                 let mut n = 0;
-                part.parse_file_content(rel, ext, content, &mut n);
+                part.parse_file_content(rel, Self::extension_of(rel), content, &mut n);
                 (part, n)
             })
             .collect();
         let mut nodes_extracted = 0;
         let mut declared = HashSet::new();
-        for ((rel, _, _), (part, n)) in files.iter().zip(parts) {
+        for ((rel, _), (part, n)) in files.iter().zip(parts) {
             nodes_extracted += n;
             self.absorb(rel, part, &mut declared);
         }
@@ -1935,6 +1907,7 @@ impl AstIndex {
             files_scanned,
             nodes_indexed: nodes_extracted,
             total_symbols: self.nodes.read().unwrap().len(),
+            unread,
         })
     }
 
@@ -1994,7 +1967,7 @@ impl AstIndex {
     /// baked one machine's filesystem into every symbol and into the Merkle
     /// root over them. The absolute root is kept once, in `scan_root`, and
     /// joined back on only where the filesystem is actually touched.
-    fn key_under_root(root: &Path, path: &Path) -> String {
+    pub(crate) fn key_under_root(root: &Path, path: &Path) -> String {
         match path.strip_prefix(root) {
             Ok(rest) => rest.to_string_lossy().replace('\\', "/"),
             Err(_) => {
@@ -2270,63 +2243,6 @@ impl AstIndex {
             }
         }
         *self.reverse_deps.write().unwrap() = rebuilt;
-    }
-
-    /// Walk the tree, collecting each indexable file as `(key, ext, content)`.
-    ///
-    /// The read, the purge of what a file held last time, and the trigram index
-    /// happen here, sequentially, because they touch shared state and are cheap.
-    /// The caller parses the collected files in parallel, which is the part
-    /// worth spreading across cores.
-    fn walk_dir(
-        &self,
-        dir: &Path,
-        root: &Path,
-        files: &mut Vec<(String, String, String)>,
-        visited: &mut HashSet<String>,
-    ) -> std::io::Result<()> {
-        if !dir.exists() || !dir.is_dir() {
-            return Ok(());
-        }
-
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-
-            if path.is_dir() {
-                let dir_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                // Skip hidden folders and build directories
-                // Directories whose contents are dependencies or build output,
-                // not the codebase under study. Indexing them buries the real
-                // symbols and fills the trigram store with vendored source.
-                // Hidden directories are skipped too, `.git` among them.
-                if !dir_name.starts_with('.') && !Self::SKIP_DIRS.contains(&dir_name) {
-                    self.walk_dir(&path, root, files, visited)?;
-                }
-            } else if path.is_file()
-                && let Some(ext) = path.extension().and_then(|e| e.to_str())
-                && Self::SOURCE_EXTS.contains(&ext)
-                && let Ok(content) = std::fs::read_to_string(&path)
-            {
-                let rel = Self::key_under_root(root, &path);
-                visited.insert(rel.clone());
-
-                // Drop what this file contributed last time before
-                // re-reading it, so a renamed or removed symbol does
-                // not survive alongside its replacement.
-                self.forget_file(&rel);
-
-                // Index into Zoekt Trigram store
-                self.zoekt_index
-                    .write()
-                    .unwrap()
-                    .add_document(&rel, &content);
-
-                files.push((rel, ext.to_string(), content));
-            }
-        }
-
-        Ok(())
     }
 
     fn parse_file_content(
@@ -4601,6 +4517,9 @@ pub struct ScanSummary {
     pub files_scanned: usize,
     pub nodes_indexed: usize,
     pub total_symbols: usize,
+    /// Files that are part of the tree and could not be read as text. What the
+    /// index held about them from before is still there.
+    pub unread: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

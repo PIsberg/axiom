@@ -54,3 +54,92 @@ fn vendored_and_cache_directories_are_not_indexed() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn write(root: &std::path::Path, name: &str, text: &str) {
+    let file = root.join(name);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+}
+
+/// The symbols a scan of `root` finds, by their last part, sorted.
+fn found(root: &std::path::Path) -> Vec<String> {
+    let index = AstIndex::new();
+    index.scan_directory(root).expect("scan");
+    let mut names: Vec<String> = index
+        .symbol_paths()
+        .iter()
+        .map(|s| s.rsplit("::").next().unwrap().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+/// `SKIP_DIRS` names the directories every project has. What else is not source
+/// is something each project already writes down.
+#[test]
+fn what_the_project_ignores_is_not_indexed() {
+    let root = tmp("ignored");
+    write(&root, ".gitignore", "/out/\n*.gen.py\n!kept.gen.py\n");
+    write(&root, "app.py", "def app(): pass\n");
+    write(&root, "kept.gen.py", "def kept(): pass\n");
+    write(&root, "made.gen.py", "def made(): pass\n");
+    write(&root, "out/copy.py", "def copy(): pass\n");
+    write(&root, "lib/out/real.py", "def real(): pass\n");
+    write(&root, "lib/.gitignore", "local.py\n");
+    write(&root, "lib/local.py", "def local(): pass\n");
+    assert_eq!(found(&root), ["app", "kept", "real"]);
+
+    // A subtree is ignored by the same rules when it is scanned by itself.
+    write(&root, "lib/part.gen.py", "def part(): pass\n");
+    assert_eq!(found(&root.join("lib")), ["real"]);
+
+    // `.ignore` has the last word, for source that git does not keep.
+    write(&root, ".ignore", "!made.gen.py\n");
+    assert_eq!(found(&root), ["app", "kept", "made", "real"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `axiom watch` asks the fingerprint whether to scan again.
+#[test]
+fn the_fingerprint_is_of_the_files_a_scan_reads() {
+    let root = tmp("fingerprint");
+    write(&root, ".gitignore", "out/\n");
+    write(&root, "app.py", "def app(): pass\n");
+    let index = AstIndex::new();
+    let before = index.tree_fingerprint(&root);
+    write(&root, "out/copy.py", "def copy(): pass\n");
+    assert_eq!(before, index.tree_fingerprint(&root), "nobody reads it");
+    write(&root, "lib.py", "def lib(): pass\n");
+    assert_ne!(before, index.tree_fingerprint(&root));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Zero files from a mistyped path looked like a scan of an empty project.
+#[test]
+fn a_root_that_is_not_a_directory_is_an_error() {
+    let root = tmp("missing");
+    write(&root, "app.py", "def app(): pass\n");
+    let index = AstIndex::new();
+    assert!(index.scan_directory(&root.join("nosuch")).is_err());
+    assert!(index.scan_directory(&root.join("app.py")).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A file that is there and cannot be read keeps what is known about it, and
+/// the scan says which it was.
+#[test]
+fn a_file_that_cannot_be_read_is_named_and_not_forgotten() {
+    let root = tmp("unread");
+    write(&root, "app.py", "def app(): pass\n");
+    write(&root, "lib.py", "def lib(): pass\n");
+    let index = AstIndex::new();
+    let summary = index.scan_directory(&root).expect("scan");
+    assert!(summary.unread.is_empty());
+
+    std::fs::write(root.join("lib.py"), [0xff, 0xfe, 0x00, 0xd8]).unwrap();
+    let summary = index.scan_directory(&root).expect("scan");
+    assert_eq!(summary.files_scanned, 1);
+    assert_eq!(summary.unread, ["lib.py"]);
+    assert!(index.get_symbol("lib").is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}

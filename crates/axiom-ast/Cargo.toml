@@ -13,5 +13,6 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rayon.workspace = true
+ignore = "0.4.35"
 scip = "0.10.0"
 protobuf = "3.7.2"

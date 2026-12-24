@@ -103,9 +103,9 @@ string literals constantly. `strip_comments_and_strings` preserves the line
 count, which is what makes indexing stripped lines alongside raw ones safe; the
 raw line is still what gets stored as the signature.
 
-**A node's hash covers its body, not just its declaration line.** `body_span`
-bounds a body by brace balance, or by indentation where the declaration opens no
-brace. Hashing the declaration alone meant that editing what a function does
+**A node's hash covers its body, not just its declaration line.** `source_span`
+bounds a body by brace balance, or by indentation where the language does, from
+the first line of a declaration that may take several. Hashing the declaration alone meant that editing what a function does
 moved nothing, which defeats every hash-derived guarantee downstream.
 
 **Symbol keys are relative to the scan root.** `key_under_root` returns the path
@@ -115,6 +115,12 @@ symbol is `crates/axiom-ast/src/lib.rs::AstIndex`, not
 Merkle root comparable across machines. The filesystem still needs the absolute
 path, so the scan root is kept separately and re-derived on load from the index's
 own location.
+
+**One walk decides what the source is.** `source_files` lists it for a scan and
+for the fingerprint `axiom watch` polls: every file with a source extension that
+the tree's own `.gitignore` and `.ignore` files do not name, outside hidden,
+vendored and build directories. The user's global git excludes are not read, since
+they would make the index depend on the machine.
 
 $$\text{NodeHash}(N) = \text{BLAKE3}\big(\text{declaration}(N) \,\|\, \text{body}(N)\big)$$
 
