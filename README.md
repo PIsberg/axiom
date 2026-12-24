@@ -65,7 +65,7 @@ every replica. The end-to-end suite pins the same property at larger scale:
 The server keeps an in-memory trigram index over the scanned tree. On 3,314
 source files a text search answers in a median of **0.12 s**, against 0.96 s for
 `git grep` and 1.27 s for `ripgrep` over the 3,229 of them that are Java, the
-three asked in turn for the same eight words. On this repository's 115 files it takes **7 ms**
+three asked in turn for the same eight words. On this repository's 115 files it takes **8 ms**
 (measured 2026-12-24). Nearly all of that is spent looking whether a file has
 changed, because an answer about code that is no longer there costs an agent more
 than the wait. The index is prepaid rather than free: on the Java tree a scan of
@@ -136,9 +136,9 @@ which 10,312 are tests.
 | `axiom bench` (Rust snippet) | 220 ms median with the compile cache off, 125 ms with it on | `rustc` dominates; a cache hit skips it and still runs the binary. 20 iterations. |
 | `axiom swarm --agents 10 --ops 50` | 9.5 ms for 1,000 operations | Zero merge conflicts, replicas converged. |
 
-**Tree B**, this repository: 115 source files, 1,273 indexed symbols, of which
-483 are tests. `axiom scan` took 77 to 236 ms, and a warm call takes a median of
-7 to 9 ms.
+**Tree B**, this repository: 115 source files, 1,274 indexed symbols, of which
+484 are tests. `axiom scan` took 77 to 236 ms, and a warm call takes a median of
+8 to 10 ms.
 
 The blast-radius figures and the latencies of both trees come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
@@ -146,11 +146,11 @@ which asks a running server about each non-test symbol in turn. Its output on
 this repository, at depth 1:
 
 ```text
-suite             483 tests
+suite             484 tests
 non-test symbols  790
 reach >= 1 test   428 of 790 asked
-tests selected    mean 37.4, median 7, max 235
-pruned            mean 92.2%, median 98.6%
+tests selected    mean 37.5, median 7, max 235
+pruned            mean 92.3%, median 98.6%
 mean Jaccard      0.03
 ```
 
@@ -161,7 +161,7 @@ tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
 The two trees together show how the value scales: a median of 98.6% pruned on a
-483-test suite, 99.9% on a 10,312-test one, and the wall-clock saving grows with
+484-test suite, 99.9% on a 10,312-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -383,9 +383,9 @@ for the other.
 
 ## Running Tests
 
-The suite is 480 test functions across 81 integration test files. 43 of those
+The suite is 481 test functions across 81 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 477 of the 480: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+Windows runs 478 of the 481: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
 `execve` race that has no Windows equivalent, so it compiles to nothing there.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is
 the same on every machine:

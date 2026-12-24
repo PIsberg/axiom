@@ -199,9 +199,9 @@ rather than to the file. Attribution by line is wrong for a nested function; the
 error it makes is charging a sibling rather than charging every test in the file.
 
 Measured on this repository on 2026-12-24 with
-`.github/scripts/blast_radius_stats.py`, 790 non-test symbols against 483 tests at
-depth 1: 428 symbols reach at least one test, and those select a mean of 37.4 and
-a median of 7, pruning a mean of 92.2% and a median of 98.6%. Mean pairwise
+`.github/scripts/blast_radius_stats.py`, 790 non-test symbols against 484 tests at
+depth 1: 428 symbols reach at least one test, and those select a mean of 37.5 and
+a median of 7, pruning a mean of 92.3% and a median of 98.6%. Mean pairwise
 Jaccard overlap between two symbols' answers is 0.03. The 362 symbols that reach
 no test are the honest answer for a helper nothing exercises directly, not a
 claim that changing one is safe.
