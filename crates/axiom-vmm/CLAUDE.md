@@ -188,6 +188,10 @@ declares without parameters is called at the end, because one that only defines 
 otherwise pass having run nothing. Nothing else is added. A `validate_token` helper used to be, which
 made a snippet calling it pass in a codebase with no such function.
 
+**A Rust snippet is compiled as edition 2024**, whatever its package says (`RUST_EDITION`). `rustc` alone
+means 2015, and `async fn`, `u8::try_from` and a let chain came back as `COMPILATION_ERROR`, which tells an
+agent that valid code is wrong. A `rustc` too old for the flag is `EvaluatorUnavailable`.
+
 **A TypeScript snippet cannot assume Node's type declarations.** A `node:assert` import runs under
 deno and is TS2591 under `tsc`, which has no Node type package, so the same snippet passes on one
 machine and returns a compilation error on another. The portable form is a bare `throw`, which is

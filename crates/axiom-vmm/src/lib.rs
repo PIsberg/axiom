@@ -222,6 +222,12 @@ fn unavailable_rustc(
 /// this under "Checked by", so it has to say what ran.
 const RUSTC_ENGINE: &str = "tier1_native_rustc";
 
+/// The edition a Rust snippet is compiled as, whatever its package says.
+///
+/// Named because `rustc` alone means 2015, where `async fn` is an error. It is
+/// part of the artifact cache's key.
+pub(crate) const RUST_EDITION: &str = "2024";
+
 #[async_trait]
 impl SandboxEngine for WasiEngine {
     async fn execute_wasi(&self, wasm_binary: &[u8], entrypoint: &str) -> Result<CtopReport> {
@@ -378,6 +384,7 @@ impl SandboxEngine for WasiEngine {
         if !have_binary {
             let mut rustc = Command::new("rustc");
             rustc
+                .args(["--edition", RUST_EDITION])
                 .arg(&src_file)
                 .arg("-o")
                 .arg(&bin_file)
@@ -406,6 +413,19 @@ impl SandboxEngine for WasiEngine {
                     timeout,
                     "rustc",
                     c_out,
+                ));
+            }
+            // A `rustc` from before the edition refuses the flag, having looked
+            // at no code.
+            if !c_out.succeeded() && c_out.stderr.contains("argument for `--edition`") {
+                return Ok(unavailable_rustc(
+                    task_id,
+                    symbol_path,
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    format!(
+                        "this rustc does not know edition {RUST_EDITION}, which needs 1.85: {}",
+                        c_out.stderr
+                    ),
                 ));
             }
             if !c_out.succeeded() {

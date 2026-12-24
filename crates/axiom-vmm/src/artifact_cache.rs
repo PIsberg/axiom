@@ -85,6 +85,7 @@ pub fn rustc_key(source: &str) -> String {
         } else {
             "-o <bin> --crate-type bin"
         },
+        crate::RUST_EDITION,
         &rustc_fingerprint(),
         std::env::consts::OS,
         std::env::consts::ARCH,

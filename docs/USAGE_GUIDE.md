@@ -258,7 +258,7 @@ is in `engine`.
 
 | Language of the symbol | Toolchain | `engine` |
 | --- | --- | --- |
-| Rust | `rustc`, then the compiled binary | `tier1_native_rustc` |
+| Rust | `rustc --edition 2024`, then the compiled binary | `tier1_native_rustc` |
 | WAT or wasm snippet | wasmtime Cranelift | `tier1_wasi_cranelift` |
 | Python | `python3`, else `python` | `tier2_native_python` |
 | JavaScript | `node` | `tier2_native_node` |

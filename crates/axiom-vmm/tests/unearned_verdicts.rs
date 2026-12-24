@@ -324,3 +324,21 @@ async fn a_rust_test_module_is_run_as_one() {
     let empty = eval(&module("    fn a() { assert_eq!(one(), 2); }")).await;
     assert_eq!(empty.status, CtopStatus::EvaluatorUnavailable, "{empty:?}");
 }
+
+/// Without an edition `rustc` takes 2015, and valid code came back as
+/// COMPILATION_ERROR: it tells an agent that its code is wrong when it is not.
+#[tokio::test]
+async fn rust_is_compiled_as_the_edition_it_is_written_in() {
+    if !rustc_is_installed() {
+        eprintln!("SKIPPED rust_is_compiled_as_the_edition_it_is_written_in: no rustc");
+        return;
+    }
+    for snippet in [
+        "async fn answer() -> u32 {\n    3\n}\nfn main() {\n    let _waiting = answer();\n    assert_eq!(1 + 2, 3);\n}\n",
+        "assert_eq!(u8::try_from(3i32), Ok(3));",
+        "let (a, b) = (Some(1), true);\nif let Some(x) = a && b {\n    assert_eq!(x, 1);\n}",
+    ] {
+        let report = eval(snippet).await;
+        assert_eq!(report.status, CtopStatus::Passed, "{snippet}: {report:?}");
+    }
+}
