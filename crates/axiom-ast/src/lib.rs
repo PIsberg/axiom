@@ -800,8 +800,8 @@ impl AstIndex {
     /// Whether `key` names the same thing as `symbol_path` written in short.
     ///
     /// A shorter name has to end on a boundary in the key: `alpha` matches
-    /// `pkg.Class::alpha` and `src/lib.rs::alpha` matches the absolute path it
-    /// was recorded under, while `pha` matches neither. Requiring the boundary
+    /// `pkg.Class::alpha`, `src/lib.rs::alpha` and the `pkg.Class#alpha` a SCIP
+    /// index produces, while `pha` matches none of them. Requiring the boundary
     /// is what keeps this from degenerating into "ends with", which is true of
     /// every key when the name is empty.
     fn is_suffix_match(key: &str, symbol_path: &str) -> bool {
@@ -809,7 +809,7 @@ impl AstIndex {
             return true;
         }
         match key.strip_suffix(symbol_path) {
-            Some(before) => before.ends_with('.') || before.ends_with('/') || before.ends_with(':'),
+            Some(before) => before.ends_with(['.', '/', ':', '#']),
             None => false,
         }
     }
@@ -982,13 +982,19 @@ impl AstIndex {
 
         let now = AstIndex::new();
         now.parse_file_content(&file, ext, content, &mut 0);
-        let declared = now
-            .symbol_lines
-            .read()
-            .unwrap()
-            .get(&canonical)
-            .cloned()
-            .unwrap_or_default();
+        let lines = now.symbol_lines.read().unwrap();
+        let declared: Vec<usize> = match Self::member_as_parsed(&canonical) {
+            None => lines.get(&canonical).cloned().unwrap_or_default(),
+            Some(member) => lines
+                .iter()
+                .filter(|(key, _)| {
+                    key.strip_suffix(&member).is_some_and(|before| {
+                        before.is_empty() || before.ends_with(['.', '/', ':'])
+                    })
+                })
+                .flat_map(|(_, at)| at.iter().copied())
+                .collect(),
+        };
         let start = match declared.as_slice() {
             [] => {
                 return Err(format!(
@@ -1018,6 +1024,21 @@ impl AstIndex {
             end -= 1;
         }
         Ok((start, end))
+    }
+
+    /// The end of the key a line parser gives the member a SCIP key names:
+    /// `com.example.Gate#isOpen` is declared under `com.example.Gate::isOpen` in
+    /// Java and `src/gate.rs::Gate::isOpen` in Rust, and both end in
+    /// `Gate::isOpen`. An overload's `+1` is dropped, since the parsers have no
+    /// word for it. `None` for a key that names no member that way.
+    fn member_as_parsed(key: &str) -> Option<String> {
+        let owner = &key[..key.find('#')?];
+        let start = owner.rfind(['.', '/']).map_or(0, |i| i + 1);
+        let member: Vec<&str> = key[start..]
+            .split('#')
+            .map(|part| part.split('+').next().unwrap_or(part))
+            .collect();
+        Some(member.join("::"))
     }
 
     /// Where the declaration on line `start` ends, end-exclusive, read from

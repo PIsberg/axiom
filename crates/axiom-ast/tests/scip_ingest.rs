@@ -279,3 +279,45 @@ fn scip_ingest_reads_text_from_disk_when_doc_text_is_omitted() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A source write finds the symbol by parsing the file as it reads now, and the
+/// line parsers spell a member `Gate::isOpen` where SCIP spells it
+/// `Gate#isOpen`. Compared as written the two never met, so no method indexed
+/// from SCIP had a `source_text` and none could be written.
+#[test]
+fn a_member_from_scip_is_located_in_its_file() {
+    let source = "package com.example;\n\npublic class Gate {\n    boolean isOpen() {\n        return true;\n    }\n\n    void check() {\n        isOpen();\n    }\n\n    void check(int n) {\n        check();\n    }\n}\n";
+    let mut doc = Document::new();
+    doc.relative_path = "Gate.java".into();
+    doc.text = source.into();
+    doc.occurrences = vec![
+        occ(sym("com/example/Gate#"), 2, DEF, 14),
+        occ(sym("com/example/Gate#isOpen()."), 3, DEF, 5),
+        occ(sym("com/example/Gate#check()."), 7, DEF, 9),
+        occ(sym("com/example/Gate#check(+1)."), 11, DEF, 13),
+    ];
+    let mut index = Index::new();
+    index.documents = vec![doc];
+    let ast = AstIndex::new();
+    ast.ingest_scip_index(&index, &std::env::temp_dir())
+        .expect("ingest");
+
+    assert_eq!(
+        ast.locate_source("com.example.Gate#isOpen", source),
+        Ok((3, 6))
+    );
+    assert_eq!(ast.locate_source("com.example.Gate", source), Ok((2, 15)));
+
+    // Two overloads are one name to the parser, and it says so.
+    let refused = ast
+        .locate_source("com.example.Gate#check", source)
+        .expect_err("two declarations answer to it");
+    assert!(refused.contains("declared 2 times"), "{refused}");
+
+    // Another type's member of the same name is not this one.
+    let other = source.replace("class Gate", "class Door");
+    let refused = ast
+        .locate_source("com.example.Gate#isOpen", &other)
+        .expect_err("Gate is gone");
+    assert!(refused.contains("is not declared"), "{refused}");
+}

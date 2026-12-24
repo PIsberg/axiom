@@ -1,3 +1,4 @@
+use crate::resolve::Unresolved;
 use anyhow::Result;
 use axiom_ast::{AstIndex, SearchMode};
 pub use axiom_crdt;
@@ -719,12 +720,9 @@ impl AxiomMcpServer {
         node_id: Option<&str>,
         agent: &str,
     ) -> Value {
-        let Some(node) = self.ast_index.get_symbol(symbol) else {
-            let candidates = self.ast_index.candidates_for(symbol);
-            return json!({
-                "error": format!("{symbol} is not in the index, or names more than one symbol; a write needs exactly one"),
-                "candidates": candidates.iter().take(10).collect::<Vec<_>>()
-            });
+        let node = match self.resolve_symbol(symbol) {
+            Ok(node) => node,
+            Err(refused) => return refused.answer(),
         };
         let canonical = node.symbol_path.clone();
         let Some(file) = self.ast_index.file_of_symbol(&canonical) else {
@@ -873,34 +871,6 @@ impl AxiomMcpServer {
         if let Err(e) = append_record(&self.source_writes_path(), &record) {
             answer["write_not_logged"] = json!(e.to_string());
         }
-    }
-
-    /// Resolve a symbol candidate (exact match or single unambiguous prefix match, with optional CAS hash verification)
-    pub fn resolve_symbol_candidate(&self, symbol: &str) -> Option<String> {
-        let (sym, exp_hash) = match symbol.split_once('#').or_else(|| symbol.rsplit_once('@')) {
-            Some((s, h)) if !h.is_empty() => (s, Some(h)),
-            _ => (symbol, None),
-        };
-        if let Some(node) = self.ast_index.get_symbol(sym) {
-            if let Some(exp) = exp_hash
-                && node.hash != exp
-            {
-                return None;
-            }
-            return Some(node.symbol_path);
-        }
-        let candidates = self.ast_index.candidates_for(sym);
-        if candidates.len() == 1
-            && let Some(node) = self.ast_index.get_symbol(&candidates[0])
-        {
-            if let Some(exp) = exp_hash
-                && node.hash != exp
-            {
-                return None;
-            }
-            return Some(candidates[0].clone());
-        }
-        None
     }
 
     /// Record an attested mutation as a verified fix candidate in patch memory.
@@ -1410,42 +1380,9 @@ impl AxiomMcpServer {
             }));
         }
 
-        if let Some(symbol_raw) = uri.strip_prefix("axiom://symbols/") {
-            let (symbol, expected_hash) = match symbol_raw
-                .split_once('#')
-                .or_else(|| symbol_raw.split_once('@'))
-            {
-                Some((s, h)) if !h.is_empty() => (s, Some(h)),
-                _ => (symbol_raw, None),
-            };
-            let node_opt = if let Some(node) = self.ast_index.get_symbol(symbol) {
-                Some(node)
-            } else {
-                let candidates = self.ast_index.candidates_for(symbol);
-                if candidates.len() == 1 {
-                    self.ast_index.get_symbol(&candidates[0])
-                } else if candidates.len() > 1 {
-                    return Err(format!(
-                        "Symbol '{symbol}' is ambiguous; matches: {:?}",
-                        candidates
-                    ));
-                } else {
-                    None
-                }
-            };
-
-            if let Some(node) = node_opt {
-                if let Some(exp) = expected_hash
-                    && node.hash != exp
-                {
-                    return Err(format!(
-                        "CAS reference hash mismatch (stale pointer) for '{symbol}': expected {exp}, current is {}",
-                        node.hash
-                    ));
-                }
-                return Ok(json!(node));
-            }
-            return Err(format!("Symbol '{symbol}' not found in AST index"));
+        if let Some(name) = uri.strip_prefix("axiom://symbols/") {
+            let node = self.resolve_symbol(name).map_err(|e| e.to_string())?;
+            return Ok(json!(node));
         }
 
         if uri == "axiom://ledger" {
@@ -1473,67 +1410,26 @@ impl AxiomMcpServer {
                 .find_map(|p| p.strip_prefix("depth="))
                 .and_then(|d| d.parse::<usize>().ok())
                 .unwrap_or(1);
-            let radius = self.ast_index.compute_blast_radius(symbol, depth);
-            match radius {
-                Some(r) => return Ok(json!(r)),
-                None => return Err(format!("Blast radius could not be computed for '{symbol}'")),
-            }
+            let node = self.resolve_symbol(symbol).map_err(|e| e.to_string())?;
+            return self
+                .ast_index
+                .compute_blast_radius(&node.symbol_path, depth)
+                .map(|radius| json!(radius))
+                .ok_or_else(|| format!("Blast radius could not be computed for '{symbol}'"));
         }
 
         if let Some(symbol_query) = uri.strip_prefix("axiom://slice/") {
-            let (symbol_and_hash, query) =
-                symbol_query.split_once('?').unwrap_or((symbol_query, ""));
-            let (symbol, expected_hash) = match symbol_and_hash
-                .split_once('#')
-                .or_else(|| symbol_and_hash.split_once('@'))
-            {
-                Some((s, h)) if !h.is_empty() => (s, Some(h)),
-                _ => (symbol_and_hash, None),
-            };
+            let (symbol, query) = symbol_query.split_once('?').unwrap_or((symbol_query, ""));
             let budget = query
                 .split('&')
                 .find_map(|p| p.strip_prefix("budget="))
                 .and_then(|b| b.parse::<usize>().ok());
-
-            let (resolved_sym, node) = if let Some(node) = self.ast_index.get_symbol(symbol) {
-                (node.symbol_path.clone(), node)
-            } else {
-                let candidates = self.ast_index.candidates_for(symbol);
-                if candidates.len() == 1 {
-                    if let Some(node) = self.ast_index.get_symbol(&candidates[0]) {
-                        (candidates[0].clone(), node)
-                    } else {
-                        return Err(format!(
-                            "Context slice could not be computed for '{symbol}'"
-                        ));
-                    }
-                } else if candidates.len() > 1 {
-                    return Err(format!(
-                        "Symbol '{symbol}' is ambiguous; matches: {:?}",
-                        candidates
-                    ));
-                } else {
-                    return Err(format!(
-                        "Context slice could not be computed for '{symbol}'"
-                    ));
-                }
-            };
-
-            if let Some(exp) = expected_hash
-                && node.hash != exp
-            {
-                return Err(format!(
-                    "CAS reference hash mismatch (stale pointer) for '{symbol}': expected {exp}, current is {}",
-                    node.hash
-                ));
-            }
-
-            if let Some(slice) = self.ast_index.get_symbol_slice(&resolved_sym, budget) {
-                return Ok(json!(slice));
-            }
-            return Err(format!(
-                "Context slice could not be computed for '{symbol}'"
-            ));
+            let node = self.resolve_symbol(symbol).map_err(|e| e.to_string())?;
+            return self
+                .ast_index
+                .get_symbol_slice(&node.symbol_path, budget)
+                .map(|slice| json!(slice))
+                .ok_or_else(|| format!("Context slice could not be computed for '{symbol}'"));
         }
 
         if uri == "axiom://fixes" {
@@ -1653,6 +1549,18 @@ impl AxiomMcpServer {
         }
     }
 
+    /// The symbol a prompt is about. One the index does not hold is passed
+    /// through, since a prompt may be about code not written yet; a name that
+    /// means several symbols, or a stale reference, is refused, because the
+    /// prompt would otherwise be rendered about whichever the reader assumes.
+    fn symbol_for_prompt(&self, name: &str) -> Result<String, String> {
+        match self.resolve_symbol(name) {
+            Ok(node) => Ok(node.symbol_path),
+            Err(Unresolved::Unknown { name }) => Ok(name),
+            Err(refused) => Err(refused.to_string()),
+        }
+    }
+
     fn handle_prompt_get(&self, name: &str, args: &Value) -> Result<Value, String> {
         Self::check_required_prompt_arguments(name, args)?;
 
@@ -1662,9 +1570,7 @@ impl AxiomMcpServer {
                     .get("symbol_path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let resolved_sym = self
-                    .resolve_symbol_candidate(symbol_path)
-                    .unwrap_or_else(|| symbol_path.to_string());
+                let resolved_sym = self.symbol_for_prompt(symbol_path)?;
                 let mut prompt_text = format!(
                     "ACTION: REVIEW_PATCH | SYM: {} | VERIFY: AST_SIG,BLAST_RADIUS,SANDBOX",
                     resolved_sym
@@ -1715,9 +1621,7 @@ impl AxiomMcpServer {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or("");
-                let resolved_sym = self
-                    .resolve_symbol_candidate(target_symbol)
-                    .unwrap_or_else(|| target_symbol.to_string());
+                let resolved_sym = self.symbol_for_prompt(target_symbol)?;
                 let mut prompt_text = format!(
                     "ACTION: TARGETED_REFACTOR | TARGET: {} | GOAL: {}\nSTEPS: axiom_query_symbol -> axiom_get_blast_radius -> axiom_apply_mutation -> axiom_eval_patch/axiom_run_tests -> axiom_attest_commit",
                     resolved_sym, goal
@@ -1753,9 +1657,7 @@ impl AxiomMcpServer {
                     .get("symbol_path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let resolved_sym = self
-                    .resolve_symbol_candidate(symbol_path)
-                    .unwrap_or_else(|| symbol_path.to_string());
+                let resolved_sym = self.symbol_for_prompt(symbol_path)?;
                 let mut prompt_text = format!(
                     "ACTION: ATTEST_TASK | TASK: {} | SYM: {} | REQ: VERIFICATION_PASSED",
                     prompt, resolved_sym
@@ -1800,72 +1702,42 @@ impl AxiomMcpServer {
                     },
                 };
 
-                let (symbol, expected_hash) = match raw_symbol
-                    .split_once('#')
-                    .or_else(|| raw_symbol.rsplit_once('@'))
-                {
-                    Some((s, h)) if !h.is_empty() => (s, Some(h)),
-                    _ => (raw_symbol, None),
-                };
-
-                let resolved_node = if let Some(node) = self.ast_index.get_symbol(symbol) {
-                    Some(node)
-                } else {
-                    let candidates = self.ast_index.candidates_for(symbol);
-                    if candidates.len() == 1 {
-                        self.ast_index.get_symbol(&candidates[0])
-                    } else if candidates.len() > 1 {
-                        return Ok(json!({
-                            "error": format!("{:?} matches {} symbols; name one of them", symbol, candidates.len()),
-                            "candidates": candidates.iter().take(10).collect::<Vec<_>>()
-                        }));
-                    } else {
-                        None
+                let node = match self.resolve_symbol(raw_symbol) {
+                    Ok(node) => node,
+                    Err(refused) => {
+                        let mut answer = refused.answer();
+                        if matches!(refused, Unresolved::Unknown { .. }) {
+                            answer["total_symbols_in_index"] =
+                                json!(self.ast_index.total_symbols_count());
+                        }
+                        return Ok(answer);
                     }
                 };
 
-                if let Some(node) = resolved_node {
-                    if let Some(exp) = expected_hash
-                        && node.hash != exp
-                    {
-                        return Ok(json!({
-                            "error": format!("CAS reference hash mismatch (stale pointer) for '{symbol}'"),
-                            "symbol": symbol,
-                            "expected_hash": exp,
-                            "current_hash": node.hash
-                        }));
-                    }
-
-                    let canonical = node.symbol_path.clone();
-                    let supertypes = self.ast_index.get_supertypes(&canonical);
-                    let implementors = self.ast_index.get_implementors(&canonical);
-                    let mut val = serde_json::to_value(&node)?;
-                    val["cas_ref"] = json!(node.cas_ref());
-                    val["cas_uri"] = json!(node.cas_slice_uri());
-                    if !supertypes.is_empty() {
-                        val["supertypes"] = json!(supertypes);
-                    }
-                    if !implementors.is_empty() {
-                        val["implementors"] = json!(implementors);
-                    }
-                    if let Some(slice) = self.ast_index.get_symbol_slice(&canonical, token_budget) {
-                        val["context_slice"] = json!(slice);
-                    }
-                    self.attach_source_text(&mut val, &canonical);
-                    return Ok(val);
+                let canonical = node.symbol_path.clone();
+                let supertypes = self.ast_index.get_supertypes(&canonical);
+                let implementors = self.ast_index.get_implementors(&canonical);
+                let mut val = serde_json::to_value(&node)?;
+                val["cas_ref"] = json!(node.cas_ref());
+                val["cas_uri"] = json!(node.cas_slice_uri());
+                if !supertypes.is_empty() {
+                    val["supertypes"] = json!(supertypes);
                 }
-
-                Ok(json!({
-                    "error": format!("Symbol '{}' not found in AST index. Use 'axiom scan' to index your workspace first.", symbol),
-                    "total_symbols_in_index": self.ast_index.total_symbols_count()
-                }))
+                if !implementors.is_empty() {
+                    val["implementors"] = json!(implementors);
+                }
+                if let Some(slice) = self.ast_index.get_symbol_slice(&canonical, token_budget) {
+                    val["context_slice"] = json!(slice);
+                }
+                self.attach_source_text(&mut val, &canonical);
+                Ok(val)
             }
 
             "axiom_get_blast_radius" => {
-                let symbol = args
-                    .get("symbol_path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let name = match required_str(&args, "symbol_path") {
+                    Ok(s) => s,
+                    Err(e) => return Ok(json!({ "error": e })),
+                };
                 // Named for whichever spelling the caller sent, so the refusal
                 // points at the key that is actually in their request.
                 let depth_key = if args.get("depth").is_some() {
@@ -1877,15 +1749,18 @@ impl AxiomMcpServer {
                     Ok(d) => d,
                     Err(e) => return Ok(json!({ "error": e })),
                 };
-                if let Some(res) = self.ast_index.compute_blast_radius(symbol, depth) {
-                    Ok(json!(res))
-                } else {
-                    Ok(json!({
-                        "error": format!("Symbol '{}' not found in AST index. Blast radius cannot be computed.", symbol),
-                        "impacted_tests": [],
-                        "total_tests_in_repo": self.ast_index.total_tests_count(),
-                        "pruned_test_percentage": 0.0
-                    }))
+                match self.resolve_symbol(name) {
+                    Ok(node) => Ok(json!(
+                        self.ast_index
+                            .compute_blast_radius(&node.symbol_path, depth)
+                    )),
+                    Err(refused) => {
+                        let mut answer = refused.answer();
+                        answer["impacted_tests"] = json!([]);
+                        answer["total_tests_in_repo"] = json!(self.ast_index.total_tests_count());
+                        answer["pruned_test_percentage"] = json!(0.0);
+                        Ok(answer)
+                    }
                 }
             }
 
@@ -1905,32 +1780,39 @@ impl AxiomMcpServer {
                 // naming the real limit, so the extension travels with the call
                 // and the engine picks the toolchain. A language with no
                 // toolchain still refuses rather than guessing.
-                let language = self.ast_index.language_of_symbol(symbol);
-
-                // An ambiguous name resolves to no language, and no language
-                // means Rust, which is how `isOpen` in a repository holding
-                // Java, Kotlin and JavaScript got compiled by rustc and came
-                // back as a syntax error. Say the name matches several things
-                // instead of picking a compiler on the caller's behalf.
-                if language.is_none() {
-                    let candidates = self.ast_index.candidates_for(symbol);
-                    if candidates.len() > 1 {
-                        return Ok(json!({
-                            "task_id": "eval_ambiguous_symbol",
+                //
+                // An ambiguous name used to resolve to no language, and no
+                // language means Rust, which is how `isOpen` in a repository
+                // holding Java, Kotlin and JavaScript got compiled by rustc and
+                // came back as a syntax error. Say the name matches several
+                // things instead of picking a compiler on the caller's behalf.
+                let indexed = match self.resolve_symbol(symbol) {
+                    Ok(node) => Some(node),
+                    Err(Unresolved::Unknown { .. }) => None,
+                    Err(refused) => {
+                        let ambiguous = matches!(refused, Unresolved::Ambiguous { .. });
+                        let mut answer = json!({
+                            "task_id": "eval_unresolved_symbol",
                             "status": "EVALUATOR_UNAVAILABLE",
                             "engine": "tier2_native",
                             "passed_checks_count": 0,
                             "failed_checks": [{
                                 "symbol": symbol,
-                                "error_type": "AmbiguousSymbol",
+                                "error_type": if ambiguous { "AmbiguousSymbol" } else { "StaleReference" },
                                 "expected": "one symbol, so its language is known",
-                                "actual": format!("{:?} matches {} symbols", symbol, candidates.len()),
-                                "hint": "Name one of the candidates. Which language the snippet is evaluated in follows from which symbol was meant."
-                            }],
-                            "candidates": candidates.iter().take(10).collect::<Vec<_>>()
-                        }));
+                                "actual": refused.to_string(),
+                                "hint": "Which language the snippet is evaluated in follows from which symbol was meant. Name that symbol by its full path."
+                            }]
+                        });
+                        if let Some(candidates) = refused.answer().get("candidates") {
+                            answer["candidates"] = candidates.clone();
+                        }
+                        return Ok(answer);
                     }
-                }
+                };
+                let language = indexed
+                    .as_ref()
+                    .and_then(|node| self.ast_index.language_of_symbol(&node.symbol_path));
 
                 let mut report = self
                     .wasi_engine
@@ -1938,11 +1820,7 @@ impl AxiomMcpServer {
                     .await?;
 
                 if !matches!(report.status, CtopStatus::Passed) {
-                    let ast_hash = self
-                        .ast_index
-                        .get_symbol(symbol)
-                        .map(|n| n.hash)
-                        .unwrap_or_default();
+                    let ast_hash = indexed.map(|n| n.hash).unwrap_or_default();
                     let mut fixes = Vec::new();
                     for diag in &report.diagnostics {
                         fixes.extend(self.find_matching_fixes(&ast_hash, &diag.message));

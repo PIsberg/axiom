@@ -249,6 +249,11 @@ widened to the next definition, exactly the fallback the line parsers use. The t
 real single-line `enclosing_range` is not widened, which was a bug that filed a method's calls
 under its enclosing class.
 
+A SCIP key joins a member to its type with `#`, which is also what starts the hash in a CAS
+reference. `is_suffix_match` treats it as a boundary, `CasSymbolRef::split` takes the last one, and
+`member_as_parsed` turns it into the `::` the line parsers write, which is how `locate_source` finds
+a SCIP method in its file. Reading the first `#` as a hash made every SCIP method unqueryable.
+
 A test is marked by the SCIP `Test` role where the indexer sets it, as scip-java does.
 rust-analyzer does not mark Rust test functions, so ingestion falls back to `is_test_path_or_file`
 or a `test_` name prefix, or the blast radius would find no tests in a SCIP-ingested Rust project.

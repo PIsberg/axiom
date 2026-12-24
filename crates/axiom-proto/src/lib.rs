@@ -128,6 +128,14 @@ impl CasSymbolRef {
         }
     }
 
+    /// Split `symbol#hash` or `symbol@hash` where the hash starts, which is the
+    /// last separator: a SCIP key is itself written `Type#member`.
+    pub fn split(reference: &str) -> Option<(&str, &str)> {
+        let (symbol, hash) = reference.rsplit_once(['#', '@'])?;
+        let (symbol, hash) = (symbol.trim(), hash.trim());
+        (!symbol.is_empty() && !hash.is_empty()).then_some((symbol, hash))
+    }
+
     /// Parse compact string reference: `symbol_path@hash` or URI `axiom://symbols/{symbol}#{hash}`,
     /// `axiom://slice/{symbol}#{hash}`, or `cas://{symbol}#{hash}`
     pub fn parse(s: &str) -> Option<Self> {
@@ -142,29 +150,13 @@ impl CasSymbolRef {
                 .strip_prefix("symbols/")
                 .or_else(|| rest.strip_prefix("slice/"))?;
 
-            let (sym, hash) = path_part.split_once('#')?;
-            let sym = sym.trim();
-            let hash = hash.trim();
-            if !sym.is_empty() && !hash.is_empty() {
-                return Some(Self {
-                    symbol_path: sym.to_string(),
-                    hash: hash.to_string(),
-                });
-            }
-            return None;
+            let (symbol, hash) = Self::split(path_part)?;
+            return Some(Self::new(symbol, hash));
         }
 
         if let Some(rest) = trimmed.strip_prefix("cas://") {
-            let (sym, hash) = rest.split_once('#').or_else(|| rest.split_once('@'))?;
-            let sym = sym.trim();
-            let hash = hash.trim();
-            if !sym.is_empty() && !hash.is_empty() {
-                return Some(Self {
-                    symbol_path: sym.to_string(),
-                    hash: hash.to_string(),
-                });
-            }
-            return None;
+            let (symbol, hash) = Self::split(rest)?;
+            return Some(Self::new(symbol, hash));
         }
 
         // Compact format: `symbol_path@hash`

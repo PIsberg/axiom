@@ -109,8 +109,15 @@ key, or has a body whose end the brackets do not show, `source_text_unavailable`
 says which instead.
 
 A shorter name resolves when it identifies exactly one symbol: `validate_token`
-finds `pkg.Class::validate_token`. A name matching several returns the candidates
-instead of picking one, under `error` and `candidates`.
+finds `pkg.Class::validate_token`, and `Gate#isOpen` finds the
+`com.example.Gate#isOpen` a SCIP index holds. A name matching several returns the
+candidates instead of picking one, under `error` and `candidates`.
+
+The answer's `cas_ref` (`symbol@hash`) and `cas_uri` name the symbol as it was
+just read, so another agent can be handed the exact version. Any tool, resource
+or prompt that takes a symbol takes one of these, and refuses it as a hash
+mismatch once the symbol has changed. The text is tried as a name first, so a
+`#` inside a SCIP key is part of the name.
 
 A missing, blank or non-string `symbol_path` is an error, not a lookup for the
 empty string.

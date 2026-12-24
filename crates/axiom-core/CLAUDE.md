@@ -25,6 +25,14 @@ prompt argument marked required is refused when absent rather than rendered as a
 That last one is the tool-schema bug in the prompt surface: a prompt reading a missing required
 argument as `""` hands an agent an instruction to refactor a symbol with no name.
 
+## One resolver turns a name into a symbol
+
+`resolve.rs` holds `resolve_symbol`, and every tool, resource and prompt goes through it. There were
+four copies, and they split a CAS reference at the first `#`, which is inside every SCIP method key.
+Its three refusals (`Unknown`, `Ambiguous`, `Stale`) carry what the caller needs to ask again; a new
+surface that takes a symbol calls it rather than `ast_index.get_symbol`, which answers `None` for an
+ambiguous name and a missing one alike. `tests/scip_symbols_are_reachable.rs` pins it.
+
 ## Index discovery walks up from the current directory
 
 `find_index_file` climbs parent directories looking for `.axiom/index.json`. The MCP server
