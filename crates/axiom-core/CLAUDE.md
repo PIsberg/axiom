@@ -87,6 +87,10 @@ server went on answering with a function that had been deleted, with nothing to 
 A new surface that reads the graph goes through `catch_up`; in the CLI that is `index_now`.
 `tests/answers_follow_the_code.rs` pins each of these.
 
+A test that puts symbols in memory, or saves a mutation, needs a workspace of its own, as in
+`tests/mcp_test.rs`. `with_index(None)` is the `.axiom` of the crate's directory, and a server reads what
+another test saves there.
+
 ## Seeding is asked for, not automatic
 
 `AxiomMcpServer::new` once inserted two fixture symbols whenever the index was empty, which made a

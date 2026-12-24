@@ -1,9 +1,45 @@
 use axiom_core::{AxiomMcpServer, mcp::JsonRpcRequest};
 use serde_json::json;
 
+/// A server with a workspace of its own, removed with it.
+///
+/// `with_index(None)` uses the `.axiom` of the directory the tests run in. A
+/// running server reads an index that somebody saves there, so a mutation made
+/// by one test took the place of what another had put in memory. See
+/// `mcp_test.rs`, which failed that way.
+struct Workspace {
+    server: AxiomMcpServer,
+    dir: std::path::PathBuf,
+}
+
+impl Workspace {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("axiom-staging-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".axiom")).expect("create the workspace");
+        let server = AxiomMcpServer::with_index(Some(&dir.join(".axiom/index.json")))
+            .expect("Failed to create MCP server");
+        Self { server, dir }
+    }
+}
+
+impl std::ops::Deref for Workspace {
+    type Target = AxiomMcpServer;
+
+    fn deref(&self) -> &AxiomMcpServer {
+        &self.server
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 #[tokio::test]
 async fn test_speculative_staging_lifecycle() {
-    let server = AxiomMcpServer::with_index(None).expect("server");
+    let server = Workspace::new("lifecycle");
     server.seed_demo_workspace();
 
     // 1. Check initial symbol
@@ -119,7 +155,7 @@ async fn test_speculative_staging_lifecycle() {
 
 #[tokio::test]
 async fn test_mcp_blast_radius_causal_paths() {
-    let server = AxiomMcpServer::with_index(None).expect("server");
+    let server = Workspace::new("paths");
     server.seed_demo_workspace();
 
     let req = JsonRpcRequest {
@@ -148,7 +184,7 @@ async fn test_mcp_blast_radius_causal_paths() {
 
 #[tokio::test]
 async fn test_mcp_context_slice_resource() {
-    let server = AxiomMcpServer::with_index(None).expect("server");
+    let server = Workspace::new("slice");
     server.seed_demo_workspace();
 
     let req = JsonRpcRequest {
