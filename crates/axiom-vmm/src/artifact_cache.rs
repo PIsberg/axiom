@@ -44,10 +44,10 @@ pub fn enabled() -> bool {
 }
 
 pub fn cache_root() -> PathBuf {
-    if let Ok(dir) = std::env::var("AXIOM_EVAL_CACHE_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
+    if let Ok(dir) = std::env::var("AXIOM_EVAL_CACHE_DIR")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
     }
     std::env::temp_dir().join("axiom-eval-cache")
 }
@@ -80,7 +80,12 @@ pub fn rustc_fingerprint() -> String {
 pub fn rustc_key(source: &str) -> String {
     key_of(&[
         "rustc",
-        "-o <bin> --crate-type bin",
+        if crate::declares_tests(source) {
+            "-o <bin> --crate-type bin --test"
+        } else {
+            "-o <bin> --crate-type bin"
+        },
+        crate::RUST_EDITION,
         &rustc_fingerprint(),
         std::env::consts::OS,
         std::env::consts::ARCH,

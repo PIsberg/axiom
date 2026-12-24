@@ -206,3 +206,144 @@ fn no_parser_reads_a_string_literal_as_a_declaration() {
         );
     }
 }
+
+/// One quote read as the wrong thing turns the rest of the file inside out:
+/// what follows is taken for a string and nothing declared in it is indexed.
+/// Each of these is ordinary source with such a quote in its first function.
+#[test]
+fn a_quote_that_opens_nothing_does_not_hide_the_rest_of_the_file() {
+    let two_more = "function two() {\n  return 2;\n}\nfunction three() {\n  return 3;\n}\n";
+    let rust = "\npub fn two() {}\n\npub fn three() {}\n";
+    let go = "\nfunc two() {\n}\n\nfunc three() {\n}\n";
+    let jvm = "    int two() {\n        return 2;\n    }\n    int three() {\n        return 3;\n    }\n}\n";
+    let kotlin = "fun two() = 2\nfun three() = 3\n";
+    let c = "int two() {\n    return 2;\n}\nint three() {\n    return 3;\n}\n";
+    let script = |body: &str| format!("function one(s) {{\n  return {body};\n}}\n{two_more}");
+    let cases = [
+        ("regex.js", script("s.replace(/\"/g, '')")),
+        ("class.js", script("s.split(/[/\"]/)")),
+        ("template.ts", script("`a \" b`")),
+        ("nested.ts", script("`a ${s ? `\" ${s}` : \"}\"} \" b`")),
+        ("url.ts", script("`http://x/${s}`")),
+        ("text.jsx", script("<p>5\" tall, don't</p>")),
+        ("tick.jsx", script("<p>one ` tick</p>")),
+        ("header.js", script("s;\n  if (s) /[`]/.test(s)")),
+        ("block.js", script("s;\n  if (s) {}\n  /[`]/.test(s)")),
+        ("editing.ts", script("`never closed")),
+        ("raw.rs", format!("pub fn one() -> &'static str {{\n    r#\"a \" b\"#\n}}\n{rust}")),
+        ("path.rs", format!("pub fn one() -> &'static str {{\n    r\"C:\\\"\n}}\n{rust}")),
+        ("nested.rs", format!("/* a /* b */ \" */\npub fn one() {{}}\n{rust}")),
+        ("raw.go", format!("package p\n\nfunc one() string {{\n\treturn `a \" b`\n}}\n{go}")),
+        ("path.go", format!("package p\n\nfunc one() string {{\n\treturn `C:\\`\n}}\n{go}")),
+        ("Block.java", format!("class Block {{\n    String one() {{\n        return \"\"\"\n            a \" b\n            \"\"\";\n    }}\n{jvm}")),
+        ("Raw.kt", format!("fun one() = \"\"\"a \" b\\\"\"\"\n{kotlin}")),
+        ("Map.kt", format!("fun one() = \"${{m[\"k\"]}}\"\n{kotlin}")),
+        ("raw.cpp", format!("const char* one() {{\n    return R\"x(a \" b)x\";\n}}\n{c}")),
+        ("size.py", "def one():\n    # a 5\" disk, isn't it\n    return 1\n\ndef two():\n    return 2\n\ndef three():\n    return 3\n".to_string()),
+    ];
+    for (name, source) in cases {
+        let dir = TempDir::new("quote");
+        dir.write(name, &source);
+        let symbols = scan(&dir).symbol_paths();
+        for declared in ["one", "two", "three"] {
+            assert!(
+                symbols
+                    .iter()
+                    .any(|s| s.rsplit("::").next() == Some(declared)),
+                "{declared} is missing from {name}: {symbols:?}\n{source}"
+            );
+        }
+    }
+}
+
+/// The blocks a Java method sits in were counted on the raw line, so a brace in
+/// a string closed its class.
+#[test]
+fn a_brace_in_a_java_string_closes_nothing() {
+    let dir = TempDir::new("brace");
+    dir.write(
+        "Gate.java",
+        "public class Gate {\n    public class Inner {\n        public String close() {\n            return \"}}\";\n        }\n        public String after() {\n            return \"\";\n        }\n    }\n}\n",
+    );
+    let symbols = scan(&dir).symbol_paths();
+    assert!(symbols.contains(&"Inner::after".to_string()), "{symbols:?}");
+}
+
+/// What a comment is depends on the language, and what is code inside a string
+/// does too. A call read out of the one is an edge that is not there; a call
+/// lost with the other is a test that is never selected.
+#[test]
+fn a_call_is_read_where_the_language_runs_it() {
+    let calls = |name: &str, source: &str| -> bool {
+        let dir = TempDir::new("calls");
+        dir.write(name, source);
+        let index = scan(&dir);
+        let caller = index.get_symbol("caller").expect("caller is indexed");
+        caller.dependencies.iter().any(|d| d == "helper")
+    };
+    let python =
+        |line: &str| format!("def helper():\n    return 2\n\ndef caller(x):\n    {line}\n");
+    for line in [
+        "return x // helper()",
+        "return f\"{helper()}\"",
+        "return f\"{x:#x}\" + helper()",
+        "return f\"{x:>{helper()}}\"",
+        "return f\"{x[1:2]}{helper()}\"",
+        "return f'''\n{helper()}\n'''",
+    ] {
+        assert!(calls("a.py", &python(line)), "{line}");
+    }
+    for line in [
+        "pass  # unlike helper()",
+        "return \"{helper()}\"",
+        "return f\"{{helper()}}\"",
+    ] {
+        assert!(!calls("a.py", &python(line)), "{line}");
+    }
+
+    let script = |line: &str| {
+        format!("function helper() {{\n  return 2;\n}}\nfunction caller(x) {{\n  {line}\n}}\n")
+    };
+    for line in [
+        "return `${helper()}`;",
+        "return x / helper() / 2;",
+        "return (x) / helper() / 2;",
+    ] {
+        assert!(calls("a.ts", &script(line)), "{line}");
+    }
+    for line in ["return `helper()`;", "return /helper()/.test(x);"] {
+        assert!(!calls("a.ts", &script(line)), "{line}");
+    }
+}
+
+/// Python was the one parser that still matched the raw line, so a docstring
+/// showing an example declared it, and text at the margin ended the body.
+#[test]
+fn a_python_docstring_is_not_code() {
+    let source = |last: &str| {
+        format!(
+            "class Gate:\n    def opens(self):\n        \"\"\"Use it.\n\ndef ghost():\n    pass\n        \"\"\"\n        return {last}\n\n    def closes(self):\n        return 2\n"
+        )
+    };
+    let dir = TempDir::new("docstring");
+    dir.write("gate.py", &source("1"));
+    let before = scan(&dir);
+    let mut symbols = before.symbol_paths();
+    symbols.sort();
+    assert_eq!(
+        symbols,
+        [
+            "gate.py::Gate",
+            "gate.py::Gate::closes",
+            "gate.py::Gate::opens"
+        ]
+    );
+
+    dir.write("gate.py", &source("3"));
+    let hash = |index: &AstIndex| index.get_symbol("opens").expect("opens").hash;
+    assert_ne!(
+        hash(&before),
+        hash(&scan(&dir)),
+        "the line after the docstring is part of the body"
+    );
+}

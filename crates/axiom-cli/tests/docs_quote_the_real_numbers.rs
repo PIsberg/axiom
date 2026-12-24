@@ -67,7 +67,7 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// which is why the fix is to call the same function rather than to write
 /// another approximation of it.
 fn declared_tests(source: &str) -> usize {
-    let clean = AstIndex::strip_comments_and_strings(source, false);
+    let clean = AstIndex::strip_comments_and_strings(source, "rs");
     clean
         .lines()
         .filter(|line| {

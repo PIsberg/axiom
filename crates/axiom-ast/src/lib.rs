@@ -4,7 +4,7 @@ use regex::Regex;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 /// The signature every line parser shares, so `AstIndex::PARSERS` can hold them
 /// in one table rather than in a `match` nothing else can read.
@@ -22,8 +22,19 @@ thread_local! {
     static PARSING_FILE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+mod drift;
+mod edit;
 /// Ingesting a precise SCIP index in place of the heuristic parsers.
 pub mod scip_ingest;
+mod sources;
+mod strip;
+mod trigram;
+
+pub use drift::Drift;
+use drift::{Source, Sources, Stamp, digest, portable_root, real_path, root_in, stamp};
+pub use edit::Edited;
+use sources::{Listing, SourceFile, files_named, inside, source_files};
+pub use trigram::ZoektIndex;
 
 /// Hold an exclusive lock beside the index while it is read and rewritten.
 ///
@@ -310,32 +321,68 @@ const INDEX_FORMAT_VERSION: u32 = 2;
 /// resolves accessor calls through `method_return_types` and `file_call_names`,
 /// so an index that persists only nodes silently loses that resolution the
 /// moment it crosses a process boundary.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct PersistedIndex {
     #[serde(default)]
     format_version: u32,
+    #[serde(serialize_with = "write_in_key_order")]
     nodes: HashMap<String, AstNode>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "write_in_key_order")]
     method_return_types: HashMap<String, String>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "write_in_key_order")]
     file_call_names: HashMap<String, Vec<String>>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "write_in_key_order")]
     file_to_symbols: HashMap<String, Vec<String>>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "write_in_key_order")]
     type_hierarchy: HashMap<String, Vec<String>>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "write_in_key_order")]
     interface_implementors: HashMap<String, Vec<String>>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "write_in_key_order")]
     di_consumers: HashMap<String, Vec<String>>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "write_in_key_order")]
     di_providers: HashMap<String, Vec<String>>,
+    /// What the index was made from, by root relative to the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sources: Sources<String>,
+    /// Symbols that hold what a mutation recorded and not what their file says.
+    #[serde(default)]
+    recorded: BTreeSet<String>,
+}
+
+/// The directory an index file is about: the parent of its `.axiom`, or the one
+/// it lies in when it is not under a `.axiom`.
+fn workspace_of(index: &Path) -> PathBuf {
+    let holds = index.parent().unwrap_or(Path::new("."));
+    let workspace = match holds.file_name().and_then(|n| n.to_str()) {
+        Some(".axiom") => holds.parent().unwrap_or(holds),
+        _ => holds,
+    };
+    real_path(workspace)
+}
+
+/// What a map holds, by key. Anything that ends up in an answer or a file goes
+/// through this: the order of a hash map is another one in every process.
+fn in_key_order<V>(map: &HashMap<String, V>) -> Vec<(&String, &V)> {
+    let mut entries: Vec<_> = map.iter().collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    entries
+}
+
+/// So that an index of an unchanged tree is an unchanged file.
+fn write_in_key_order<S: serde::Serializer, V: serde::Serialize>(
+    map: &HashMap<String, V>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(in_key_order(map))
 }
 
 /// Merkle AST Content-Addressable Store (CAS), Symbol Graph & Zoekt Trigram Index
 pub struct AstIndex {
     nodes: RwLock<HashMap<String, AstNode>>,
-    /// Reverse call graph: caller_symbol -> list of test/dependent symbols
-    reverse_deps: RwLock<HashMap<String, Vec<String>>>,
+    /// Reverse call graph: the name a caller writes -> the symbols that write
+    /// it. A symbol's path is shared by its entries, of which a Java tree of
+    /// 3,300 files has three and a half million.
+    reverse_deps: RwLock<HashMap<String, Vec<Arc<str>>>>,
     /// Global pre-compiled CAS: AST node hash -> compiled artifact digest
     cas_cache: RwLock<HashMap<String, String>>,
     /// Zoekt-style in-memory file text & trigram index
@@ -380,9 +427,8 @@ pub struct AstIndex {
     ///
     /// One index can hold two disjoint subtrees, scanned separately: their keys
     /// are each relative to their own scan root, so a file resolves and is
-    /// purged against the root it came from, not whichever scan ran last. On a
-    /// load the whole index shares one root, the workspace, so this maps every
-    /// file to it. Not persisted; rebuilt on load.
+    /// purged against the root it came from, not whichever scan ran last. Not
+    /// persisted; rebuilt from `sources` on load.
     file_roots: RwLock<HashMap<String, PathBuf>>,
     /// The file each symbol was indexed from, the inverse of `file_to_symbols`.
     ///
@@ -412,6 +458,13 @@ pub struct AstIndex {
     /// because a file that references a symbol defined in a file scanned later
     /// cannot be resolved when it is read.
     pending_refs: RwLock<HashMap<String, Vec<(usize, String)>>>,
+    /// The files this was made from, as they were. See `drift`.
+    sources: RwLock<Sources<PathBuf>>,
+    /// Symbols whose content was recorded without their file being written. A
+    /// scan of that file ends it.
+    recorded: RwLock<HashSet<String>>,
+    /// The index file as this last read or wrote it.
+    saved_as: RwLock<Stamp>,
 }
 
 impl Default for AstIndex {
@@ -441,6 +494,9 @@ impl AstIndex {
             symbol_to_file: RwLock::new(HashMap::new()),
             symbol_lines: RwLock::new(HashMap::new()),
             pending_refs: RwLock::new(HashMap::new()),
+            sources: RwLock::new(Some(Default::default())),
+            recorded: RwLock::new(HashSet::new()),
+            saved_as: RwLock::new(None),
         }
     }
 
@@ -627,13 +683,107 @@ impl AstIndex {
         (start + 1, end)
     }
 
-    /// The raw text of a symbol's body, for hashing.
+    /// The raw text of a symbol's body, for hashing: what follows the line its
+    /// declaration starts on. A wrapped declaration is part of it.
     fn body_of(raw: &[&str], structure: &[&str], start: usize) -> String {
+        Self::body_in(raw, structure, start, false)
+    }
+
+    /// As `body_of`, for a language whose blocks are indented when `indented`.
+    fn body_in(raw: &[&str], structure: &[&str], start: usize, indented: bool) -> String {
+        // The longer of the two, and the rest of the file for a body whose end
+        // cannot be found: a hash that covers a line too many moves when it need
+        // not, and one that misses a line does not when it has to.
         let (from, to) = Self::body_span(structure, start);
+        let end = Self::source_span(structure, start, indented);
+        let to = to.max(end.unwrap_or(structure.len()));
         if from >= to || from >= raw.len() {
             return String::new();
         }
         raw[from..to.min(raw.len())].join("\n")
+    }
+
+    /// What identifies a symbol's content: its declaration, its body and what it
+    /// depends on.
+    fn node_hash(declaration: &str, body: &str, deps: &[String]) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(declaration.as_bytes());
+        // The body, not only the declaration. Hashing the declaration alone
+        // meant editing what a multi-line function does left its hash where it
+        // was, so `closure_hash`, which is a digest over these, did not move
+        // either: a verdict cache would have reported a pass for code that
+        // changed, past every guard, because the closure still looked complete.
+        //
+        // The separator keeps a declaration and a body from running together
+        // into the same bytes as a different split of the same text.
+        hasher.update(b"\0body\0");
+        hasher.update(body.trim().as_bytes());
+        for dep in deps {
+            hasher.update(dep.as_bytes());
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
+    /// One node for two declarations of one key. It is placed at the later one,
+    /// and depends on, changes with, and is a test when either is.
+    fn joined(earlier: AstNode, later: AstNode) -> AstNode {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(earlier.hash.as_bytes());
+        hasher.update(later.hash.as_bytes());
+        let hash = hasher.finalize().to_hex().to_string();
+
+        let mut dependencies = earlier.dependencies;
+        let listed: HashSet<String> = dependencies.iter().cloned().collect();
+        dependencies.extend(
+            later
+                .dependencies
+                .into_iter()
+                .filter(|dep| !listed.contains(dep)),
+        );
+        AstNode {
+            id: format!("node_{}", &hash[..12]),
+            hash,
+            kind: if earlier.kind == "test" {
+                earlier.kind
+            } else {
+                later.kind
+            },
+            dependencies,
+            ..later
+        }
+    }
+
+    /// Give a symbol new content, and leave where it is declared, its kind and
+    /// what it depends on as they were. One the index does not hold is added.
+    ///
+    /// Passing a node's own `source_range` back through `index_node_at` moved it
+    /// down a line each time, since that takes the lines counted from zero.
+    pub fn set_content(&self, symbol: &str, content: &str) -> AstNode {
+        let Some(mut node) = self.nodes.read().unwrap().get(symbol).cloned() else {
+            return self.index_node_at(symbol, "function", "", content, Vec::new(), None);
+        };
+        let declaration = node.signature.as_deref().unwrap_or_default();
+        node.hash = Self::node_hash(declaration, content, &node.dependencies);
+        node.id = format!("node_{}", &node.hash[..12]);
+        self.restore_symbol(symbol, Some(node.clone()));
+        node
+    }
+
+    /// Give a symbol content that its file does not have. It holds until the file
+    /// changes or is scanned again.
+    pub fn record_content(&self, symbol: &str, content: &str) -> AstNode {
+        let node = self.set_content(symbol, content);
+        self.recorded.write().unwrap().insert(symbol.to_string());
+        node
+    }
+
+    /// Put a symbol back to the node it was, or remove it when there was none.
+    pub fn restore_symbol(&self, symbol: &str, node: Option<AstNode>) {
+        let mut nodes = self.nodes.write().unwrap();
+        match node {
+            Some(node) => nodes.insert(symbol.to_string(), node),
+            None => nodes.remove(symbol),
+        };
     }
 
     pub fn index_node_at(
@@ -655,22 +805,7 @@ impl AstIndex {
             }
         }
         let normalized = content.trim();
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(normalized.as_bytes());
-        // The body, not only the declaration. Hashing the declaration alone
-        // meant editing what a multi-line function does left its hash where it
-        // was, so `closure_hash`, which is a digest over these, did not move
-        // either: a verdict cache would have reported a pass for code that
-        // changed, past every guard, because the closure still looked complete.
-        //
-        // The separator keeps a declaration and a body from running together
-        // into the same bytes as a different split of the same text.
-        hasher.update(b"\0body\0");
-        hasher.update(body.trim().as_bytes());
-        for dep in &deps {
-            hasher.update(dep.as_bytes());
-        }
-        let hash = hasher.finalize().to_hex().to_string();
+        let hash = Self::node_hash(normalized, body, &deps);
 
         let node = AstNode {
             id: format!("node_{}", &hash[..12]),
@@ -690,13 +825,26 @@ impl AstIndex {
             dependencies: deps.clone(),
         };
 
-        // Update reverse dependencies for blast-radius calculation
-        let mut rev = self.reverse_deps.write().unwrap();
-        for dep in &deps {
-            rev.entry(dep.clone()).or_default().push(symbol.to_string());
+        // A file is parsed into an index of its own, so what is already here is
+        // another declaration in it: an overload, or the other half of a `cfg`.
+        let parsing = PARSING_FILE.with(|f| f.borrow().is_some());
+
+        // Update reverse dependencies for blast-radius calculation. A scan
+        // builds the whole graph once it has every file.
+        if !parsing {
+            let mut rev = self.reverse_deps.write().unwrap();
+            let symbol: Arc<str> = symbol.into();
+            for dep in &deps {
+                rev.entry(dep.clone()).or_default().push(symbol.clone());
+            }
         }
 
+        self.recorded.write().unwrap().remove(symbol);
         let mut nodes = self.nodes.write().unwrap();
+        let node = match nodes.remove(symbol) {
+            Some(earlier) if parsing => Self::joined(earlier, node),
+            _ => node,
+        };
         nodes.insert(symbol.to_string(), node.clone());
         drop(nodes);
 
@@ -800,18 +948,22 @@ impl AstIndex {
     /// Whether `key` names the same thing as `symbol_path` written in short.
     ///
     /// A shorter name has to end on a boundary in the key: `alpha` matches
-    /// `pkg.Class::alpha` and `src/lib.rs::alpha` matches the absolute path it
-    /// was recorded under, while `pha` matches neither. Requiring the boundary
+    /// `pkg.Class::alpha`, `src/lib.rs::alpha` and the `pkg.Class#alpha` a SCIP
+    /// index produces, while `pha` matches none of them. Requiring the boundary
     /// is what keeps this from degenerating into "ends with", which is true of
     /// every key when the name is empty.
-    fn is_suffix_match(key: &str, symbol_path: &str) -> bool {
+    pub fn is_suffix_match(key: &str, symbol_path: &str) -> bool {
         if key == symbol_path || key.starts_with(&format!("{symbol_path}::")) {
             return true;
         }
-        match key.strip_suffix(symbol_path) {
-            Some(before) => before.ends_with('.') || before.ends_with('/') || before.ends_with(':'),
-            None => false,
-        }
+        Self::ends_in_name(key, symbol_path)
+    }
+
+    /// Whether `name` is the last part of a longer key: `alpha` of
+    /// `pkg.Class::alpha`, and not `Class`, which is the type it belongs to.
+    pub fn ends_in_name(key: &str, name: &str) -> bool {
+        key.strip_suffix(name)
+            .is_some_and(|before| before.ends_with(['.', '/', ':', '#']))
     }
 
     /// List all symbols currently indexed
@@ -886,7 +1038,7 @@ impl AstIndex {
 
         let nodes = self.nodes.read().unwrap();
         let mut results = Vec::new();
-        for (sym, node) in nodes.iter() {
+        for (sym, node) in in_key_order(&nodes) {
             let signature = node.signature.as_deref().unwrap_or("");
             let hit = match compiled {
                 Some(re) => re.is_match(sym) || re.is_match(signature),
@@ -935,11 +1087,29 @@ impl AstIndex {
             .unwrap()
             .get(&canonical)
             .cloned()?;
+        if self.is_outside(&rel) {
+            return None;
+        }
         // The stored path is relative to the scan root; callers open it, so the
         // absolute path is returned by joining the root back on. This is the
         // one accessor that resolves a key to a real file, so it is the one
-        // place the join lives.
-        Some(self.resolve_path(&rel))
+        // place the join lives, and where a file that is elsewhere is refused.
+        let roots = self.file_roots.read().unwrap();
+        let last = self.scan_root.read().unwrap();
+        let root = roots.get(&rel).or(last.as_ref())?;
+        Some(inside(root, &rel)?.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// Whether a file is from a tree outside the workspace, which a saved index
+    /// is not enough to go and read.
+    fn is_outside(&self, file: &str) -> bool {
+        let roots = self.file_roots.read().unwrap();
+        let sources = self.sources.read().unwrap();
+        roots
+            .get(file)
+            .zip(sources.as_ref())
+            .and_then(|(root, sources)| sources.get(root))
+            .is_some_and(|source| source.outside)
     }
 
     /// Where a symbol's source sits in `content`, the text of its file as it
@@ -962,33 +1132,36 @@ impl AstIndex {
         symbol_path: &str,
         content: &str,
     ) -> Result<(usize, usize), String> {
+        let extent = self.source_extent(symbol_path, content)?;
+        Ok((extent.start, extent.end))
+    }
+
+    /// As `locate_source`, with where the attributes above the symbol begin.
+    pub fn source_extent(&self, symbol_path: &str, content: &str) -> Result<SourceExtent, String> {
         let canonical = self
             .get_symbol(symbol_path)
             .ok_or_else(|| {
                 format!("{symbol_path} is not in the index, or names more than one symbol")
             })?
             .symbol_path;
-        let file = self
-            .symbol_to_file
-            .read()
-            .unwrap()
-            .get(&canonical)
-            .cloned()
-            .ok_or_else(|| format!("{canonical} was not indexed from a file"))?;
-        let ext = Path::new(&file)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
+        let (file, ext) = self.file_and_language(&canonical)?;
+        let ext = ext.as_str();
 
         let now = AstIndex::new();
         now.parse_file_content(&file, ext, content, &mut 0);
-        let declared = now
-            .symbol_lines
-            .read()
-            .unwrap()
-            .get(&canonical)
-            .cloned()
-            .unwrap_or_default();
+        let lines = now.symbol_lines.read().unwrap();
+        let declared: Vec<usize> = match Self::member_as_parsed(&canonical) {
+            None => lines.get(&canonical).cloned().unwrap_or_default(),
+            Some(member) => lines
+                .iter()
+                .filter(|(key, _)| {
+                    key.strip_suffix(&member).is_some_and(|before| {
+                        before.is_empty() || before.ends_with(['.', '/', ':'])
+                    })
+                })
+                .flat_map(|(_, at)| at.iter().copied())
+                .collect(),
+        };
         let start = match declared.as_slice() {
             [] => {
                 return Err(format!(
@@ -1006,7 +1179,7 @@ impl AstIndex {
             }
         };
 
-        let clean = Self::strip_comments_and_strings(content, Self::single_quotes_are_strings(ext));
+        let clean = Self::strip_comments_and_strings(content, ext);
         let structure: Vec<&str> = clean.lines().collect();
         let mut end = Self::source_span(&structure, start, ext == "py").ok_or_else(|| {
             format!(
@@ -1017,7 +1190,157 @@ impl AstIndex {
         while end > start + 1 && raw.get(end - 1).is_some_and(|l| l.trim().is_empty()) {
             end -= 1;
         }
-        Ok((start, end))
+        let above = Self::above_start(&structure, start);
+        Ok(SourceExtent {
+            above,
+            leading: Self::leading_start(&raw, &structure, above, start),
+            start,
+            end,
+        })
+    }
+
+    /// Where a symbol's own attributes and comments begin, in what is written
+    /// between `above` and its declaration on line `start`. The rest of that
+    /// belongs to the file, to the section or to the item before.
+    fn leading_start(raw: &[&str], structure: &[&str], above: usize, start: usize) -> usize {
+        // An `#if` around the item before is closed here, and a file starts with
+        // its shebang and its own documentation.
+        let not_its_own = |i: &usize| {
+            let directive = structure[*i].trim_start().strip_prefix('#');
+            directive.is_some_and(|d| {
+                let d = d.trim_start();
+                ["if", "el", "endif"].iter().any(|word| d.starts_with(word))
+            }) || ["#!", "//!"]
+                .iter()
+                .any(|mark| raw[*i].trim_start().starts_with(mark))
+        };
+        let floor = (above..start)
+            .rev()
+            .find(not_its_own)
+            .map_or(above, |i| i + 1);
+
+        // An attribute counts across a blank line, and so does Rust's doc
+        // comment, which is one. Any other comment has to touch.
+        let mut leading = (floor..start)
+            .find(|i| !structure[*i].trim().is_empty() || raw[*i].trim_start().starts_with("///"))
+            .unwrap_or(start);
+        while leading > floor && !raw[leading - 1].trim().is_empty() {
+            leading -= 1;
+            // A comment that ends on this line can have blank ones in it.
+            if raw[leading].contains("*/") {
+                while leading > floor && !raw[leading].contains("/*") {
+                    leading -= 1;
+                }
+            }
+        }
+        leading
+    }
+
+    /// Where what is written above the declaration on line `start` begins: its
+    /// attributes, annotations or decorators, and the comments and blank lines
+    /// around them. That is the line after the last one belonging to something
+    /// else. `structure` has comments and string literals blanked.
+    fn above_start(structure: &[&str], start: usize) -> usize {
+        let mut above = start;
+        while above > 0 {
+            let mut first = above - 1;
+            if !structure[first].trim().is_empty() {
+                // An attribute may run over several lines, so take lines until
+                // every bracket closed in them was opened in them.
+                let depth = |line: &str| -> i64 {
+                    line.chars()
+                        .map(|c| match c {
+                            '(' | '[' | '{' => 1,
+                            ')' | ']' | '}' => -1,
+                            _ => 0,
+                        })
+                        .sum()
+                };
+                let mut balance = depth(structure[first]);
+                while balance < 0 && first > 0 {
+                    first -= 1;
+                    balance += depth(structure[first]);
+                }
+                if !Self::is_only_attributes(&structure[first..above].join(" ")) {
+                    break;
+                }
+            }
+            above = first;
+        }
+        above
+    }
+
+    /// Whether `text` holds attributes, annotations, decorators or a C++
+    /// template header, and nothing they are attached to.
+    fn is_only_attributes(text: &str) -> bool {
+        let past = |s: &str, open: char, close: char| -> Option<usize> {
+            let mut depth = 0i64;
+            for (i, c) in s.char_indices() {
+                depth += i64::from(c == open) - i64::from(c == close);
+                if depth == 0 {
+                    return Some(i + c.len_utf8());
+                }
+            }
+            None
+        };
+        let mut rest = text.trim();
+        while !rest.is_empty() {
+            let after = if let Some(attribute) = rest.strip_prefix('#') {
+                let attribute = attribute.trim_start();
+                if ["if", "el", "endif"]
+                    .iter()
+                    .any(|d| attribute.starts_with(d))
+                {
+                    // A preprocessor condition, which takes its whole line.
+                    return true;
+                }
+                past(attribute, '[', ']')
+                    .filter(|_| attribute.starts_with('['))
+                    .map(|end| &attribute[end..])
+            } else if rest.starts_with("[[") {
+                past(rest, '[', ']').map(|end| &rest[end..])
+            } else if let Some(header) = rest.strip_prefix("template") {
+                let header = header.trim_start();
+                past(header, '<', '>')
+                    .filter(|_| header.starts_with('<'))
+                    .map(|end| &header[end..])
+            } else if let Some(name) = rest.strip_prefix('@') {
+                let end = name
+                    .find(|c: char| !(c.is_alphanumeric() || "_.:$".contains(c)))
+                    .unwrap_or(name.len());
+                let arguments = name[end..].trim_start();
+                match &name[..end] {
+                    // `@interface` declares a type.
+                    "" | "interface" => None,
+                    _ if arguments.starts_with('(') => {
+                        past(arguments, '(', ')').map(|end| &arguments[end..])
+                    }
+                    _ => Some(&name[end..]),
+                }
+            } else {
+                None
+            };
+            match after {
+                Some(after) => rest = after.trim_start(),
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// The end of the key a line parser gives the member a SCIP key names:
+    /// `com.example.Gate#isOpen` is declared under `com.example.Gate::isOpen` in
+    /// Java and `src/gate.rs::Gate::isOpen` in Rust, and both end in
+    /// `Gate::isOpen`. An overload's `+1` is dropped, since the parsers have no
+    /// word for it. `None` for a key that names no member that way.
+    fn member_as_parsed(key: &str) -> Option<String> {
+        let owner = &key[..key.find('#')?];
+        let start = owner.rfind(['.', '/']).map_or(0, |i| i + 1);
+        let member: Vec<&str> = key[start..]
+            .split('#')
+            .map(|part| part.split('+').next().unwrap_or(part))
+            .collect();
+        Some(member.join("::"))
     }
 
     /// Where the declaration on line `start` ends, end-exclusive, read from
@@ -1065,8 +1388,10 @@ impl AstIndex {
                 match c {
                     '(' | '[' => nesting += 1,
                     ')' | ']' => nesting -= 1,
-                    '{' if indented => nesting += 1,
-                    '}' if indented => nesting -= 1,
+                    // Inside brackets a brace is part of the header: a
+                    // destructured parameter, or an object in a call.
+                    '{' if indented || nesting > 0 => nesting += 1,
+                    '}' if indented || nesting > 0 => nesting -= 1,
                     '{' => {
                         braces += 1;
                         opened = true;
@@ -1098,7 +1423,9 @@ impl AstIndex {
             }
             if opened {
                 if braces == 0 {
-                    return Some(i + 1);
+                    // A type that goes on below its first object does so deeper.
+                    let ended = !assigned || trimmed.ends_with(';');
+                    return Some(if ended { i + 1 } else { deeper_until(i + 1) });
                 }
                 continue;
             }
@@ -1112,33 +1439,12 @@ impl AstIndex {
         None
     }
 
-    /// Whether an apostrophe opens a string in this language, as opposed to a
-    /// character literal or a Rust lifetime, which is what
-    /// `strip_comments_and_strings` has to be told.
-    fn single_quotes_are_strings(ext: &str) -> bool {
-        matches!(ext, "py" | "js" | "ts" | "jsx" | "tsx" | "mjs" | "cjs")
-    }
-
-    /// Join a stored, root-relative file path back onto the scan root, giving an
-    /// absolute path a caller can open. An already-absolute path, or a missing
-    /// scan root, is returned unchanged.
-    pub fn resolve_path(&self, file_path: &str) -> String {
-        if Path::new(file_path).is_absolute() {
-            return file_path.to_string();
-        }
-        // The file's own scan root first, then the last scan's root as a
-        // fallback, then the key unchanged when nothing is known.
-        let root = self
-            .file_roots
-            .read()
-            .unwrap()
-            .get(file_path)
-            .cloned()
-            .or_else(|| self.scan_root.read().unwrap().clone());
-        match root {
-            Some(root) => root.join(file_path).to_string_lossy().replace('\\', "/"),
-            None => file_path.to_string(),
-        }
+    /// The extension that says which language a file is in.
+    fn extension_of(file_path: &str) -> &str {
+        Path::new(file_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
     }
 
     /// Every test symbol in the index, sorted.
@@ -1170,18 +1476,9 @@ impl AstIndex {
     /// modification time. Comparing two of these says whether a re-scan is
     /// worth doing, at the cost of a stat per file rather than a parse.
     pub fn tree_fingerprint(&self, root: &Path) -> String {
-        let mut entries: Vec<String> = Vec::new();
-        Self::fingerprint_dir(root, &mut entries);
-        entries.sort();
-
         let mut hasher = blake3::Hasher::new();
-        for e in &entries {
-            hasher.update(e.as_bytes());
-            hasher.update(
-                b"
-",
-            );
-        }
+        // A tree that cannot be walked is not the one there was before.
+        hasher.update(format!("{:?}", source_files(root)).as_bytes());
         hasher.finalize().to_hex().to_string()
     }
 
@@ -1239,43 +1536,6 @@ impl AstIndex {
         "java", "rs", "py", "js", "ts", "jsx", "tsx", "mjs", "cjs", "go", "kt", "scala", "c",
         "cpp", "cc", "cxx", "h", "hpp", "json", "toml",
     ];
-
-    fn fingerprint_dir(dir: &Path, out: &mut Vec<String>) {
-        let read = match std::fs::read_dir(dir) {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-        for entry in read.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if name.starts_with('.') || Self::SKIP_DIRS.contains(&name) {
-                    continue;
-                }
-                Self::fingerprint_dir(&path, out);
-            } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if !Self::SOURCE_EXTS.contains(&ext) {
-                    continue;
-                }
-                let meta = match entry.metadata() {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                let modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                out.push(format!(
-                    "{}|{}|{}",
-                    path.to_string_lossy(),
-                    meta.len(),
-                    modified
-                ));
-            }
-        }
-    }
 
     /// Predictive Blast-Radius Calculation with Accessor Return-Type Resolution
     /// How far the traversal looks beyond what it reports, so a caller can see
@@ -1336,21 +1596,21 @@ impl AstIndex {
         let survey_depth = max_depth.max(Self::SURVEY_DEPTH);
 
         while let Some((curr, depth, path)) = queue.pop_front() {
-            if let Some(node) = nodes.get(&curr) {
-                if node.kind == "test" {
-                    let d = depth.max(1);
-                    if tests_recorded.insert(curr.clone()) {
-                        tests_by_depth.entry(d).or_default().push(curr.clone());
-                        causal_paths
-                            .entry(curr.clone())
-                            .or_insert_with(|| path.clone());
-                    }
-                    if d <= max_depth && impacted_set.insert(curr.clone()) {
-                        impacted_tests.push(curr.clone());
-                        causal_paths
-                            .entry(curr.clone())
-                            .or_insert_with(|| path.clone());
-                    }
+            if let Some(node) = nodes.get(&curr)
+                && node.kind == "test"
+            {
+                let d = depth.max(1);
+                if tests_recorded.insert(curr.clone()) {
+                    tests_by_depth.entry(d).or_default().push(curr.clone());
+                    causal_paths
+                        .entry(curr.clone())
+                        .or_insert_with(|| path.clone());
+                }
+                if d <= max_depth && impacted_set.insert(curr.clone()) {
+                    impacted_tests.push(curr.clone());
+                    causal_paths
+                        .entry(curr.clone())
+                        .or_insert_with(|| path.clone());
                 }
             }
 
@@ -1368,10 +1628,12 @@ impl AstIndex {
                 for key in keys.iter().take(if simple == curr { 1 } else { 2 }) {
                     if let Some(callers) = rev.get(*key) {
                         for caller in callers {
-                            if visited.insert(caller.clone()) {
+                            if !visited.contains(&**caller) {
+                                let caller = caller.to_string();
+                                visited.insert(caller.clone());
                                 let mut next_path = path.clone();
                                 next_path.push(caller.clone());
-                                queue.push_back((caller.clone(), depth + 1, next_path));
+                                queue.push_back((caller, depth + 1, next_path));
                             }
                         }
                     }
@@ -1421,21 +1683,22 @@ impl AstIndex {
 
         if !accessor_names.is_empty() {
             let file_syms = self.file_to_symbols.read().unwrap();
-            for (file_path, calls) in file_calls.iter() {
+            for (file_path, calls) in in_key_order(&file_calls) {
                 for acc in &accessor_names {
-                    if calls.iter().any(|c| c == acc) {
-                        if let Some(syms) = file_syms.get(file_path) {
-                            for sym in syms {
-                                if let Some(node) = nodes.get(sym) {
-                                    if node.kind == "test" && impacted_set.insert(sym.clone()) {
-                                        impacted_tests.push(sym.clone());
-                                        causal_paths.entry(sym.clone()).or_insert_with(|| {
-                                            vec![canonical_symbol.clone(), sym.clone()]
-                                        });
-                                        if tests_recorded.insert(sym.clone()) {
-                                            tests_by_depth.entry(1).or_default().push(sym.clone());
-                                        }
-                                    }
+                    if calls.iter().any(|c| c == acc)
+                        && let Some(syms) = file_syms.get(file_path)
+                    {
+                        for sym in syms {
+                            if let Some(node) = nodes.get(sym)
+                                && node.kind == "test"
+                                && impacted_set.insert(sym.clone())
+                            {
+                                impacted_tests.push(sym.clone());
+                                causal_paths
+                                    .entry(sym.clone())
+                                    .or_insert_with(|| vec![canonical_symbol.clone(), sym.clone()]);
+                                if tests_recorded.insert(sym.clone()) {
+                                    tests_by_depth.entry(1).or_default().push(sym.clone());
                                 }
                             }
                         }
@@ -1453,7 +1716,7 @@ impl AstIndex {
 
         if !test_classes.is_empty() {
             let mut method_expansions = Vec::new();
-            for (sym, node) in nodes.iter() {
+            for (sym, node) in in_key_order(&nodes) {
                 if node.kind == "test" && sym.contains("::") {
                     let class_prefix = sym.split("::").next().unwrap_or("");
                     if test_classes.iter().any(|c| c == class_prefix)
@@ -1492,7 +1755,7 @@ impl AstIndex {
             let call_pattern_1 = format!("{}.", simple_name);
             let call_pattern_2 = format!("{}::", simple_name);
 
-            for (sym, node) in nodes.iter() {
+            for (sym, node) in in_key_order(&nodes) {
                 if node.kind == "test"
                     && (sym.contains(&test_pattern_1)
                         || sym.contains(&test_pattern_2)
@@ -1551,22 +1814,15 @@ impl AstIndex {
         let rev = self.reverse_deps.read().unwrap();
         let nodes = self.nodes.read().unwrap();
 
-        let mut callers = Vec::new();
         let simple = Self::simple_name_of(&node.symbol_path);
-        let keys = [node.symbol_path.as_str(), simple];
-        for k in keys
+        let mut callers: Vec<String> = [node.symbol_path.as_str(), simple]
             .iter()
-            .take(if simple == node.symbol_path { 1 } else { 2 })
-        {
-            if let Some(c_set) = rev.get(*k) {
-                for c in c_set {
-                    if !callers.contains(c) {
-                        callers.push(c.clone());
-                    }
-                }
-            }
-        }
+            .filter_map(|name| rev.get(*name))
+            .flatten()
+            .map(|caller| caller.to_string())
+            .collect();
         callers.sort();
+        callers.dedup();
 
         let callees = node.dependencies.clone();
 
@@ -1659,44 +1915,119 @@ impl AstIndex {
 
     /// Recursively scan and parse a real repository directory into the Merkle AST CAS
     pub fn scan_directory(&self, root: &Path) -> std::io::Result<ScanSummary> {
-        let mut visited: HashSet<String> = HashSet::new();
-
         // The absolute root the relative keys are resolved against. Symbol keys
         // are stored relative to it, so joining it back on is the only place the
         // filesystem sees an absolute path.
-        let abs_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let abs_root = real_path(root);
+        // Listed before they are read, so that a file changed in between looks
+        // different the next time.
+        let Listing {
+            files: listed,
+            links_out,
+        } = source_files(&abs_root)?;
         *self.scan_root.write().unwrap() = Some(abs_root.clone());
 
-        // Collect the files first, sequentially: reading the tree, dropping what
-        // each file contributed last time, and adding it to the trigram store.
-        // These touch shared state and are cheap; the parse that follows is the
-        // expensive part and is done in parallel.
-        let mut files: Vec<(String, String, String)> = Vec::new();
-        self.walk_dir(root, root, &mut files, &mut visited)?;
+        // Read the files first, dropping what each contributed last time, so a
+        // renamed symbol does not survive beside its new name.
+        let texts: Vec<Option<String>> = listed
+            .par_iter()
+            .map(|file| std::fs::read_to_string(&file.path).ok())
+            .collect();
+        let source = Source {
+            scip: false,
+            files: listed
+                .par_iter()
+                .zip(&texts)
+                .map(|(file, text)| (file.key.clone(), digest(text.as_deref())))
+                .collect(),
+            seen: listed.clone(),
+            outside: false,
+        };
+        let mut files: Vec<(String, String)> = Vec::new();
+        let mut unread = Vec::new();
+        for (file, text) in listed.iter().zip(texts) {
+            // One that cannot be read may be open in an editor. What was known
+            // about it stands, and the summary names it.
+            match text {
+                Some(text) => {
+                    self.forget_file(&file.key);
+                    files.push((file.key.clone(), text));
+                }
+                None => unread.push(file.key.clone()),
+            }
+        }
+        {
+            // Most of a tree is as it was when it is scanned again.
+            let mut searched = self.zoekt_index.write().unwrap();
+            let changed = files
+                .iter()
+                .filter(|(file, text)| searched.text_of(file) != Some(text))
+                .cloned()
+                .collect();
+            searched.add_documents(changed);
+        }
+        let visited: HashSet<String> = listed.into_iter().map(|file| file.key).collect();
         let files_scanned = files.len();
+
+        // The files have the last word on every symbol they declare.
+        {
+            let file_of = self.symbol_to_file.read().unwrap();
+            self.recorded
+                .write()
+                .unwrap()
+                .retain(|symbol| !file_of.get(symbol).is_some_and(|f| visited.contains(f)));
+        }
 
         // Record which root each file was scanned under, so a later scan of a
         // different subtree resolves and purges this one against its own root.
         {
             let mut roots = self.file_roots.write().unwrap();
-            for (rel, _, _) in &files {
+            for (rel, _) in &files {
                 roots.insert(rel.clone(), abs_root.clone());
             }
         }
 
-        // Parse in parallel. Every symbol carries its file in its key, and the
-        // current-file attribution is a thread-local, so two files parsed at
-        // once do not cross. Each file counts its own nodes; the counts are
-        // summed. Everything a parser writes goes through an RwLock, and the
-        // reference resolution that needs the whole tree runs afterwards.
-        let nodes_extracted: usize = files
+        // Parse in parallel, each file into an index of its own, and add those
+        // up in the order of the files' names. Several files can declare one
+        // key, and when they were parsed straight into this index the key stood
+        // for whichever thread was done last. The reference resolution that
+        // needs the whole tree runs afterwards.
+        let parts: Vec<(AstIndex, usize)> = files
             .par_iter()
-            .map(|(rel, ext, content)| {
+            .map(|(rel, content)| {
+                let part = AstIndex::new();
                 let mut n = 0;
-                self.parse_file_content(rel, ext, content, &mut n);
-                n
+                part.parse_file_content(rel, Self::extension_of(rel), content, &mut n);
+                (part, n)
             })
-            .sum();
+            .collect();
+        // What is derived from all files together starts over when these are all
+        // there are. A method that is gone would otherwise go on lending its
+        // return type to every call of its name.
+        let only_this = |sources: &Sources<PathBuf>| {
+            sources
+                .as_ref()
+                .is_some_and(|all| all.keys().all(|root| *root == abs_root))
+        };
+        if unread.is_empty() && only_this(&self.sources.read().unwrap()) {
+            self.method_return_types.write().unwrap().clear();
+            for derived in [
+                &self.file_call_names,
+                &self.type_hierarchy,
+                &self.interface_implementors,
+                &self.di_consumers,
+                &self.di_providers,
+            ] {
+                derived.write().unwrap().clear();
+            }
+        }
+
+        let mut nodes_extracted = 0;
+        let mut declared = HashSet::new();
+        for ((rel, _), (part, n)) in files.iter().zip(parts) {
+            nodes_extracted += n;
+            self.absorb(rel, part, &mut declared);
+        }
 
         // A scan is a statement about what the tree contains now, so anything
         // recorded from a file that has since disappeared has to go. Without
@@ -1704,18 +2035,74 @@ impl AstIndex {
         // a renamed method keeps its old name alongside the new one, and the
         // blast radius then names tests that no longer exist.
         self.forget_missing_files(&abs_root, &visited);
-        self.rebuild_reverse_deps();
 
         // Only now, with every file read, can a reference be matched against
         // the symbol it names. Doing it per file resolved nothing that was
         // defined further down the walk.
         self.resolve_reference_edges();
+        self.symbol_lines.write().unwrap().clear();
+        self.rebuild_reverse_deps();
+        self.sources
+            .write()
+            .unwrap()
+            .get_or_insert_default()
+            .insert(abs_root, source);
 
         Ok(ScanSummary {
             files_scanned,
             nodes_indexed: nodes_extracted,
             total_symbols: self.nodes.read().unwrap().len(),
+            unread: [unread, links_out].concat(),
         })
+    }
+
+    /// Add what parsing one file found. `declared` holds the keys this scan has
+    /// already met: those stand for each of their declarations, and any other
+    /// that is here already is left over from an earlier scan and is replaced.
+    fn absorb(&self, file: &str, part: AstIndex, declared: &mut HashSet<String>) {
+        fn taken<T>(lock: RwLock<T>) -> T {
+            lock.into_inner().unwrap()
+        }
+        fn append<K: Eq + std::hash::Hash, V: PartialEq>(
+            into: &RwLock<HashMap<K, Vec<V>>>,
+            from: RwLock<HashMap<K, Vec<V>>>,
+        ) {
+            let mut into = into.write().unwrap();
+            for (key, values) in taken(from) {
+                let list = into.entry(key).or_default();
+                for value in values {
+                    if !list.contains(&value) {
+                        list.push(value);
+                    }
+                }
+            }
+        }
+
+        {
+            let mut nodes = self.nodes.write().unwrap();
+            let mut owner = self.symbol_to_file.write().unwrap();
+            for (symbol, node) in taken(part.nodes) {
+                let node = match nodes.remove(&symbol) {
+                    Some(earlier) if declared.contains(&symbol) => Self::joined(earlier, node),
+                    _ => node,
+                };
+                declared.insert(symbol.clone());
+                owner.insert(symbol.clone(), file.to_string());
+                nodes.insert(symbol, node);
+            }
+        }
+        append(&self.symbol_lines, part.symbol_lines);
+        append(&self.file_to_symbols, part.file_to_symbols);
+        append(&self.type_hierarchy, part.type_hierarchy);
+        append(&self.interface_implementors, part.interface_implementors);
+        append(&self.di_consumers, part.di_consumers);
+        append(&self.di_providers, part.di_providers);
+        let mut returns = self.method_return_types.write().unwrap();
+        returns.extend(taken(part.method_return_types));
+        let mut calls = self.file_call_names.write().unwrap();
+        calls.extend(taken(part.file_call_names));
+        let mut mentions = self.pending_refs.write().unwrap();
+        mentions.extend(taken(part.pending_refs));
     }
 
     /// A file's key: its path below the walk root, with forward slashes and no
@@ -1725,7 +2112,7 @@ impl AstIndex {
     /// baked one machine's filesystem into every symbol and into the Merkle
     /// root over them. The absolute root is kept once, in `scan_root`, and
     /// joined back on only where the filesystem is actually touched.
-    fn key_under_root(root: &Path, path: &Path) -> String {
+    pub(crate) fn key_under_root(root: &Path, path: &Path) -> String {
         match path.strip_prefix(root) {
             Ok(rest) => rest.to_string_lossy().replace('\\', "/"),
             Err(_) => {
@@ -1751,7 +2138,13 @@ impl AstIndex {
             .to_string()
     }
 
-    /// Remove everything a single file contributed to the index.
+    /// Remove a file that is gone, its text along with what it declared.
+    fn drop_file(&self, file_path: &str) {
+        self.forget_file(file_path);
+        self.zoekt_index.write().unwrap().remove_document(file_path);
+    }
+
+    /// Remove everything a single file contributed to the graph.
     fn forget_file(&self, file_path: &str) {
         let previous = self.file_to_symbols.write().unwrap().remove(file_path);
         self.file_call_names.write().unwrap().remove(file_path);
@@ -1827,15 +2220,11 @@ impl AstIndex {
     /// to every recorded path makes one scan able to empty an unrelated project's
     /// entries out of a shared index.
     fn forget_missing_files(&self, abs_root: &Path, visited: &HashSet<String>) {
-        let recorded: Vec<String> = self
-            .file_to_symbols
-            .read()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-
         let file_roots = self.file_roots.read().unwrap().clone();
+        // Every file that was read, and not only those that declare something:
+        // the text of the others is searched too.
+        let mut recorded: HashSet<String> = file_roots.keys().cloned().collect();
+        recorded.extend(self.file_to_symbols.read().unwrap().keys().cloned());
         for file_path in recorded {
             if visited.contains(&file_path) {
                 continue;
@@ -1843,7 +2232,7 @@ impl AstIndex {
             // If the key is an absolute path, it is a non-portable key
             // that must be purged when rescanning.
             if Path::new(&file_path).is_absolute() || file_path.contains(':') {
-                self.forget_file(&file_path);
+                self.drop_file(&file_path);
                 continue;
             }
             // Resolve against the root this file was scanned under, not the
@@ -1856,14 +2245,11 @@ impl AstIndex {
                 .unwrap_or(abs_root);
             let on_disk = root.join(&file_path);
             if root == abs_root || !on_disk.exists() {
-                self.forget_file(&file_path);
+                self.drop_file(&file_path);
             }
         }
     }
 
-    /// Rebuild the reverse graph from the nodes that remain. Purging by file
-    /// leaves dangling entries otherwise, and a stale caller list is how a
-    /// deleted test keeps showing up in a blast radius.
     /// The last identifier in a symbol key: the name a caller writes.
     ///
     /// Two shapes reach here. A package-keyed symbol, `pkg.Class::method`,
@@ -1986,80 +2372,25 @@ impl AstIndex {
                 node.dependencies.extend(fresh);
             }
         }
-        drop(nodes);
-
-        self.rebuild_reverse_deps();
-        self.symbol_lines.write().unwrap().clear();
     }
 
+    /// Rebuild the reverse graph from the nodes that remain. Purging by file
+    /// leaves dangling entries otherwise, and a stale caller list is how a
+    /// deleted test keeps showing up in a blast radius.
     fn rebuild_reverse_deps(&self) {
         let nodes = self.nodes.read().unwrap();
-        let mut rebuilt: HashMap<String, Vec<String>> = HashMap::new();
-        for (symbol, node) in nodes.iter() {
+        let mut rebuilt: HashMap<&str, Vec<Arc<str>>> = HashMap::new();
+        for (symbol, node) in in_key_order(&nodes) {
+            let symbol: Arc<str> = symbol.as_str().into();
             for dep in &node.dependencies {
-                rebuilt.entry(dep.clone()).or_default().push(symbol.clone());
+                rebuilt.entry(dep).or_default().push(symbol.clone());
             }
         }
+        let rebuilt = rebuilt
+            .into_iter()
+            .map(|(name, dependents)| (name.to_string(), dependents))
+            .collect();
         *self.reverse_deps.write().unwrap() = rebuilt;
-    }
-
-    /// Walk the tree, collecting each indexable file as `(key, ext, content)`.
-    ///
-    /// The read, the purge of what a file held last time, and the trigram index
-    /// happen here, sequentially, because they touch shared state and are cheap.
-    /// The caller parses the collected files in parallel, which is the part
-    /// worth spreading across cores.
-    fn walk_dir(
-        &self,
-        dir: &Path,
-        root: &Path,
-        files: &mut Vec<(String, String, String)>,
-        visited: &mut HashSet<String>,
-    ) -> std::io::Result<()> {
-        if !dir.exists() || !dir.is_dir() {
-            return Ok(());
-        }
-
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-
-            if path.is_dir() {
-                let dir_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                // Skip hidden folders and build directories
-                // Directories whose contents are dependencies or build output,
-                // not the codebase under study. Indexing them buries the real
-                // symbols and fills the trigram store with vendored source.
-                // Hidden directories are skipped too, `.git` among them.
-                if !dir_name.starts_with('.') && !Self::SKIP_DIRS.contains(&dir_name) {
-                    self.walk_dir(&path, root, files, visited)?;
-                }
-            } else if path.is_file() {
-                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                    if Self::SOURCE_EXTS.contains(&ext) {
-                        if let Ok(content) = std::fs::read_to_string(&path) {
-                            let rel = Self::key_under_root(root, &path);
-                            visited.insert(rel.clone());
-
-                            // Drop what this file contributed last time before
-                            // re-reading it, so a renamed or removed symbol does
-                            // not survive alongside its replacement.
-                            self.forget_file(&rel);
-
-                            // Index into Zoekt Trigram store
-                            self.zoekt_index
-                                .write()
-                                .unwrap()
-                                .add_document(&rel, &content);
-
-                            files.push((rel, ext.to_string(), content));
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(())
     }
 
     fn parse_file_content(
@@ -2091,7 +2422,7 @@ impl AstIndex {
             return;
         }
 
-        let clean = Self::strip_comments_and_strings(content, Self::single_quotes_are_strings(ext));
+        let clean = Self::strip_comments_and_strings(content, ext);
         let mut refs: Vec<(usize, String)> = Vec::new();
 
         for (line_no, line) in clean.lines().enumerate() {
@@ -2239,125 +2570,10 @@ impl AstIndex {
         )
     }
 
-    pub fn strip_comments_and_strings(content: &str, single_quotes_are_strings: bool) -> String {
-        let mut result = String::with_capacity(content.len());
-        let chars: Vec<char> = content.chars().collect();
-        let mut i = 0;
-
-        while i < chars.len() {
-            if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '/' {
-                // Line comment: skip until newline
-                i += 2;
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-                if i < chars.len() {
-                    result.push('\n');
-                    i += 1;
-                }
-            } else if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
-                // Block comment: skip until */
-                i += 2;
-                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                    if chars[i] == '\n' {
-                        result.push('\n');
-                    } else {
-                        result.push(' ');
-                    }
-                    i += 1;
-                }
-                if i + 1 < chars.len() {
-                    i += 2; // skip */
-                }
-            } else if chars[i] == '"' {
-                // String literal: skip until closing quote (accounting for escapes)
-                result.push(' ');
-                i += 1;
-                while i < chars.len() && chars[i] != '"' {
-                    if chars[i] == '\\' && i + 1 < chars.len() {
-                        // A line continuation escapes the newline, and a
-                        // newline dropped here moves every line below it.
-                        if chars[i + 1] == '\n' {
-                            result.push('\n');
-                        }
-                        i += 2;
-                    } else {
-                        if chars[i] == '\n' {
-                            result.push('\n');
-                        } else {
-                            result.push(' ');
-                        }
-                        i += 1;
-                    }
-                }
-                if i < chars.len() {
-                    i += 1; // skip closing quote
-                }
-                result.push(' ');
-            } else if let Some(len) = Self::quoted_run_len(&chars, i, single_quotes_are_strings) {
-                // Only a quote that closes is skipped past; a lifetime is
-                // left to the branch below. See `quoted_run_len`.
-                result.push(' ');
-                i += len;
-                result.push(' ');
-            } else {
-                result.push(chars[i]);
-                i += 1;
-            }
-        }
-
-        result
-    }
-
-    /// How many characters the apostrophe at `i` consumes, when it opens
-    /// something that closes.
-    ///
-    /// Rust and the JVM languages write a character as `'a'` or `'\n'`, and a
-    /// Rust lifetime opens with the same character and never closes. Scanning
-    /// to the next apostrophe in the file therefore ran from `Holder<'a>` to
-    /// wherever the next one happened to be, dropping the newlines in between:
-    /// every line number after the first lifetime in a file was short by one,
-    /// and `record_references` charged each call to the function declared above
-    /// the one it sits in. Returning `None` for a lifetime leaves the
-    /// apostrophe as ordinary punctuation, which is what it is.
-    ///
-    /// Python, JavaScript and TypeScript spell a string this way instead. Those
-    /// hold anything, but they end on the line they start, so an unclosed one
-    /// is a syntax error rather than something to skip past.
-    fn quoted_run_len(chars: &[char], i: usize, single_quotes_are_strings: bool) -> Option<usize> {
-        if chars.get(i) != Some(&'\'') {
-            return None;
-        }
-
-        if single_quotes_are_strings {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j] != '\n' {
-                match chars[j] {
-                    '\\' => j += 2,
-                    '\'' => return Some(j - i + 1),
-                    _ => j += 1,
-                }
-            }
-            return None;
-        }
-
-        if chars.get(i + 1) == Some(&'\\') {
-            // An escape, up to the longest form there is: '\u{10FFFF}'.
-            let limit = (i + 12).min(chars.len());
-            for (j, c) in chars.iter().enumerate().take(limit).skip(i + 2) {
-                match c {
-                    '\'' => return Some(j - i + 1),
-                    '\n' => return None,
-                    _ => {}
-                }
-            }
-            return None;
-        }
-
-        match (chars.get(i + 1), chars.get(i + 2)) {
-            (Some(c), Some('\'')) if *c != '\'' && *c != '\n' => Some(3),
-            _ => None,
-        }
+    /// `content` with comments and string literals blanked, line for line, read
+    /// as the language files with the extension `ext` are written in.
+    pub fn strip_comments_and_strings(content: &str, ext: &str) -> String {
+        strip::strip(content, ext)
     }
 
     fn extract_di_field_type(line: &str) -> Option<String> {
@@ -2459,7 +2675,7 @@ impl AstIndex {
         }
 
         // Strip comments and string literals to eliminate false edges from prose/javadoc
-        let clean_code = Self::strip_comments_and_strings(content, false);
+        let clean_code = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
 
         // Scan stripped code for referenced type identifiers (same-package, imported, FQN, and .class literals)
         let mut referenced_types: HashSet<String> = HashSet::new();
@@ -2488,6 +2704,11 @@ impl AstIndex {
             }
         }
 
+        // Sorted, because a node's hash covers its dependencies in the order they
+        // are listed, and a hash set gives a new order every time.
+        let mut referenced_types: Vec<String> = referenced_types.into_iter().collect();
+        referenced_types.sort();
+
         // Record which methods this file calls, for accessor resolution.
         self.file_call_names
             .write()
@@ -2495,8 +2716,7 @@ impl AstIndex {
             .insert(file_path.to_string(), Self::extract_call_names(&clean_code));
 
         let lines: Vec<&str> = content.lines().collect();
-        let structure_text = Self::strip_comments_and_strings(content, true);
-        let structure: Vec<&str> = structure_text.lines().collect();
+        let structure: Vec<&str> = clean_code.lines().collect();
         let mut i = 0;
         let mut pending_di_annotation = false;
 
@@ -2524,20 +2744,20 @@ impl AstIndex {
                 || trimmed.starts_with("@Resource ")
                 || trimmed.starts_with("@Resource(");
 
-            if is_di_annotation || pending_di_annotation {
-                if let Some((class_name, _, _)) = class_stack.last() {
-                    let full_class = if package.is_empty() {
-                        class_name.to_string()
-                    } else {
-                        format!("{}.{}", package, class_name)
-                    };
-                    if let Some(injected_type) = Self::extract_di_field_type(trimmed) {
-                        self.register_di_binding(&full_class, &injected_type);
-                        self.register_di_binding(class_name, &injected_type);
-                        pending_di_annotation = false;
-                    } else if is_di_annotation {
-                        pending_di_annotation = true;
-                    }
+            if (is_di_annotation || pending_di_annotation)
+                && let Some((class_name, _, _)) = class_stack.last()
+            {
+                let full_class = if package.is_empty() {
+                    class_name.to_string()
+                } else {
+                    format!("{}.{}", package, class_name)
+                };
+                if let Some(injected_type) = Self::extract_di_field_type(trimmed) {
+                    self.register_di_binding(&full_class, &injected_type);
+                    self.register_di_binding(class_name, &injected_type);
+                    pending_di_annotation = false;
+                } else if is_di_annotation {
+                    pending_di_annotation = true;
                 }
             }
 
@@ -2566,115 +2786,115 @@ impl AstIndex {
                         .any(|k| trimmed.starts_with(&format!("{k} "))))
             {
                 let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-                if let Some(pos) = tokens.iter().position(|t| type_keywords.contains(t)) {
-                    if pos + 1 < tokens.len() {
-                        let raw_name = tokens[pos + 1]
-                            .split('<')
-                            .next()
-                            .unwrap_or("")
-                            .split('(')
-                            .next()
-                            .unwrap_or("")
-                            .replace('{', "");
-                        let class_name = raw_name.trim();
-                        if Self::is_valid_identifier(class_name) {
-                            let open_c = trimmed.chars().filter(|&c| c == '{').count();
-                            let decl_depth = current_brace_depth + open_c.max(1);
-                            let mut is_managed = false;
-                            let mut p_idx = i;
-                            while p_idx > 0 {
-                                p_idx -= 1;
-                                let p = lines[p_idx].trim();
-                                if p.starts_with('@') {
-                                    if p.starts_with("@Component")
-                                        || p.starts_with("@Service")
-                                        || p.starts_with("@Repository")
-                                        || p.starts_with("@Controller")
-                                        || p.starts_with("@RestController")
-                                        || p.starts_with("@Configuration")
-                                        || p.starts_with("@Bean")
-                                    {
-                                        is_managed = true;
-                                        break;
-                                    }
-                                } else if !p.is_empty() {
+                if let Some(pos) = tokens.iter().position(|t| type_keywords.contains(t))
+                    && pos + 1 < tokens.len()
+                {
+                    let raw_name = tokens[pos + 1]
+                        .split('<')
+                        .next()
+                        .unwrap_or("")
+                        .split('(')
+                        .next()
+                        .unwrap_or("")
+                        .replace('{', "");
+                    let class_name = raw_name.trim();
+                    if Self::is_valid_identifier(class_name) {
+                        let open_c = trimmed.chars().filter(|&c| c == '{').count();
+                        let decl_depth = current_brace_depth + open_c.max(1);
+                        let mut is_managed = false;
+                        let mut p_idx = i;
+                        while p_idx > 0 {
+                            p_idx -= 1;
+                            let p = lines[p_idx].trim();
+                            if p.starts_with('@') {
+                                if p.starts_with("@Component")
+                                    || p.starts_with("@Service")
+                                    || p.starts_with("@Repository")
+                                    || p.starts_with("@Controller")
+                                    || p.starts_with("@RestController")
+                                    || p.starts_with("@Configuration")
+                                    || p.starts_with("@Bean")
+                                {
+                                    is_managed = true;
                                     break;
                                 }
+                            } else if !p.is_empty() {
+                                break;
                             }
-                            class_stack.push((class_name.to_string(), decl_depth, is_managed));
-
-                            let full_symbol = if package.is_empty() {
-                                class_name.to_string()
-                            } else {
-                                format!("{}.{}", package, class_name)
-                            };
-
-                            let kind = if is_test_file
-                                && (class_name.ends_with("Test")
-                                    || class_name.ends_with("Tests")
-                                    || class_name.ends_with("TestCase"))
-                            {
-                                "test"
-                            } else {
-                                "class"
-                            };
-
-                            let mut node_deps = imports.clone();
-                            for ref_t in &referenced_types {
-                                if !node_deps.contains(ref_t)
-                                    && ref_t != &full_symbol
-                                    && ref_t != class_name
-                                {
-                                    node_deps.push(ref_t.clone());
-                                }
-                            }
-
-                            // Extract OOP inheritance & interface implementations
-                            let mut in_ext_or_impl = false;
-                            for &token in &tokens[pos + 2..] {
-                                let clean = token.trim_matches(|c: char| {
-                                    c == '{' || c == ',' || c == ';' || c == '(' || c == ')'
-                                });
-                                let base = clean.split('<').next().unwrap_or(clean).trim();
-                                let base_ident = base.split('.').next_back().unwrap_or(base).trim();
-                                if token == "extends"
-                                    || token == "implements"
-                                    || token == "with"
-                                    || token == ":"
-                                {
-                                    in_ext_or_impl = true;
-                                } else if in_ext_or_impl && Self::is_valid_identifier(base_ident) {
-                                    self.register_inheritance(&full_symbol, base);
-                                    self.register_inheritance(&full_symbol, base_ident);
-                                    self.register_inheritance(class_name, base);
-                                    self.register_inheritance(class_name, base_ident);
-                                    if !node_deps.contains(&base.to_string()) {
-                                        node_deps.push(base.to_string());
-                                    }
-                                    if base_ident != base
-                                        && !node_deps.contains(&base_ident.to_string())
-                                    {
-                                        node_deps.push(base_ident.to_string());
-                                    }
-                                }
-                            }
-
-                            self.index_node_at(
-                                &full_symbol,
-                                kind,
-                                trimmed,
-                                &Self::body_of(&lines, &structure, i),
-                                node_deps,
-                                Some((i, i)),
-                            );
-                            self.file_to_symbols
-                                .write()
-                                .unwrap()
-                                .entry(file_path.to_string())
-                                .or_default()
-                                .push(full_symbol.clone());
-                            *nodes_count += 1;
                         }
+                        class_stack.push((class_name.to_string(), decl_depth, is_managed));
+
+                        let full_symbol = if package.is_empty() {
+                            class_name.to_string()
+                        } else {
+                            format!("{}.{}", package, class_name)
+                        };
+
+                        let kind = if is_test_file
+                            && (class_name.ends_with("Test")
+                                || class_name.ends_with("Tests")
+                                || class_name.ends_with("TestCase"))
+                        {
+                            "test"
+                        } else {
+                            "class"
+                        };
+
+                        let mut node_deps = imports.clone();
+                        for ref_t in &referenced_types {
+                            if !node_deps.contains(ref_t)
+                                && ref_t != &full_symbol
+                                && ref_t != class_name
+                            {
+                                node_deps.push(ref_t.clone());
+                            }
+                        }
+
+                        // Extract OOP inheritance & interface implementations
+                        let mut in_ext_or_impl = false;
+                        for &token in &tokens[pos + 2..] {
+                            let clean = token.trim_matches(|c: char| {
+                                c == '{' || c == ',' || c == ';' || c == '(' || c == ')'
+                            });
+                            let base = clean.split('<').next().unwrap_or(clean).trim();
+                            let base_ident = base.split('.').next_back().unwrap_or(base).trim();
+                            if token == "extends"
+                                || token == "implements"
+                                || token == "with"
+                                || token == ":"
+                            {
+                                in_ext_or_impl = true;
+                            } else if in_ext_or_impl && Self::is_valid_identifier(base_ident) {
+                                self.register_inheritance(&full_symbol, base);
+                                self.register_inheritance(&full_symbol, base_ident);
+                                self.register_inheritance(class_name, base);
+                                self.register_inheritance(class_name, base_ident);
+                                if !node_deps.contains(&base.to_string()) {
+                                    node_deps.push(base.to_string());
+                                }
+                                if base_ident != base
+                                    && !node_deps.contains(&base_ident.to_string())
+                                {
+                                    node_deps.push(base_ident.to_string());
+                                }
+                            }
+                        }
+
+                        self.index_node_at(
+                            &full_symbol,
+                            kind,
+                            trimmed,
+                            &Self::body_of(&lines, &structure, i),
+                            node_deps,
+                            Some((i, i)),
+                        );
+                        self.file_to_symbols
+                            .write()
+                            .unwrap()
+                            .entry(file_path.to_string())
+                            .or_default()
+                            .push(full_symbol.clone());
+                        *nodes_count += 1;
                     }
                 }
             } else if ((scala_or_kotlin && Self::declares_fun_or_def(trimmed))
@@ -2822,24 +3042,31 @@ impl AstIndex {
                         }
                     }
 
+                    // Where the declaration itself starts, below annotations.
+                    let declared = (decl_start..i)
+                        .find(|&l| {
+                            structure
+                                .get(l)
+                                .is_some_and(|s| !Self::is_only_attributes(s))
+                        })
+                        .unwrap_or(i);
+
                     let is_constructor = method_name == enclosing_class;
-                    if full_sig.contains("@Autowired")
+                    if (full_sig.contains("@Autowired")
                         || full_sig.contains("@Inject")
-                        || (is_constructor && is_managed_component)
-                    {
-                        if let Some(params_part) =
+                        || (is_constructor && is_managed_component))
+                        && let Some(params_part) =
                             full_sig.split('(').nth(1).and_then(|s| s.split(')').next())
-                        {
-                            for param in params_part.split(',') {
-                                if let Some(injected) = Self::extract_di_field_type(param) {
-                                    let full_class = if !package.is_empty() {
-                                        format!("{}.{}", package, enclosing_class)
-                                    } else {
-                                        enclosing_class.to_string()
-                                    };
-                                    self.register_di_binding(&full_class, &injected);
-                                    self.register_di_binding(enclosing_class, &injected);
-                                }
+                    {
+                        for param in params_part.split(',') {
+                            if let Some(injected) = Self::extract_di_field_type(param) {
+                                let full_class = if !package.is_empty() {
+                                    format!("{}.{}", package, enclosing_class)
+                                } else {
+                                    enclosing_class.to_string()
+                                };
+                                self.register_di_binding(&full_class, &injected);
+                                self.register_di_binding(enclosing_class, &injected);
                             }
                         }
                     }
@@ -2848,10 +3075,7 @@ impl AstIndex {
                         &full_symbol,
                         kind,
                         signature_clean,
-                        // From the last line of the signature: a wrapped
-                        // parameter list means the body starts after `i`, not
-                        // after the line the declaration opened on.
-                        &Self::body_of(&lines, &structure, i),
+                        &Self::body_of(&lines, &structure, declared),
                         node_deps,
                         Some((decl_start, i)),
                     );
@@ -2866,7 +3090,7 @@ impl AstIndex {
             }
 
             // Count braces on the current line (or the last line of a multiline signature)
-            let curr_line = lines[i];
+            let curr_line = structure.get(i).copied().unwrap_or("");
             let open_count = curr_line.chars().filter(|&c| c == '{').count();
             let close_count = curr_line.chars().filter(|&c| c == '}').count();
 
@@ -2921,24 +3145,20 @@ impl AstIndex {
     /// The JVM parser has read its `@Test` this way all along; this is the same
     /// rule for Rust.
     fn rust_test_attribute_above(lines: &[&str], line_no: usize) -> bool {
-        const ATTRIBUTES: [&str; 4] = ["#[test]", "#[tokio::test]", "#[bench]", "#[actix"];
-
-        let mut idx = line_no;
-        while idx > 0 {
-            idx -= 1;
-            let prev = lines.get(idx).copied().unwrap_or("").trim();
-            if prev.is_empty() || prev.starts_with("///") || prev.starts_with("//") {
-                continue;
-            }
-            if prev.starts_with("#[") || prev.starts_with("#![") {
-                if ATTRIBUTES.iter().any(|a| prev.starts_with(a)) {
-                    return true;
-                }
-                continue;
-            }
-            break;
-        }
-        false
+        let above = lines[Self::above_start(lines, line_no)..line_no].join(" ");
+        above.split('#').any(|attribute| {
+            // The path of the attribute: `tokio::test` in `[tokio::test(...)]`.
+            let path: String = attribute
+                .trim_start()
+                .trim_start_matches('[')
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | ':'))
+                .collect();
+            let name = path.rsplit("::").next().unwrap_or("");
+            // `test`, and the ones named after it: rstest, test_case,
+            // wasm_bindgen_test, proptest.
+            matches!(name, "bench" | "quickcheck") || name.contains("test")
+        })
     }
 
     fn parse_rust_content(&self, file_path: &str, content: &str, nodes_count: &mut usize) {
@@ -2947,7 +3167,7 @@ impl AstIndex {
         // Braces are counted on comment- and string-stripped text: a brace in a
         // format string would otherwise open a block that never closes, and
         // every function below it would be filed under the wrong type.
-        let clean = Self::strip_comments_and_strings(content, false);
+        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
         let counted: Vec<&str> = clean.lines().collect();
         let raw: Vec<&str> = content.lines().collect();
         let mut owner_stack: Vec<(String, usize)> = Vec::new();
@@ -3240,15 +3460,18 @@ impl AstIndex {
         let mut current_class = String::new();
         let raw: Vec<&str> = content.lines().collect();
 
-        for (line_no, line) in content.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with('#')
-                || trimmed.starts_with("\"\"\"")
-                || trimmed.starts_with("'''")
-            {
+        // Read from the stripped text like the rest. This parser matched the raw
+        // line after the others had stopped, so the example in a docstring was a
+        // declaration, and a line of it at the margin ended the body around it.
+        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
+        let stripped: Vec<&str> = clean.lines().collect();
+
+        for (line_no, line) in stripped.iter().enumerate() {
+            if line.trim().is_empty() {
                 continue;
             }
+            // Stored, and split into names, as it was written.
+            let trimmed = raw.get(line_no).copied().unwrap_or("").trim();
 
             let is_indented = line.starts_with(' ') || line.starts_with('\t');
             if !is_indented && !trimmed.starts_with("class ") {
@@ -3269,22 +3492,22 @@ impl AstIndex {
                 if Self::is_valid_identifier(&name) {
                     current_class = name.clone();
                     let symbol = format!("{}::{}", file_path, name);
-                    if trimmed.contains('(') && trimmed.contains(')') {
-                        if let Some(bases_str) =
+                    if trimmed.contains('(')
+                        && trimmed.contains(')')
+                        && let Some(bases_str) =
                             trimmed.split('(').nth(1).and_then(|s| s.split(')').next())
-                        {
-                            for base in bases_str.split(',') {
-                                let base_clean = base.trim();
-                                let base_raw =
-                                    base_clean.split('[').next().unwrap_or(base_clean).trim();
-                                let base_name =
-                                    base_raw.split('.').next_back().unwrap_or(base_raw).trim();
-                                if Self::is_valid_identifier(base_name) {
-                                    self.register_inheritance(&symbol, base_name);
-                                    self.register_inheritance(&symbol, base_raw);
-                                    self.register_inheritance(&name, base_name);
-                                    self.register_inheritance(&name, base_raw);
-                                }
+                    {
+                        for base in bases_str.split(',') {
+                            let base_clean = base.trim();
+                            let base_raw =
+                                base_clean.split('[').next().unwrap_or(base_clean).trim();
+                            let base_name =
+                                base_raw.split('.').next_back().unwrap_or(base_raw).trim();
+                            if Self::is_valid_identifier(base_name) {
+                                self.register_inheritance(&symbol, base_name);
+                                self.register_inheritance(&symbol, base_raw);
+                                self.register_inheritance(&name, base_name);
+                                self.register_inheritance(&name, base_raw);
                             }
                         }
                     }
@@ -3297,7 +3520,7 @@ impl AstIndex {
                         &symbol,
                         kind,
                         trimmed,
-                        &Self::body_of(&raw, &raw, line_no),
+                        &Self::body_in(&raw, &stripped, line_no, true),
                         imports.clone(),
                         Some((line_no, line_no)),
                     );
@@ -3326,7 +3549,7 @@ impl AstIndex {
                         &symbol,
                         kind,
                         trimmed,
-                        &Self::body_of(&raw, &raw, line_no),
+                        &Self::body_in(&raw, &stripped, line_no, true),
                         imports.clone(),
                         Some((line_no, line_no)),
                     );
@@ -3345,7 +3568,7 @@ impl AstIndex {
         // ambiguous. The other parsers already avoided this; TypeScript was the
         // one that did not. The raw line is still what gets stored, so a
         // signature keeps any string the declaration genuinely contains.
-        let clean = Self::strip_comments_and_strings(content, true);
+        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
         let stripped: Vec<&str> = clean.lines().collect();
         let raw: Vec<&str> = content.lines().collect();
 
@@ -3641,7 +3864,7 @@ impl AstIndex {
         // Declarations are read from the stripped text for the same reason as
         // every other parser: source written inside a string is not a
         // declaration.
-        let clean = Self::strip_comments_and_strings(content, false);
+        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
         let stripped: Vec<&str> = clean.lines().collect();
         let raw: Vec<&str> = content.lines().collect();
 
@@ -3728,15 +3951,15 @@ impl AstIndex {
                 continue;
             }
 
-            if let Some(s0) = start.take() {
-                if c == '(' {
-                    let name = &clean_code[s0..i];
-                    if !name.is_empty()
-                        && !name.chars().next().unwrap().is_ascii_digit()
-                        && !names.iter().any(|n| n == name)
-                    {
-                        names.push(name.to_string());
-                    }
+            if let Some(s0) = start.take()
+                && c == '('
+            {
+                let name = &clean_code[s0..i];
+                if !name.is_empty()
+                    && !name.chars().next().unwrap().is_ascii_digit()
+                    && !names.iter().any(|n| n == name)
+                {
+                    names.push(name.to_string());
                 }
             }
         }
@@ -3745,7 +3968,7 @@ impl AstIndex {
     }
 
     fn parse_c_cpp_content(&self, file_path: &str, content: &str, nodes_count: &mut usize) {
-        let clean = Self::strip_comments_and_strings(content, false);
+        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
         let stripped: Vec<&str> = clean.lines().collect();
         let raw: Vec<&str> = content.lines().collect();
 
@@ -3839,48 +4062,47 @@ impl AstIndex {
                             format!("{}::{}::{}", file_path, prefix, name)
                         };
 
-                        if after_kw.contains(':') {
-                            if let Some(bases_part) = after_kw.split(':').nth(1) {
-                                let bases_clean = bases_part
-                                    .split('{')
-                                    .next()
-                                    .unwrap_or(bases_part)
-                                    .split(';')
-                                    .next()
-                                    .unwrap_or(bases_part);
-                                for base_entry in bases_clean.split(',') {
-                                    let base_words: Vec<&str> =
-                                        base_entry.split_whitespace().collect();
-                                    for w in base_words {
-                                        let clean_w = w.trim_matches(|c: char| {
-                                            c == '{'
-                                                || c == ';'
-                                                || c == ','
-                                                || c == '<'
-                                                || c == '>'
-                                                || c == '('
-                                                || c == ')'
-                                        });
-                                        let base_ident = clean_w
-                                            .split('<')
-                                            .next()
-                                            .unwrap_or(clean_w)
-                                            .split('.')
-                                            .next_back()
-                                            .unwrap_or(clean_w)
-                                            .trim();
-                                        if clean_w != "public"
-                                            && clean_w != "protected"
-                                            && clean_w != "private"
-                                            && clean_w != "virtual"
-                                            && clean_w != "internal"
-                                            && Self::is_valid_identifier(base_ident)
-                                        {
-                                            self.register_inheritance(&symbol, clean_w);
-                                            self.register_inheritance(&symbol, base_ident);
-                                            self.register_inheritance(&name, clean_w);
-                                            self.register_inheritance(&name, base_ident);
-                                        }
+                        if after_kw.contains(':')
+                            && let Some(bases_part) = after_kw.split(':').nth(1)
+                        {
+                            let bases_clean = bases_part
+                                .split('{')
+                                .next()
+                                .unwrap_or(bases_part)
+                                .split(';')
+                                .next()
+                                .unwrap_or(bases_part);
+                            for base_entry in bases_clean.split(',') {
+                                let base_words: Vec<&str> = base_entry.split_whitespace().collect();
+                                for w in base_words {
+                                    let clean_w = w.trim_matches(|c: char| {
+                                        c == '{'
+                                            || c == ';'
+                                            || c == ','
+                                            || c == '<'
+                                            || c == '>'
+                                            || c == '('
+                                            || c == ')'
+                                    });
+                                    let base_ident = clean_w
+                                        .split('<')
+                                        .next()
+                                        .unwrap_or(clean_w)
+                                        .split('.')
+                                        .next_back()
+                                        .unwrap_or(clean_w)
+                                        .trim();
+                                    if clean_w != "public"
+                                        && clean_w != "protected"
+                                        && clean_w != "private"
+                                        && clean_w != "virtual"
+                                        && clean_w != "internal"
+                                        && Self::is_valid_identifier(base_ident)
+                                    {
+                                        self.register_inheritance(&symbol, clean_w);
+                                        self.register_inheritance(&symbol, base_ident);
+                                        self.register_inheritance(&name, clean_w);
+                                        self.register_inheritance(&name, base_ident);
                                     }
                                 }
                             }
@@ -3985,7 +4207,8 @@ impl AstIndex {
             Err(struct_err) => {
                 let nodes: HashMap<String, AstNode> =
                     serde_json::from_str(&content).map_err(|bare_err| {
-                        std::io::Error::other(
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
                             format!(
                                 "{path:?} parses as neither the current index format ({struct_err}) nor a legacy bare node map ({bare_err})"
                             ),
@@ -3994,15 +4217,22 @@ impl AstIndex {
                 Ok(PersistedIndex {
                     format_version: 1,
                     nodes,
-                    method_return_types: HashMap::new(),
-                    file_call_names: HashMap::new(),
-                    file_to_symbols: HashMap::new(),
-                    type_hierarchy: HashMap::new(),
-                    interface_implementors: HashMap::new(),
-                    di_consumers: HashMap::new(),
-                    di_providers: HashMap::new(),
+                    ..Default::default()
                 })
             }
+        }
+    }
+
+    /// The index to write over: the one on disk, or an empty one when there is
+    /// none yet. One that is there and cannot be read is an error, because what
+    /// is written next would replace it.
+    fn payload_to_update(path: &Path) -> std::io::Result<PersistedIndex> {
+        match Self::load_payload(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PersistedIndex {
+                sources: Some(BTreeMap::new()),
+                ..Default::default()
+            }),
+            read => read,
         }
     }
 
@@ -4033,27 +4263,24 @@ impl AstIndex {
 
         let _lock = IndexLock::acquire(&abs_path).map_err(|e| explain_denied(&abs_path, e))?;
 
-        let mut payload = match Self::load_payload(&abs_path) {
-            Ok(p) => p,
-            Err(_) => PersistedIndex {
-                format_version: INDEX_FORMAT_VERSION,
-                nodes: HashMap::new(),
-                method_return_types: HashMap::new(),
-                file_call_names: HashMap::new(),
-                file_to_symbols: HashMap::new(),
-                type_hierarchy: HashMap::new(),
-                interface_implementors: HashMap::new(),
-                di_consumers: HashMap::new(),
-                di_providers: HashMap::new(),
-            },
-        };
+        let up_to_date = !self.is_behind(&abs_path);
+        let mut payload = Self::payload_to_update(&abs_path)?;
 
         payload.format_version = INDEX_FORMAT_VERSION;
+        if self.recorded.read().unwrap().contains(symbol) {
+            payload.recorded.insert(symbol.to_string());
+        } else {
+            payload.recorded.remove(symbol);
+        }
         payload.nodes.insert(symbol.to_string(), node);
 
         let json = serde_json::to_string_pretty(&payload)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         write_atomically(&abs_path, json.as_bytes()).map_err(|e| explain_denied(&abs_path, e))?;
+        // Unless somebody else wrote there first, and has something to be read.
+        if up_to_date {
+            *self.saved_as.write().unwrap() = stamp(&abs_path);
+        }
         Ok(abs_path)
     }
 
@@ -4071,22 +4298,20 @@ impl AstIndex {
 
         let _lock = IndexLock::acquire(&abs_path).map_err(|e| explain_denied(&abs_path, e))?;
 
+        let up_to_date = !self.is_behind(&abs_path);
+
         // Merge over whatever is on disk now rather than replacing it. Another
         // agent may have recorded a symbol since this process loaded, and
         // writing this view whole would take that symbol with it. Removals this
         // process made are subtracted explicitly, so a re-scan still drops what
         // it purged instead of a union resurrecting it.
-        let mut payload = Self::load_payload(&abs_path).unwrap_or(PersistedIndex {
-            format_version: INDEX_FORMAT_VERSION,
-            nodes: HashMap::new(),
-            method_return_types: HashMap::new(),
-            file_call_names: HashMap::new(),
-            file_to_symbols: HashMap::new(),
-            type_hierarchy: HashMap::new(),
-            interface_implementors: HashMap::new(),
-            di_consumers: HashMap::new(),
-            di_providers: HashMap::new(),
-        });
+        //
+        // A file that does not parse holds nothing to merge with, and a scan is
+        // how it is repaired. One that could not be read at all may be fine.
+        let mut payload = match Self::payload_to_update(&abs_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => PersistedIndex::default(),
+            read => read?,
+        };
 
         for symbol in self.forgotten_symbols.read().unwrap().iter() {
             payload.nodes.remove(symbol);
@@ -4094,6 +4319,24 @@ impl AstIndex {
         for file in self.forgotten_files.read().unwrap().iter() {
             payload.file_call_names.remove(file);
             payload.file_to_symbols.remove(file);
+        }
+
+        // The same for what is derived from all files together, when this index
+        // was made from every tree that one was.
+        if let (Some(theirs), Some(ours)) = (&payload.sources, &*self.sources.read().unwrap()) {
+            let workspace = workspace_of(&abs_path);
+            let known: HashSet<String> = ours
+                .keys()
+                .map(|root| portable_root(root, &workspace))
+                .collect();
+            if theirs.keys().all(|root| known.contains(root)) {
+                payload.method_return_types.clear();
+                payload.file_call_names.clear();
+                payload.type_hierarchy.clear();
+                payload.interface_implementors.clear();
+                payload.di_consumers.clear();
+                payload.di_providers.clear();
+            }
         }
 
         payload.format_version = INDEX_FORMAT_VERSION;
@@ -4119,11 +4362,31 @@ impl AstIndex {
         payload
             .di_providers
             .extend(self.di_providers.read().unwrap().clone());
+        {
+            let nodes = self.nodes.read().unwrap();
+            payload
+                .recorded
+                .retain(|symbol| !nodes.contains_key(symbol));
+            payload
+                .recorded
+                .extend(self.recorded.read().unwrap().iter().cloned());
+        }
+        if let Some(sources) = self.sources.read().unwrap().as_ref() {
+            let workspace = workspace_of(&abs_path);
+            let stored = payload.sources.get_or_insert_default();
+            for (root, source) in sources {
+                stored.insert(portable_root(root, &workspace), source.clone());
+            }
+        }
 
         let json = serde_json::to_string_pretty(&payload)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
         write_atomically(&abs_path, json.as_bytes()).map_err(|e| explain_denied(&abs_path, e))?;
+
+        if up_to_date {
+            *self.saved_as.write().unwrap() = stamp(&abs_path);
+        }
 
         // Recorded so the next save does not have to re-apply them.
         self.forgotten_symbols.write().unwrap().clear();
@@ -4148,64 +4411,80 @@ impl AstIndex {
             std::env::current_dir()?.join(file_path)
         };
 
+        let saved_as = stamp(&abs_path);
         let payload = Self::load_payload(&abs_path)?;
 
-        // The keys are relative to the workspace, so a repository that moved
-        // still resolves. The workspace is where the index lives: the parent of
-        // its `.axiom` directory. `<workspace>/.axiom/index.json` gives
-        // `<workspace>`; anything shallower falls back to the index's own
-        // parent, which is correct when the index is not under a `.axiom`.
-        let scan_root = abs_path
-            .parent()
-            .and_then(|axiom_dir| {
-                if axiom_dir.file_name().and_then(|n| n.to_str()) == Some(".axiom") {
-                    axiom_dir.parent()
-                } else {
-                    Some(axiom_dir)
+        // The roots in the index are relative to the workspace it lives in, so a
+        // repository that moved still resolves. An index from before roots were
+        // recorded is taken to be of the whole workspace.
+        let workspace = workspace_of(&abs_path);
+        let mut file_roots: HashMap<String, PathBuf> = payload
+            .file_to_symbols
+            .keys()
+            .map(|file| (file.clone(), workspace.clone()))
+            .collect();
+        let mut sources: Sources<PathBuf> = payload.sources.map(|stored| {
+            let resolve = |(root, source): (String, Source)| match root_in(&workspace, &root) {
+                Some(root) => (root, source),
+                None => {
+                    let outside = true;
+                    (PathBuf::from(root), Source { outside, ..source })
                 }
-            })
-            .map(|p| p.to_path_buf());
-
-        let mut reverse_deps = HashMap::new();
-        for (symbol, node) in &payload.nodes {
-            for dep in &node.dependencies {
-                reverse_deps
-                    .entry(dep.clone())
-                    .or_insert_with(Vec::new)
-                    .push(symbol.clone());
-            }
+            };
+            stored.into_iter().map(resolve).collect()
+        });
+        for (root, source) in sources.iter().flatten() {
+            file_roots.extend(source.files.keys().map(|f| (f.clone(), root.clone())));
         }
 
         // The searchable text is not stored in the index: it would duplicate the
-        // working tree and go stale against it. The scan recorded which files it
-        // read, so re-read them here, joining the relative key back onto the
-        // workspace root. Files that have since moved or been deleted are
-        // skipped, which costs their text search rather than the whole load.
-        let mut zoekt = ZoektIndex::new();
-        for file_path in payload.file_to_symbols.keys() {
-            let on_disk = match (&scan_root, Path::new(file_path).is_absolute()) {
-                (Some(root), false) => root.join(file_path),
-                _ => PathBuf::from(file_path),
-            };
-            if let Ok(text) = std::fs::read_to_string(&on_disk) {
-                zoekt.add_document(file_path, &text);
+        // working tree and go stale against it. Every file the index was made
+        // from is read again here. One that has since moved or been deleted is
+        // skipped, which costs its text search rather than the whole load.
+        let read = |files: Vec<SourceFile>| -> Vec<(SourceFile, String)> {
+            files
+                .into_par_iter()
+                .filter_map(|file| {
+                    let text = std::fs::read_to_string(&file.path).ok()?;
+                    Some((file, text))
+                })
+                .collect()
+        };
+        let mut texts = Vec::new();
+        match &mut sources {
+            None => {
+                let named = payload.file_to_symbols.par_iter().map(|(file, _)| file);
+                texts = read(files_named(&workspace, named));
+            }
+            Some(trees) => {
+                for (root, source) in trees.iter_mut().filter(|(_, tree)| !tree.outside) {
+                    let mut files = source.list(root).unwrap_or_default();
+                    files.retain(|file| source.files.contains_key(&file.key));
+                    let found = read(files);
+                    // These are as they were, so the first look for changes need
+                    // not read them again.
+                    source.seen = found
+                        .par_iter()
+                        .filter(|(file, text)| source.files[&file.key] == digest(Some(text)))
+                        .map(|(file, _)| file.clone())
+                        .collect();
+                    texts.extend(found);
+                }
             }
         }
+        let mut zoekt = ZoektIndex::new();
+        zoekt.add_documents(
+            texts
+                .into_iter()
+                .map(|(file, text)| (file.key, text))
+                .collect(),
+        );
 
         // The inverse of file_to_symbols, rebuilt on load rather than persisted.
         let mut symbol_to_file = HashMap::new();
         for (file, symbols) in &payload.file_to_symbols {
             for symbol in symbols {
                 symbol_to_file.insert(symbol.clone(), file.clone());
-            }
-        }
-
-        // A loaded index shares one root, the workspace, so every file resolves
-        // against it. A subtree scanned separately later gets its own root then.
-        let mut file_roots = HashMap::new();
-        if let Some(root) = &scan_root {
-            for file in payload.file_to_symbols.keys() {
-                file_roots.insert(file.clone(), root.clone());
             }
         }
 
@@ -4219,9 +4498,9 @@ impl AstIndex {
             }
         }
 
-        Ok(Self {
+        let index = Self {
             nodes: RwLock::new(payload.nodes),
-            reverse_deps: RwLock::new(reverse_deps),
+            reverse_deps: RwLock::new(HashMap::new()),
             cas_cache: RwLock::new(HashMap::new()),
             zoekt_index: RwLock::new(zoekt),
             method_return_types: RwLock::new(payload.method_return_types),
@@ -4233,148 +4512,19 @@ impl AstIndex {
             di_providers: RwLock::new(payload.di_providers),
             forgotten_symbols: RwLock::new(HashSet::new()),
             forgotten_files: RwLock::new(HashSet::new()),
-            scan_root: RwLock::new(scan_root),
+            scan_root: RwLock::new(Some(workspace)),
             file_roots: RwLock::new(file_roots),
             symbol_to_file: RwLock::new(symbol_to_file),
             // Both are scan-scoped. A loaded index already carries the edges
             // they were used to produce, in the nodes' own dependencies.
             symbol_lines: RwLock::new(HashMap::new()),
             pending_refs: RwLock::new(HashMap::new()),
-        })
-    }
-}
-
-/// Zoekt Trigram-based In-Memory Search Engine
-///
-/// A posting is a path id, not the path string. `add_document` used to insert
-/// `path.to_string()` into a set once per trigram, which is once per byte of
-/// the file: a megabyte of source meant a million path allocations, paid again
-/// on every server start, because the trigram index is rebuilt from the source
-/// on load. The path is interned to a `u32` once and the postings hold that.
-pub struct ZoektIndex {
-    /// Interned path for each id, indexed by the id.
-    paths: Vec<String>,
-    /// The id assigned to each path.
-    path_ids: HashMap<String, u32>,
-    /// The source of each path, kept for reading the matching line back out.
-    contents: HashMap<u32, String>,
-    /// Trigram to the ids of the documents that contain it.
-    trigrams: HashMap<[u8; 3], HashSet<u32>>,
-}
-
-impl Default for ZoektIndex {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ZoektIndex {
-    pub fn new() -> Self {
-        Self {
-            paths: Vec::new(),
-            path_ids: HashMap::new(),
-            contents: HashMap::new(),
-            trigrams: HashMap::new(),
-        }
-    }
-
-    /// The id for a path, assigning one the first time it is seen.
-    fn intern(&mut self, path: &str) -> u32 {
-        if let Some(id) = self.path_ids.get(path) {
-            return *id;
-        }
-        let id = self.paths.len() as u32;
-        self.paths.push(path.to_string());
-        self.path_ids.insert(path.to_string(), id);
-        id
-    }
-
-    pub fn add_document(&mut self, path: &str, content: &str) {
-        let id = self.intern(path);
-        self.contents.insert(id, content.to_string());
-        let bytes = content.as_bytes();
-        if bytes.len() >= 3 {
-            for i in 0..bytes.len() - 2 {
-                let tri = [bytes[i], bytes[i + 1], bytes[i + 2]];
-                // `id` is a Copy u32, so this inserts no allocation per byte.
-                self.trigrams.entry(tri).or_default().insert(id);
-            }
-        }
-    }
-
-    pub fn search(
-        &self,
-        query: &str,
-        compiled: Option<&Regex>,
-        max_results: usize,
-    ) -> Vec<ZoektMatch> {
-        let mut matches = Vec::new();
-        let query_bytes = query.as_bytes();
-
-        // Trigram prefiltering only holds for a literal query: the trigrams of a
-        // pattern are not text that appears in any file. A regex search scans
-        // every document instead, trading speed for not missing matches.
-        let all_ids = || -> Vec<u32> { (0..self.paths.len() as u32).collect() };
-        let candidates: Vec<u32> = if compiled.is_some() {
-            all_ids()
-        } else if query_bytes.len() >= 3 {
-            let mut candidate_set: Option<HashSet<u32>> = None;
-            let mut missing_trigram = false;
-            for i in 0..query_bytes.len() - 2 {
-                let tri = [query_bytes[i], query_bytes[i + 1], query_bytes[i + 2]];
-                match self.trigrams.get(&tri) {
-                    Some(set) => {
-                        if let Some(ref mut c) = candidate_set {
-                            c.retain(|id| set.contains(id));
-                            if c.is_empty() {
-                                missing_trigram = true;
-                                break;
-                            }
-                        } else {
-                            candidate_set = Some(set.clone());
-                        }
-                    }
-                    None => {
-                        missing_trigram = true;
-                        break;
-                    }
-                }
-            }
-            if missing_trigram {
-                Vec::new()
-            } else {
-                match candidate_set {
-                    Some(c) => c.into_iter().collect(),
-                    None => all_ids(),
-                }
-            }
-        } else {
-            all_ids()
+            sources: RwLock::new(sources),
+            recorded: RwLock::new(payload.recorded.into_iter().collect()),
+            saved_as: RwLock::new(saved_as),
         };
-
-        for id in candidates {
-            if let Some(content) = self.contents.get(&id) {
-                for (line_no, line) in content.lines().enumerate() {
-                    let hit = match compiled {
-                        Some(re) => re.is_match(line),
-                        None => line.contains(query),
-                    };
-                    if hit {
-                        matches.push(ZoektMatch {
-                            match_kind: "text".to_string(),
-                            file_path: self.paths[id as usize].clone(),
-                            line_number: Some(line_no + 1),
-                            line_content: line.trim().to_string(),
-                        });
-                        if matches.len() >= max_results {
-                            return matches;
-                        }
-                    }
-                }
-            }
-        }
-
-        matches
+        index.rebuild_reverse_deps();
+        Ok(index)
     }
 }
 
@@ -4439,11 +4589,29 @@ pub struct ZoektMatch {
     pub line_content: String,
 }
 
+/// Where a symbol sits in a file's text, as zero-based, end-exclusive lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceExtent {
+    /// The first line of its attributes and of the comments and blank lines
+    /// around them, or `start` when it has none.
+    pub above: usize,
+    /// The first line that belongs to it: of its attributes, its doc comment or
+    /// a comment that touches those, or `start` when it has none.
+    pub leading: usize,
+    /// The line its declaration starts on.
+    pub start: usize,
+    pub end: usize,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ScanSummary {
     pub files_scanned: usize,
     pub nodes_indexed: usize,
     pub total_symbols: usize,
+    /// Files that are part of the tree and could not be read as text, or that a
+    /// SCIP index places outside it. What the index held about them from before is
+    /// still there.
+    pub unread: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -4482,7 +4650,7 @@ pub struct SymbolContextSlice {
 /// does its outcome depend on? If that set is unchanged since the last run, the
 /// previous verdict is still valid and neither the test nor the compilation
 /// behind it has to happen again.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ForwardClosure {
     pub symbol: String,
     /// Indexed symbols reachable from `symbol`, including itself. Sorted, so the
@@ -4680,16 +4848,49 @@ impl AstIndex {
     /// Every indexed symbol reachable from `symbol_path` by following
     /// dependencies, plus the names that resolved to nothing.
     pub fn forward_closure(&self, symbol_path: &str, max_depth: usize) -> Option<ForwardClosure> {
-        let start = self.get_symbol(symbol_path)?;
+        let start = self.get_symbol(symbol_path)?.symbol_path;
         let nodes = self.nodes.read().unwrap();
+        Some(Self::closure_of(
+            start,
+            max_depth,
+            &nodes,
+            &mut HashMap::new(),
+        ))
+    }
 
+    /// The forward closure of every test, by its key.
+    ///
+    /// Most of the work is finding which symbols answer to a name, which reads
+    /// every key there is, and tests share most of the names they reach. So each
+    /// is looked up once for all of them.
+    pub fn test_closures(&self) -> BTreeMap<String, ForwardClosure> {
+        let nodes = self.nodes.read().unwrap();
+        let mut resolved = HashMap::new();
+        nodes
+            .values()
+            .filter(|node| node.kind == "test")
+            .map(|node| {
+                let test = node.symbol_path.clone();
+                let closure =
+                    Self::closure_of(test.clone(), Self::CLOSURE_DEPTH, &nodes, &mut resolved);
+                (test, closure)
+            })
+            .collect()
+    }
+
+    fn closure_of<'a>(
+        start: String,
+        max_depth: usize,
+        nodes: &'a HashMap<String, AstNode>,
+        resolved: &mut HashMap<&'a str, Resolution>,
+    ) -> ForwardClosure {
         let mut reachable: BTreeSet<String> = BTreeSet::new();
         let mut over_approximated: BTreeMap<String, usize> = BTreeMap::new();
         let mut outside: BTreeSet<String> = BTreeSet::new();
         let mut queue: VecDeque<(String, usize)> = VecDeque::new();
 
-        reachable.insert(start.symbol_path.clone());
-        queue.push_back((start.symbol_path.clone(), 0));
+        reachable.insert(start.clone());
+        queue.push_back((start.clone(), 0));
 
         while let Some((current, depth)) = queue.pop_front() {
             if depth >= max_depth {
@@ -4709,10 +4910,11 @@ impl AstIndex {
             //
             // Only the immediate owner is added here; a nested type reaches its
             // own owner when it comes off the queue.
-            if let Some((owner, _)) = current.rsplit_once("::") {
-                if nodes.contains_key(owner) && reachable.insert(owner.to_string()) {
-                    queue.push_back((owner.to_string(), depth + 1));
-                }
+            if let Some((owner, _)) = current.rsplit_once("::")
+                && nodes.contains_key(owner)
+                && reachable.insert(owner.to_string())
+            {
+                queue.push_back((owner.to_string(), depth + 1));
             }
 
             for dependency in &node.dependencies {
@@ -4724,10 +4926,13 @@ impl AstIndex {
                 // the closure would cover symbols the rest of the system cannot
                 // reach by that name. An ambiguous name resolves to nothing,
                 // which makes the closure incomplete rather than picking one.
-                match Self::resolve_within(&nodes, name) {
-                    Resolution::One(resolved) => {
-                        if reachable.insert(resolved.clone()) {
-                            queue.push_back((resolved, depth + 1));
+                let resolution = resolved
+                    .entry(name)
+                    .or_insert_with(|| Self::resolve_within(nodes, name));
+                match resolution {
+                    Resolution::One(only) => {
+                        if reachable.insert(only.clone()) {
+                            queue.push_back((only.clone(), depth + 1));
                         }
                     }
                     Resolution::Several(candidates) => {
@@ -4736,7 +4941,7 @@ impl AstIndex {
                         over_approximated.insert(name.to_string(), candidates.len());
                         for candidate in candidates {
                             if reachable.insert(candidate.clone()) {
-                                queue.push_back((candidate, depth + 1));
+                                queue.push_back((candidate.clone(), depth + 1));
                             }
                         }
                     }
@@ -4747,12 +4952,12 @@ impl AstIndex {
             }
         }
 
-        Some(ForwardClosure {
-            symbol: start.symbol_path,
+        ForwardClosure {
+            symbol: start,
             reachable: reachable.into_iter().collect(),
             over_approximated: over_approximated.into_iter().collect(),
             outside: outside.into_iter().collect(),
-        })
+        }
     }
 
     /// Resolve a dependency name against an already-held read guard.
@@ -4802,15 +5007,15 @@ impl AstIndex {
         // it for any dotted or colonned name would let `anyhow::Result` match a
         // local `Result` and stop being covered by the environment, which is the
         // same unsoundness pointing the other way.
-        if matches.is_empty() {
-            if let Some(rest) = Self::strip_in_crate_prefix(name) {
-                let tail = rest.rsplit("::").next().unwrap_or(rest);
-                matches = nodes
-                    .keys()
-                    .filter(|k| Self::is_suffix_match(k, rest) || Self::is_suffix_match(k, tail))
-                    .cloned()
-                    .collect();
-            }
+        if matches.is_empty()
+            && let Some(rest) = Self::strip_in_crate_prefix(name)
+        {
+            let tail = rest.rsplit("::").next().unwrap_or(rest);
+            matches = nodes
+                .keys()
+                .filter(|k| Self::is_suffix_match(k, rest) || Self::is_suffix_match(k, tail))
+                .cloned()
+                .collect();
         }
 
         match matches.len() {
@@ -4837,8 +5042,13 @@ impl AstIndex {
     /// dependency changed behind an unresolved name. Refusing to produce a key
     /// is what makes the miss happen.
     pub fn closure_hash(&self, symbol_path: &str, environment: &EnvironmentKey) -> Option<String> {
-        let closure = self.forward_closure(symbol_path, Self::CLOSURE_DEPTH)?;
+        self.key_of(
+            &self.forward_closure(symbol_path, Self::CLOSURE_DEPTH)?,
+            environment,
+        )
+    }
 
+    fn key_of(&self, closure: &ForwardClosure, environment: &EnvironmentKey) -> Option<String> {
         // The one thing that still refuses a key. An ambiguous name is safe,
         // because every candidate was taken; a name from outside the tree is
         // safe only while something pins what it means. When the environment
@@ -4897,44 +5107,32 @@ impl AstIndex {
         max_depth: usize,
         example_limit: usize,
     ) -> CacheAudit {
-        let (test_symbols, all_symbols) = {
-            let nodes = self.nodes.read().unwrap();
-            let tests: Vec<String> = nodes
-                .values()
-                .filter(|n| n.kind == "test")
-                .map(|n| n.symbol_path.clone())
-                .collect();
-            let all: Vec<String> = nodes.keys().cloned().collect();
-            (tests, all)
-        };
-
+        let of_tests = self.test_closures();
         let mut audit = CacheAudit {
-            tests_in_index: test_symbols.len(),
+            tests_in_index: of_tests.len(),
             ..Default::default()
         };
 
         // One closure per test, computed once and reused across every symbol.
-        let mut closures: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut closures: BTreeMap<String, HashSet<String>> = BTreeMap::new();
         let mut ambiguous_counts: HashMap<String, usize> = HashMap::new();
         let mut outside_counts: HashMap<String, usize> = HashMap::new();
-        for test in &test_symbols {
-            if let Some(closure) = self.forward_closure(test, Self::CLOSURE_DEPTH) {
-                if closure.is_precise() {
-                    audit.tests_with_precise_closure += 1;
-                }
-                audit.over_approximation_cost += closure.over_approximation_cost();
-                if self.closure_hash(test, environment).is_some() {
-                    audit.tests_with_a_key += 1;
-                }
-                for (name, candidates) in &closure.over_approximated {
-                    let entry = ambiguous_counts.entry(name.clone()).or_insert(0);
-                    *entry = (*entry).max(*candidates);
-                }
-                for name in &closure.outside {
-                    *outside_counts.entry(name.clone()).or_insert(0) += 1;
-                }
-                closures.insert(test.clone(), closure.reachable.into_iter().collect());
+        for (test, closure) in of_tests {
+            if closure.is_precise() {
+                audit.tests_with_precise_closure += 1;
             }
+            audit.over_approximation_cost += closure.over_approximation_cost();
+            if self.key_of(&closure, environment).is_some() {
+                audit.tests_with_a_key += 1;
+            }
+            for (name, candidates) in &closure.over_approximated {
+                let entry = ambiguous_counts.entry(name.clone()).or_insert(0);
+                *entry = (*entry).max(*candidates);
+            }
+            for name in &closure.outside {
+                *outside_counts.entry(name.clone()).or_insert(0) += 1;
+            }
+            closures.insert(test, closure.reachable.into_iter().collect());
         }
 
         // By count, then by name, so two runs over the same tree report the same
@@ -4948,7 +5146,7 @@ impl AstIndex {
         audit.top_ambiguous = rank(ambiguous_counts);
         audit.top_outside = rank(outside_counts);
 
-        for symbol in &all_symbols {
+        for symbol in &self.symbol_paths() {
             let Some(radius) = self.compute_blast_radius(symbol, max_depth) else {
                 continue;
             };
@@ -4956,10 +5154,7 @@ impl AstIndex {
 
             let selected: HashSet<&String> = radius.impacted_tests.iter().collect();
 
-            for test in &test_symbols {
-                let Some(reachable) = closures.get(test) else {
-                    continue;
-                };
+            for (test, reachable) in &closures {
                 let key_moves = reachable.contains(symbol);
                 if key_moves {
                     audit.tests_whose_key_moves += 1;
@@ -5103,41 +5298,61 @@ mod stripping {
     /// for the rest of the file.
     #[test]
     fn stripping_preserves_every_line() {
-        let cases: [(&str, bool, &str); 5] = [
+        let cases: [(&str, &str, &str); 7] = [
             (
                 "let e = format!(\n    \"one \\n     two\"\n);\nfn after() {}\n",
-                false,
+                "rs",
                 "a string continued with a backslash escapes the newline",
             ),
             (
                 "struct Holder<'a> {\n    inner: &'a str,\n}\nfn after() {}\n",
-                false,
+                "rs",
                 "a lifetime opens a quote that never closes",
             ),
             (
                 "/* block\n   comment */\nfn after() {}\n",
-                false,
+                "rs",
                 "a block comment spans lines",
             ),
             (
                 "let s = \"a\nb\";\nfn after() {}\n",
-                false,
+                "rs",
                 "a string holding a real newline",
             ),
             (
                 "x = 'it is a string here'\ndef after():\n    pass\n",
-                true,
+                "py",
                 "an apostrophe delimits a string in Python",
+            ),
+            (
+                "x = f'''\n{\n    y}\n'''\ndef after():\n    pass\n",
+                "py",
+                "a hole in a string spans lines",
+            ),
+            (
+                "const x = `a ${\n  y} \\\n b`;\nfunction after() {}\n",
+                "ts",
+                "a template literal spans lines",
             ),
         ];
 
-        for (src, single_quotes_are_strings, why) in cases {
-            let clean = AstIndex::strip_comments_and_strings(src, single_quotes_are_strings);
+        for (src, ext, why) in cases {
+            let clean = AstIndex::strip_comments_and_strings(src, ext);
             assert_eq!(
                 clean.split('\n').count(),
                 src.split('\n').count(),
                 "{why}: stripping moved a line in {src:?} -> {clean:?}"
             );
+        }
+    }
+
+    /// Each hole is read by a call inside the last one's, and a file can hold as
+    /// many as it likes.
+    #[test]
+    fn strings_nested_without_end_do_not_end_the_process() {
+        for (ext, open) in [("ts", "`${"), ("py", "f'''{"), ("kt", "\"${")] {
+            let src = open.repeat(100_000);
+            assert!(AstIndex::strip_comments_and_strings(&src, ext).len() <= src.len());
         }
     }
 
@@ -5147,7 +5362,7 @@ mod stripping {
     #[test]
     fn stripping_preserves_every_line_of_this_file() {
         let src = include_str!("lib.rs");
-        let clean = AstIndex::strip_comments_and_strings(src, false);
+        let clean = AstIndex::strip_comments_and_strings(src, "rs");
         assert_eq!(
             clean.split('\n').count(),
             src.split('\n').count(),

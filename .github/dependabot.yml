@@ -4,8 +4,23 @@ updates:
     directory: /
     schedule:
       interval: daily
+    groups:
+      actions:
+        patterns: ["*"]
 
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: daily
+    groups:
+      # wasmtime and wasmtime-wasi share types, so a pull request that bumps one
+      # cannot compile. Dependabot opened them separately: #132 and #133 were
+      # red from the day they appeared, and held two of the five slots it has
+      # for an ecosystem while the workspace fell four majors behind.
+      wasmtime:
+        patterns: ["wasmtime*"]
+      # Majors stay on their own, so a breaking one does not hold these up.
+      minor-and-patch:
+        patterns: ["*"]
+        exclude-patterns: ["wasmtime*"]
+        update-types: ["minor", "patch"]

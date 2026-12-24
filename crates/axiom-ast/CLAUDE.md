@@ -1,7 +1,7 @@
 # axiom-ast
 
 The indexer: parsers, the symbol graph, blast radius, Zoekt search, disk I/O, SCIP ingestion.
-`src/lib.rs` is 4,916 lines as of 2026-09-11 and holds several indexes that must stay in
+`src/lib.rs` is 5,388 lines as of 2026-12-24 and holds several indexes that must stay in
 agreement: `nodes` (symbol to `AstNode`), `reverse_deps` (symbol to dependents), and the
 supporting `method_return_types` and `clean_file_texts` maps behind accessor inference. Anything
 that inserts into one usually has to update the others.
@@ -27,28 +27,56 @@ evaluator in axiom-vmm goes red rather than silently shipping a language that ca
 not run. `SOURCE_EXTS` is wider on purpose: `json` and `toml` are walked for the environment
 fingerprint and have no parser.
 
+### `source_files` is the one list of what a tree's source is
+
+A scan, `tree_fingerprint` and anything else that asks "has the tree changed" take their files from
+`src/sources.rs`. There were two walks with a copy of the rules each. The list leaves out what the
+tree's `.gitignore` names: reading past it made a repository of 709 source files a scan of 6,634, with
+343 MB of generated JSON in the trigram index. It never reads the user's global excludes, because the
+index has to be the same on every machine. A root that is not a directory is an error, since zero
+files from a mistyped path reads as an empty project, and a file that cannot be read is named in the
+summary and keeps what was known about it. `tests/scan_skips_vendor_dirs.rs` pins all of it.
+
+**Nothing outside the tree is read.** A repository can hold a link to anywhere on the machine it is
+cloned to, and an agent that may not open `~/.ssh` may still search the index. The walk follows a link to
+somewhere else in the tree and names one that leads out in the summary. A saved index and a SCIP file
+name files too, and `inside` holds those to the same rule; every path that comes out of either goes
+through it before it is opened, `file_of_symbol` included.
+
+The files of a tree that SCIP indexed are listed by name, through `files_named`. An indexer can read a
+language there is no parser for here, and the walk passes those over, so an edit to a C# file went
+unnoticed.
+
 ### A declaration is decided from stripped text; only what is stored comes from the raw line
 
 A repository whose subject is parsing writes source inside string literals constantly, and
 matching the raw line indexed those fixtures: `blast_radius.rs::looks_like_a_pattern` existed as a
 symbol because a test writes a Rust fixture as a string, which made the real function ambiguous
-and got a lookup by that name refused. Python, Go and Java already read stripped text; Rust and
-TypeScript did not.
+and got a lookup by that name refused.
 
 `strip_comments_and_strings` preserves the line count, which is what makes indexing the stripped
 lines alongside the raw ones safe, and `stripping_preserves_every_line` pins that. The raw line is
 still what is stored, so a signature keeps a string the declaration genuinely contains, and
 `a_declaration_containing_a_string_keeps_it_in_the_signature` pins that half.
 
-The stripper must not move a line, and twice it did. A Rust lifetime opens with an apostrophe and
-never closes one, so skipping to the next apostrophe in the file swallowed the newlines between
-them; one lifetime-parameterised struct put everything below it out by one. A backslash line
-continuation inside a string lost a newline the same way, five times in `lib.rs` alone. Both are
-pinned by `stripping_preserves_every_line`, which runs the stripper over this crate's own source,
-because that is where the continuation was found and not in any fixture. The apostrophe means a
-string rather than a character in Python, JavaScript and TypeScript, so the caller says which
-language is being read: a closing apostrophe is required for a char literal and optional for a
-string that ends its line. Without that, a single-quoted sentence mentioning a call was a call.
+The stripper must not move a line, and twice it did: a Rust lifetime opens with an apostrophe and
+never closes one, and a backslash continuation inside a string escapes a newline.
+`stripping_preserves_every_line` pins both, and runs over this crate's own source.
+
+**`src/strip.rs` reads each language by its own rules**, chosen by the file's extension. One reader
+served them all until 2026-12-24, with `//`, `/* */` and the double quote as the only marks it knew,
+and a quote it misread turned the rest of the file inside out: one `/"/g` in JavaScript, one raw
+string in Rust or Go, or one template literal hid every declaration below it. A 700-file TypeScript
+tree was missing symbols from 23 of its files, eight tests among them. Two rules follow for anyone
+adding a language or a literal:
+
+- A quote that has to close on its line and does not opens nothing. That bounds what a shape nobody
+  thought of can cost to one line.
+- Code inside a string is code: `${helper()}` in a template or a Kotlin string and `{helper()}` in an
+  f-string are calls, and a test that makes them has to be selected.
+
+`tests/strings_are_not_code.rs` holds a file per shape, and Python's own half: that parser matched the
+raw line after the others had stopped, so an example in a docstring was a declaration.
 
 ### The Java parser reads three languages, and the extras are gated on the extension
 
@@ -79,11 +107,13 @@ so a test the parser did not recognise could never be selected, and a change wou
 small, confident impacted set with the tests that actually cover it missing. That is a recall
 failure, and the fifth idea in the root CLAUDE.md is explicit about which direction is unsafe.
 
-`rust_test_attribute_above` walks up from the declaration over attributes, doc comments and blank
-lines, and stops at the first line that is none of those, so a plain function does not inherit the
-annotation of whatever sits above it. It reads the stripped text, like every other decision here,
-because a fixture in this repository writes `#[test]` inside a string literal often enough to
-matter. The Java parser has read `@Test` this way all along; this is the same rule.
+`rust_test_attribute_above` reads the attributes `above_start` finds: whole ones, however many lines
+each takes, and nothing past the item before, so a plain function does not inherit the annotation of
+whatever sits above it. An attribute makes a test when the last part of its path is `bench`,
+`quickcheck` or has `test` in it. The list used to be three spellings with their closing bracket, so
+`#[tokio::test(flavor = "multi_thread")]` and `#[rstest]` made ordinary functions. It reads the
+stripped text, like every other decision here, because a fixture in this repository writes `#[test]`
+inside a string literal often enough to matter.
 
 `tests/rust_tests_are_recognised.rs` pins both directions, including the string-literal case and
 that a function following a test is not one.
@@ -132,8 +162,8 @@ Twins guarded by mutually exclusive `cfg` attributes stay one key on purpose: th
 one scope and only one is ever compiled, so a single node with both declaration lines recorded is
 honest rather than a gap.
 
-Before the enclosing-block fix, the two `search` methods in `lib.rs`, one on `AstIndex` and one on
-`ZoektIndex`, were one key: the second overwrote the first, and the declaration line recorded for
+Before the enclosing-block fix, the two `search` methods then in `lib.rs`, one on `AstIndex` and one
+on `ZoektIndex`, were one key: the second overwrote the first, and the declaration line recorded for
 the key moved with it, so every call inside the first was charged to whatever symbol preceded it.
 `symbol_lines` therefore keeps every declaration line for a key rather than the last one parsed.
 
@@ -156,12 +186,27 @@ nothing, which defeated the verdict cache at its foundation: `closure_hash` is a
 hashes, so a changed body left the key where it was and a cache would report a pass for code that
 changed, past every guard because the closure still looked complete.
 
-`body_span` bounds a body by brace balance, or by indentation where the declaration opens no
-brace, and `index_node_at` takes it as a separate argument so `signature` and `source_range` keep
-meaning the declaration. The test guarding the property could not see it break: its fixture was a
+`source_span` bounds a body, wrapped declaration included, with `body_span` for what it cannot
+close, and `index_node_at` takes it as a separate argument so `signature` and `source_range` keep
+meaning the declaration. Until 2026-12-24 it was `body_span` alone, which follows indentation when the
+declaration's first line opens no brace: a parameter list wrapped by rustfmt or black ended the body
+before it began. The test guarding the property could not see it break: its fixture was a
 one-line function whose body sat on the declaration, so the hash moved for the wrong reason. It is
 multi-line now. Any cache-audit or cache-validate figure taken before this rests on hashes that
 did not cover the code and is not comparable with one taken after.
+
+### One key can stand for several declarations, and the same tree gives the same index
+
+An overload, the two halves of a `cfg`, and a Java class that several modules declare each share one
+key. `joined` makes one node of them: it depends on what any of them depends on, is a test when any is,
+and its hash moves when any changes. Keeping only the last one lost the edges of the others.
+
+"The last one" was also not the same one twice. Files are parsed in parallel, and each is parsed into
+an `AstIndex` of its own so that `absorb` can add them up in the order of their names; parsing straight
+into the shared index left a key to whichever thread finished last. `node_hash` covers the
+dependencies in the order they are listed, so nothing that builds that list may iterate a hash set:
+the Java parser did, and gave every Java symbol a new hash on every scan.
+`tests/scan_is_deterministic.rs` pins both.
 
 ### `source_range` is a line range and `signature` is the declaration
 
@@ -175,17 +220,17 @@ carries. That was not cosmetic: `cache-validate` located symbols by `source_rang
 line zero to that length, which on a short file is all of it, and reported that mutating an
 unrelated symbol broke a test only one other symbol reaches. What still cannot be read off the
 node is where a symbol ends: the range brackets the declaration, not the body, and it describes
-the file as it was scanned. Anything mutating a symbol has to find it in the file as it is now, as
-`mutate::symbol_lines` in axiom-cli does.
+the file as it was scanned. Anything mutating a symbol has to find it in the file as it is now, with
+`locate_source`.
 
 `locate_source` is the one that decides which lines of somebody's file a source write replaces. It
 parses the current text again with the same parser, so the symbol is recognised by its index key
 rather than by a first name match, and refuses a symbol that is gone, declared twice under one
-key, or whose end its brackets do not show. It does not reuse `body_span`: that follows
-indentation when the declaration line opens no brace, which is right for Python and stops a
-rustfmt-wrapped signature at its parameters, leaving the body out. For a hash that only loses a
-little coverage; for a write it leaves the old body under the new one. `tests/source_extent.rs`
-pins the shapes, including that one.
+key, or whose end its brackets do not show. `source_extent` also says where what is above it starts, in two
+ways: `above` reaches back to the item before, for a check that must not miss an attribute, and
+`leading` holds only what is the symbol's own, for an edit that must not take a section comment or an
+`#endif` along. `replace_lines` in `src/edit.rs` makes the edit and refuses one that changes what the rest
+of the file declares. `tests/source_extent.rs` pins the shapes.
 
 ## Dependency edges
 
@@ -213,6 +258,11 @@ resolved when it is read. `tests/blast_radius.rs` pins it.
 
 The traversal has to look up both on each hop. Looking up only the path found nothing after the
 first step, so every transitive layer was silently empty for the file-keyed languages.
+
+Its entries are in the order of the symbols, and everything else `compute_blast_radius` takes out of a hash
+map goes through `in_key_order`. Which path is given for a test is the first one the walk meets, so without
+that the same question had another answer in every process.
+`the_same_question_has_the_same_answer` pins it.
 
 ### Three ways the pass has silently dropped an edge
 
@@ -249,6 +299,11 @@ widened to the next definition, exactly the fallback the line parsers use. The t
 real single-line `enclosing_range` is not widened, which was a bug that filed a method's calls
 under its enclosing class.
 
+A SCIP key joins a member to its type with `#`, which is also what starts the hash in a CAS
+reference. `is_suffix_match` treats it as a boundary, `CasSymbolRef::split` takes the last one, and
+`member_as_parsed` turns it into the `::` the line parsers write, which is how `locate_source` finds
+a SCIP method in its file. Reading the first `#` as a hash made every SCIP method unqueryable.
+
 A test is marked by the SCIP `Test` role where the indexer sets it, as scip-java does.
 rust-analyzer does not mark Rust test functions, so ingestion falls back to `is_test_path_or_file`
 or a `test_` name prefix, or the blast radius would find no tests in a SCIP-ingested Rust project.
@@ -262,6 +317,20 @@ misses, an implementation reaching its interface.
 `tests/scip_real_indexer.rs` runs a real rust-analyzer SCIP export (a rustup component CI
 installs) and ingests its output, gated on `AXIOM_REQUIRE_TOOLCHAINS` so a missing indexer is red
 rather than a silent skip; scip-java emits the same format and would slot in the same way.
+
+## Text search
+
+`src/trigram.rs` is rebuilt from the source on every server start, and brought up to date by every scan, so
+its cost per file is time somebody waits. A file whose text did not change is left as it is: on 3,314
+files that took the first answer after an edit from 5.3 to 9.1 s down to 2.9 to 6.5 s. Each file's trigrams are sorted and freed of duplicates on their own, all files at
+once, and only then added. Hashing every byte into a set of ids on one thread was 2.6 of the 2.9 seconds a
+scan of 709 files took, measured 2026-12-24.
+
+A file that is gone has to leave the trigram index too, which is what `drop_file` is for, and
+`forget_missing_files` goes by
+`file_roots`, which lists every file read, and not by `file_to_symbols`, which lists those that declare
+something. A deleted file stayed searchable until both held. Hits come back by path and line, so a limited
+search gives the same ones every time. `tests/persistence.rs` pins both.
 
 ## Keys for a verdict cache
 
@@ -294,6 +363,29 @@ an unconditional success banner, `scan` printed that it had saved the index whil
 and the server then served an empty index. `test_e2e_disk_persistence_cross_instance` writes in
 one instance and reads in another, which is the only shape that catches it: an in-process
 scan-then-query test passes with persistence completely broken.
+
+**A file that is there and cannot be read is not an empty one.** `payload_to_update` starts from
+nothing only when the file is missing. A damaged index used to load as an empty one, answer "0
+symbols", and then be overwritten by the next one-symbol write. `persist_symbol` refuses now, and
+`save_to_disk` replaces a file that does not parse, because a scan is how one is repaired.
+
+**The index says what it was made from.** `Sources` in `src/drift.rs` keeps the BLAKE3 of every file
+read, per scanned tree, with line endings left out because git writes one file with either. `drift()`
+compares sizes and times first and reads only the files where those moved, so a `touch` is not a
+change; `rescan()` brings one tree up to date in place. An index from before this was recorded has
+`None`, which is "not known" and never "unchanged". Roots are saved relative to the workspace, and neither
+a root outside it nor a key that climbs out of its root is opened after a load: the index is a file
+somebody else may have written. The same goes for a document in a SCIP file.
+
+**A tree scanned again must give the index a first scan would.** What is derived from all files at once
+(`method_return_types`, the type hierarchy, the injection tables) starts over on a full scan, and
+`payload_to_update` does the same for what was saved, or a deleted method lends its return type to every
+later call of that name. `forget_file` clears a file's share of the graph, and `drop_file` its text as
+well. `tests/drift.rs` compares the two files line by line.
+
+**A symbol an agent recorded without writing it to a file is in no file.** `recorded` marks those, and
+a scan keeps each one for as long as the file it belongs to is unchanged. Once the file changes, the
+file is right.
 
 **The Merkle root that `scan` prints comes from the CRDT tree, not the AST index.** Keep the two
 apart when reading output. `test_e2e_dynamic_merkle_root_uniqueness` pins that the root varies

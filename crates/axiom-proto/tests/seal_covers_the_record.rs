@@ -10,7 +10,8 @@
 //! outside it. The signature covered those fields, but only when a key was
 //! configured, which is not the default.
 
-use axiom_proto::{NewAttestation, ProvenanceAttestation};
+use axiom_proto::{NewAttestation, ProvenanceAttestation, RecordState, signing, verify_chain};
+use serde_json::Value;
 
 fn record() -> ProvenanceAttestation {
     ProvenanceAttestation::generate(NewAttestation {
@@ -113,7 +114,7 @@ fn the_prompt_digest_is_a_digest_of_the_prompt() {
     assert_ne!(record().prompt_digest, other_prompt.prompt_digest);
 }
 
-// The three fields below are hashed by `seal_over` and had no edited-field test,
+// The three fields below were in the first seal and had no edited-field test,
 // so a change that quietly dropped one from the digest would not have been
 // caught by this file, which is the file named after catching exactly that.
 
@@ -151,9 +152,8 @@ fn editing_the_previous_seal_breaks_the_seal() {
     );
 }
 
-// Two stored fields are outside `seal_over` and always were. Both are pure
-// functions of fields it does cover, so `verify` re-derives them rather than the
-// seal format changing, which would invalidate every record ever issued.
+// Two stored fields were outside the first seal. Both are pure functions of
+// fields it did cover, so `verify` re-derives them for a record in that format.
 
 #[test]
 fn editing_the_sandbox_trace_hash_is_rejected() {
@@ -163,7 +163,7 @@ fn editing_the_sandbox_trace_hash_is_rejected() {
         !r.verify(SYMBOL, PROMPT),
         "the trace digest names what was checked and how; a record that still \
          verifies with an edited one vouches for a verification that did not \
-         happen, which is the defect that widened seal_over one field along"
+         happen, which is the defect that widened the seal one field along"
     );
 }
 
@@ -211,4 +211,147 @@ fn the_derived_digests_track_the_fields_they_digest() {
         "two records for one prompt share its digest, which is what lets a \
          reader group them without holding the prompt text"
     );
+}
+
+fn signed() -> ProvenanceAttestation {
+    let mut record = record();
+    let (key, _) = signing::generate_keypair();
+    record.sign_with(SYMBOL, PROMPT, &key).expect("sign");
+    record
+}
+
+/// Each copy of a record that differs from it in one stored field, by the name
+/// of the field. Read off the record itself, so that a field added later is here
+/// without anybody remembering to add it.
+fn edited_once(record: &ProvenanceAttestation) -> Vec<(String, ProvenanceAttestation)> {
+    let stored = serde_json::to_value(record).expect("a record is JSON");
+    let fields = stored.as_object().expect("an object");
+    assert!(fields.len() >= 14, "{fields:?}");
+    fields
+        .iter()
+        .map(|(name, value)| {
+            let text = value.as_str().expect("every field is text");
+            // Another digit rather than more text, so that a field which has to
+            // be hex or a date still looks like one.
+            let edited = match text.char_indices().find(|(_, c)| c.is_ascii_digit()) {
+                Some((at, '9')) => format!("{}8{}", &text[..at], &text[at + 1..]),
+                Some((at, _)) => format!("{}9{}", &text[..at], &text[at + 1..]),
+                None => format!("{text}9"),
+            };
+            let mut copy = stored.clone();
+            copy[name] = Value::String(edited);
+            (
+                name.clone(),
+                serde_json::from_value(copy).expect("a record"),
+            )
+        })
+        .collect()
+}
+
+/// The prompt is not in the ledger, and an edit has to show without it.
+#[test]
+fn an_edit_to_any_field_shows_in_the_record_itself() {
+    for original in [record(), signed()] {
+        assert_eq!(original.state(), RecordState::Intact);
+        for (field, edited) in edited_once(&original) {
+            assert!(
+                matches!(edited.state(), RecordState::Altered(_)),
+                "{field} can be edited: {edited:?}"
+            );
+            assert!(!edited.verify(SYMBOL, PROMPT), "{field}: {edited:?}");
+            let error = verify_chain(&[edited]).expect_err("an altered ledger");
+            assert!(error.contains("record 0"), "{field}: {error}");
+        }
+    }
+}
+
+/// Taking the signature off a record makes it anonymous, not unsigned.
+#[test]
+fn a_signature_cannot_be_taken_off_a_record() {
+    let mut stripped = signed();
+    stripped.signature.clear();
+    assert!(matches!(stripped.state(), RecordState::Altered(_)));
+    stripped.public_key.clear();
+    assert!(matches!(stripped.state(), RecordState::Altered(_)));
+}
+
+#[test]
+fn a_record_is_signed_only_for_what_it_was_issued_for() {
+    let (key, _) = signing::generate_keypair();
+    let refused = |symbol: &str, prompt: &str| {
+        let mut record = record();
+        let refused = record.sign_with(symbol, prompt, &key).is_err();
+        refused && record.signature.is_empty() && record.state() == RecordState::Intact
+    };
+    assert!(refused(SYMBOL, "a different prompt"));
+    assert!(refused("some::other::symbol", PROMPT));
+}
+
+#[test]
+fn the_whole_digest_of_the_prompt_is_stored() {
+    let digest = blake3::hash(PROMPT.as_bytes()).to_hex();
+    assert_eq!(record().prompt_digest, format!("blake3:{digest}"));
+}
+
+/// A ledger written by axiom before the seal covered the prompt's digest: one
+/// record that is unsigned and one that is signed.
+fn first_format() -> Vec<ProvenanceAttestation> {
+    include_str!("fixtures/ledger_v1.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a record"))
+        .collect()
+}
+
+#[test]
+fn a_record_in_the_first_format_still_verifies_with_its_prompt() {
+    let ledger = first_format();
+    verify_chain(&ledger).expect("a chain");
+    let prompts = ["Tighten the guard", "Loosen the guard"];
+    for (record, prompt) in ledger.iter().zip(prompts) {
+        assert!(record.verify("lib.py::guard", prompt), "{record:?}");
+        assert!(!record.verify("lib.py::guard", "a different prompt"));
+        assert!(!record.verify("lib.py::other", prompt));
+        // Its seal is over the prompt, which nobody holding the ledger has.
+        assert_eq!(record.state(), RecordState::NeedsPrompt);
+        for (field, edited) in edited_once(record) {
+            // The signature and its key were never part of the first seal.
+            let sealed = !["signature", "public_key"].contains(&field.as_str());
+            assert_eq!(
+                edited.verify("lib.py::guard", prompt),
+                !sealed,
+                "{field}: {edited:?}"
+            );
+        }
+    }
+    let signed = &ledger[1];
+    signing::verify(signed, "lib.py::guard", prompts[1]).expect("signed");
+    assert!(signing::verify(signed, "lib.py::guard", prompts[0]).is_err());
+    assert!(signing::verify(&ledger[0], "lib.py::guard", prompts[0]).is_err());
+}
+
+/// The formats have to stay apart, or a record is edited by calling it an old
+/// one, which its own fields cannot contradict.
+#[test]
+fn a_record_cannot_be_passed_off_as_one_in_the_first_format() {
+    let original = signed();
+    let mut relabelled = original.clone();
+    relabelled.verified_by = "sandbox".into();
+    relabelled.seal = original.seal.replace("_v2_", "_");
+    assert_ne!(relabelled.seal, original.seal);
+    assert!(!relabelled.verify(SYMBOL, PROMPT));
+    assert!(signing::verify(&relabelled, SYMBOL, PROMPT).is_err());
+
+    let after = ProvenanceAttestation::generate(NewAttestation {
+        parent_merkle_root: "root_parent",
+        commit_merkle_root: "root_commit",
+        agent_identity: "agent-A",
+        prompt: PROMPT,
+        symbol_path: SYMBOL,
+        ctop_task_id: "eval_8",
+        verified_by: "reported",
+        verification_detail: "cargo test",
+        previous_seal: &original.seal,
+    });
+    verify_chain(&[original, after.clone()]).expect("a chain");
+    assert!(verify_chain(&[relabelled, after]).is_err());
 }

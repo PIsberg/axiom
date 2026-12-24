@@ -245,3 +245,47 @@ fn a_descriptively_named_test_can_be_selected_by_the_blast_radius() {
         "the test calls parse_header, so it has to be in the answer: {names:?}"
     );
 }
+
+/// Three spellings were known, each matched to its closing bracket, so an
+/// argument was enough to make a test an ordinary function.
+#[test]
+fn any_attribute_that_makes_a_test_is_one() {
+    let dir = TempDir::new("spellings");
+    let tests = [
+        "#[tokio::test(flavor = \"multi_thread\")]",
+        "#[tokio::test(\n    flavor = \"multi_thread\",\n    worker_threads = 2\n)]",
+        "#[async_std::test]",
+        "#[rstest]",
+        "#[rstest::rstest]",
+        "#[test_case(1; \"one\")]",
+        "#[wasm_bindgen_test]",
+        "#[test]\n#[cfg(\n    any(unix, windows)\n)]",
+        "#[test]\n\n// Slow.\n#[should_panic(\n    expected = \"x\"\n)]",
+        "#[inline] #[test]",
+    ];
+    let others = [
+        "#[cfg(test)]",
+        "#[cfg(not(test))]",
+        "#[cfg_attr(test, inline)]",
+        "#[allow(clippy::test)]",
+        "#[doc = \"#[test]\"]",
+    ];
+    let source: String = tests
+        .iter()
+        .chain(&others)
+        .enumerate()
+        .map(|(i, attribute)| format!("{attribute}\nfn case_{i}() {{}}\n\n"))
+        .collect();
+    dir.write("suite.rs", &source);
+
+    let index = AstIndex::new();
+    index.scan_directory(dir.path()).expect("scan");
+    for (i, attribute) in tests.iter().chain(&others).enumerate() {
+        let expected = if i < tests.len() { "test" } else { "function" };
+        assert_eq!(
+            kind_of(&index, &format!("case_{i}")),
+            expected,
+            "{attribute}"
+        );
+    }
+}

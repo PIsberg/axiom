@@ -38,6 +38,20 @@ fn test_cas_symbol_ref_parse_uris() {
     assert_eq!(parsed3.hash, "abc123hash");
 }
 
+/// A SCIP key has a `#` of its own, so the hash starts at the last one.
+#[test]
+fn a_reference_to_a_member_keeps_the_member() {
+    let member = CasSymbolRef::new("com.example.Foo#bar", "abc123");
+    for text in [
+        member.to_uri(),
+        member.to_slice_uri(),
+        member.to_pointer(),
+        "cas://com.example.Foo#bar#abc123".to_string(),
+    ] {
+        assert_eq!(CasSymbolRef::parse(&text).as_ref(), Some(&member), "{text}");
+    }
+}
+
 #[test]
 fn test_cas_symbol_ref_invalid_inputs() {
     assert!(CasSymbolRef::parse("").is_none());

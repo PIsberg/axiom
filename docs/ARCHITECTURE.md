@@ -21,7 +21,7 @@ Dependencies run one way. `axiom-proto` is the leaf; nothing depends on
 
 ```
 axiom-proto ──► everything     wire types only: AstNode, CtopReport, ProvenanceAttestation
-axiom-ast   ──► core, crdt     the indexer: parsers, symbol graph, blast radius, trigram search, disk I/O
+axiom-ast   ──► core           the indexer: parsers, symbol graph, blast radius, trigram search, disk I/O
 axiom-vmm   ──► core           the evaluator: wasmtime and native toolchain tiers
 axiom-crdt  ──► core           Tree-CRDT plus swarm simulation
 axiom-core  ──► cli            the MCP server: tool schemas and dispatch
@@ -55,7 +55,7 @@ flowchart TB
     end
 
     subgraph Vmm ["axiom-vmm: evaluation"]
-        T1["Tier 1: wasmtime, fuel-limited"]
+        T1["Tier 1: wasmtime, fuel- and memory-limited"]
         T2["Tier 2: the real toolchain, host privileges"]
     end
 
@@ -82,7 +82,7 @@ flowchart TB
 
 ### 2.1 The symbol index
 
-`crates/axiom-ast/src/lib.rs` is the bulk of the system, around 4,200 lines, and
+`crates/axiom-ast/src/lib.rs` is the bulk of the system, around 5,400 lines, and
 holds several maps that must stay in agreement: `nodes` (symbol to `AstNode`),
 `reverse_deps` (symbol to dependents), `symbol_to_file`, and the
 `method_return_types` and `clean_file_texts` maps behind accessor inference.
@@ -103,9 +103,9 @@ string literals constantly. `strip_comments_and_strings` preserves the line
 count, which is what makes indexing stripped lines alongside raw ones safe; the
 raw line is still what gets stored as the signature.
 
-**A node's hash covers its body, not just its declaration line.** `body_span`
-bounds a body by brace balance, or by indentation where the declaration opens no
-brace. Hashing the declaration alone meant that editing what a function does
+**A node's hash covers its body, not just its declaration line.** `source_span`
+bounds a body by brace balance, or by indentation where the language does, from
+the first line of a declaration that may take several. Hashing the declaration alone meant that editing what a function does
 moved nothing, which defeats every hash-derived guarantee downstream.
 
 **Symbol keys are relative to the scan root.** `key_under_root` returns the path
@@ -114,7 +114,14 @@ symbol is `crates/axiom-ast/src/lib.rs::AstIndex`, not
 `C:/dev/.../lib.rs::AstIndex`. That is what makes an index committable and a
 Merkle root comparable across machines. The filesystem still needs the absolute
 path, so the scan root is kept separately and re-derived on load from the index's
-own location.
+own location. The file is written in key order, so scanning an unchanged tree
+again leaves a committed index without a diff.
+
+**One walk decides what the source is.** `source_files` lists it for a scan and
+for the fingerprint `axiom watch` polls: every file with a source extension that
+the tree's own `.gitignore` and `.ignore` files do not name, outside hidden,
+vendored and build directories. The user's global git excludes are not read, since
+they would make the index depend on the machine.
 
 $$\text{NodeHash}(N) = \text{BLAKE3}\big(\text{declaration}(N) \,\|\, \text{body}(N)\big)$$
 
@@ -168,32 +175,37 @@ than be silently over- or under-served.
 
 **What it prunes is measured, not asserted.** Run
 `.github/scripts/blast_radius_stats.py` against a scanned tree; the README quotes
-its output for two trees. The short version: on a 3,429-test Java suite a symbol
-selects a median of 8 tests, and on this 53-test repository it selects a median
-of 4. The saving scales with the suite, and no fixed percentage holds across
+its output for two trees. The short version: on a 10,312-test Java suite a symbol
+selects a median of 14 tests, and on this 484-test repository it selects a median
+of 7. The saving scales with the suite, and no fixed percentage holds across
 repositories.
 
 **Ground truth comes from `axiom cache-validate`, not from the graph's opinion of
 itself.** It breaks a symbol on purpose, runs the project's real suite, and
-checks that every test that actually failed was selected. Its first run here
-found a real hole. `axiom cache-audit` compares two readings of the same graph,
+reports each test that failed and was not selected. Its first run here found a
+real hole. Its latest, on 2026-12-24, found that depth 2 names 84 of the 240 tests
+that ten changes broke, so the selection says what to run first and not what is
+safe to leave out. `axiom cache-audit` compares two readings of the same graph,
 so a call the parsers never recorded is invisible to both walks at once; see
 [verdict_cache_audit.md](verdict_cache_audit.md).
 
 ### 2.5 Trigram search
 
-An in-memory sliding trigram index, `[u8; 3] -> HashSet<Path>`, built at server
-startup alongside the AST graph, answering literal and regex queries without
-touching disk. Warm, a query returns in about 0.3 ms on a 9,058-symbol tree. It
-is faster than `grep` only once warm: the scan and the startup that get it there
-cost four to six seconds, which takes roughly 50 queries to repay. Figures in
+An in-memory trigram index, from each three bytes to the files that hold them,
+built at server startup alongside the AST graph, answering literal and regex queries without
+reading the files again. The search itself takes about a millisecond; what a caller
+waits for is the look for edited files in front of it, 130 to 170 ms on a tree of
+3,314 files, where `git grep` takes about a second. The scan and the startup
+before the first search cost six to eleven seconds there. Figures in
 [axiom_speed_comparison_report.md](axiom_speed_comparison_report.md).
 
 ### 2.6 Evaluation, in two tiers
 
-**Tier 1** is `wasmtime` with Cranelift, a fuel limit, and no WASI host functions
-bound. A `.wat` or `.wasm` snippet runs there and can reach nothing outside its
-own linear memory.
+**Tier 1** is `wasmtime` with Cranelift, a fuel limit and a memory limit. WASI
+preview 1 is linked so a module built for it runs, and it is given nothing: no
+directory, no socket, no environment variable. Its stdout and stderr are captured
+into the report. The module runs as a task of its own inside the server, so one that
+crashes the host is an `EVALUATOR_UNAVAILABLE` rather than the end of the session.
 
 **Tier 2** is the real compiler or interpreter for the symbol's language: `rustc`
 for Rust, and the language's own toolchain for Python, JavaScript, TypeScript,
@@ -249,7 +261,7 @@ truth is that nobody looked at it.
 ```json
 {
   "task_id": "auth::service::validate_token",
-  "engine": "tier1_wasi_wasmtime",
+  "engine": "tier1_native_rustc",
   "status": "PASSED",
   "execution_duration_ms": 0.001,
   "blast_radius_nodes": 1,
@@ -270,10 +282,13 @@ measurement.
 
 ### 2.9 The provenance record
 
-`seal_over` in `axiom-proto` hashes ten length-prefixed fields: both Merkle
-roots, the agent identity, the symbol path, the CTOP proof hash, `verified_by`,
-`verification_detail`, the timestamp, the previous record's seal, and the prompt.
-Signing with Ed25519 is optional and adds a claim about *who*, which the seal
+`digest_for` in `axiom-proto` hashes every stored field but the seal and the
+signature, each preceded by its length: both Merkle roots, the agent identity,
+the symbol path, the CTOP proof hash, `verified_by`, `verification_detail`, the
+trace hash, the timestamp, the previous record's seal, the signer's public key,
+and the digest of the prompt. The ledger holds all of those, so a record can be
+checked from the ledger alone. Seals without `v2` in them are from the first
+format, over the prompt itself, and need it. Signing with Ed25519 is optional and adds a claim about *who*, which the seal
 alone cannot make.
 
 $$\text{Verify}(A) \implies \text{this record has not been altered since it was written}$$
@@ -299,6 +314,15 @@ read came from. `axiom scan` and `axiom watch` are the deliberate exception: the
 anchor to the local `.axiom/index.json` and nothing above it, because a scan
 states what one tree contains and must not fold an ancestor index into it.
 
+The index records a hash of every file it was made from, and the server compares
+them with the tree before each request. When something changed it scans again, in
+memory: only `axiom scan` and mutations write `index.json`. When it cannot, as
+with an index that came from SCIP, the answer carries `index_stale` with the
+reason and the files. Listing the tree is most of what that comparison costs,
+and it is paid by every request: 130 to 170 ms on 3,314 files, against 14 to 26 ms
+on 669. Watching the file system instead would be faster and would have to be
+trusted not to miss an event.
+
 ---
 
 ## Part 3: Designed, and not built
@@ -312,11 +336,11 @@ never measured against anything.
 | Tree-sitter parsing into normalised syntax nodes | Line-based heuristics per language. No Tree-sitter dependency. SCIP ingestion is the precise path instead. |
 | Tier 2 MicroVM snapshot engine: KVM/Firecracker, `<3MB vmlinux`, `userfaultfd` paging, `virtio-fs` DAX, `micro-init` over `AF_VSOCK` port 5200 | Not built. Those languages run as ordinary child processes on the host. |
 | Zero-syscall memory cycling via `MADV_DONTNEED` | Not built. There is no guest RAM to cycle. |
-| `<0.1ms` and `<15ms` sandbox latencies | A snippet is compiled and run. Rust median 271 ms on the development machine, `rustc` dominating. Measure with `axiom bench`. |
-| Global CAS reuse of pre-compiled bytecode for `0ms` compilation | Not built. The content-addressed store has the functions for it and nothing calls them; running the same snippet twice compiles it twice. |
-| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 8 of 3,429 on a Java tree, 4 of 53 here. Some symbols reach no test at all. |
+| `<0.1ms` and `<15ms` sandbox latencies | A snippet is compiled and run. Rust median 220 ms on the development machine, or 125 ms when the compiled artifact is reused; `rustc` dominates. Measure with `axiom bench`. |
+| Global CAS reuse of pre-compiled bytecode for `0ms` compilation | Built differently. The compiled artifact of a snippet is kept on disk and reused for the same source under the same toolchain (`crates/axiom-vmm/src/artifact_cache.rs`). It still runs, and nothing takes 0 ms. |
+| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 14 of 10,312 on a Java tree, 7 of 484 here. Some symbols reach no test at all. |
 | Optimistic staging pipeline re-evaluating merged CRDT deltas | Not built. The CRDT converges; nothing type-checks the merged result. |
-| Synthetic dependency edges for `@Inject` and `@Provides` | Not built. |
+| Synthetic dependency edges for `@Inject` and `@Provides` | Built for Java's annotations, read from the source like everything else (`crates/axiom-ast/tests/synthetic_di_blast_radius.rs`). |
 | SLSA Level 4+ attestation | A provenance record tying a prompt, a symbol and a check together. Not SLSA at any level. |
 | Zero-trust intercepting proxy | Not built. See [axiom_security_framework.md](axiom_security_framework.md). |
 

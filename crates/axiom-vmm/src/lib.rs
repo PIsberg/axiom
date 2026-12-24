@@ -3,16 +3,15 @@ use async_trait::async_trait;
 use axiom_proto::{CtopReport, CtopStatus, FailedCheck};
 use std::process::Command;
 use std::time::Instant;
-use wasmtime::*;
-use wasmtime_wasi::WasiCtxBuilder;
-// wasmtime-wasi renamed `preview1` to `p1` between 20 and 48. Same functions,
-// same signatures; the alias keeps the call sites below reading as they did.
-use wasmtime_wasi::p1::{self as preview1, WasiP1Ctx};
+use wasmtime::{Config, Engine, Module, OptLevel};
 
 pub mod artifact_cache;
 pub mod daemon;
 pub mod native;
 pub mod sandbox;
+pub mod test_count;
+mod unrun;
+mod wasm;
 
 pub use native::parse_compiler_diagnostics;
 
@@ -54,82 +53,133 @@ impl WasiEngine {
         // throughout.
         config.cranelift_opt_level(OptLevel::Speed);
         config.consume_fuel(true);
+        // Without this a guest runs until its fuel is gone, whatever the
+        // deadline says; see `wasm.rs`.
+        config.epoch_interruption(true);
         let engine = Engine::new(&config)?;
         Ok(Self { engine })
     }
 
     /// Fast pre-compilation check
     pub fn compile(&self, wasm_bytes: &[u8]) -> Result<Module> {
-        // wasmtime 48 returns its own Error type rather than re-exporting
-        // anyhow's, so this no longer coerces on the way out.
-        Module::from_binary(&self.engine, wasm_bytes).map_err(|e| anyhow::anyhow!(e))
+        Ok(Module::from_binary(&self.engine, wasm_bytes)?)
     }
 }
 
-struct HostState {
-    wasi: WasiP1Ctx,
-}
+/// What the WebAssembly path calls itself.
+const WASM_ENGINE: &str = "tier1_wasi_cranelift";
 
-/// The report for a WAT module's `run` export: `Ok` when it returned,
-/// `Err(Some(trap))` when it trapped, `Err(None)` when there was no such
-/// export and so nothing was executed.
-fn wat_verdict(
-    outcome: Result<(), Option<wasmtime::Error>>,
-    task_id: String,
-    symbol_path: &str,
-    duration_ms: f64,
-) -> CtopReport {
-    let engine = "tier1_wasi_cranelift".to_string();
-    match outcome {
-        Ok(()) => {
-            let mut report = CtopReport::pass(
-                task_id,
-                engine,
-                duration_ms,
-                1,
-                "WebAssembly WAT module compiled and its `run` export returned".to_string(),
+impl WasiEngine {
+    /// Compile a module, from its binary or its text form, run `entrypoint`
+    /// and report what happened. See `wasm.rs` for what the guest can reach.
+    async fn evaluate_module(
+        &self,
+        task_id: String,
+        module: &[u8],
+        symbol: &str,
+        entrypoint: &str,
+    ) -> CtopReport {
+        let start = Instant::now();
+        let elapsed_ms = || start.elapsed().as_secs_f64() * 1000.0;
+        let check = |error_type: &str, expected: String, actual: String, hint: &str| FailedCheck {
+            symbol: symbol.to_string(),
+            error_type: error_type.to_string(),
+            expected: Some(expected),
+            actual: Some(actual),
+            stack_trace_ast_nodes: vec![symbol.to_string()],
+            hint: Some(hint.to_string()),
+            diagnostics: Vec::new(),
+        };
+        let refused = |status: CtopStatus, check: FailedCheck, stdout: String, stderr: String| {
+            let mut report = CtopReport::fail(
+                task_id.clone(),
+                WASM_ENGINE.to_string(),
+                elapsed_ms(),
+                vec![check],
+                stdout,
+                stderr,
             );
-            report.passed_checks_basis =
-                "the exported `run` function returned without trapping".to_string();
+            report.status = status;
             report
-        }
-        Err(Some(trap)) => CtopReport::fail(
-            task_id,
-            engine,
-            duration_ms,
-            vec![FailedCheck {
-                symbol: symbol_path.to_string(),
-                error_type: "Trap/ExecutionError".to_string(),
-                expected: Some("`run` to return".to_string()),
-                actual: Some(trap.to_string()),
-                stack_trace_ast_nodes: vec![symbol_path.to_string()],
-                hint: Some(
-                    "The module trapped: check memory bounds, unreachable instructions and fuel"
-                        .to_string(),
-                ),
-                diagnostics: Vec::new(),
-            }],
-            String::new(),
-            trap.to_string(),
-        ),
-        Err(None) => CtopReport::fail(
-            task_id,
-            engine,
-            duration_ms,
-            vec![FailedCheck {
-                symbol: symbol_path.to_string(),
-                error_type: "SymbolNotFound".to_string(),
-                expected: Some(
-                    "an exported function named `run` taking and returning nothing".to_string(),
-                ),
-                actual: Some("no such export, so nothing was executed".to_string()),
-                stack_trace_ast_nodes: vec![],
-                hint: Some("Export the entry point as `run`".to_string()),
-                diagnostics: Vec::new(),
-            }],
-            String::new(),
-            "the module has no `run` export".to_string(),
-        ),
+        };
+
+        let module = match Module::new(&self.engine, module) {
+            Ok(m) => m,
+            Err(e) => {
+                let actual = format!("{e:#}");
+                let check = check(
+                    "WasmCompileError",
+                    "a valid WebAssembly module".to_string(),
+                    actual.clone(),
+                    "Fix the module: this is the compiler's own message",
+                );
+                return refused(CtopStatus::CompilationError, check, String::new(), actual);
+            }
+        };
+
+        let deadline = native::configured_timeout();
+        let run = match wasm::run(&self.engine, module, entrypoint, deadline).await {
+            Ok(run) => run,
+            Err(wasm::Interrupted::TimedOut) => {
+                let check = check(
+                    "EvaluationTimeout",
+                    format!("`{entrypoint}` to finish within {}s", deadline.as_secs()),
+                    format!("it was still running after {}s", deadline.as_secs()),
+                    "The module did not return, so nothing is known about whether it would have passed. Raise AXIOM_EVAL_TIMEOUT_SECS if the work is genuinely slow.",
+                );
+                return refused(CtopStatus::Timeout, check, String::new(), String::new());
+            }
+            Err(wasm::Interrupted::Panicked) => {
+                let actual = "the WebAssembly host failed while running the module, so there is no verdict on it".to_string();
+                let check = check(
+                    "EvaluatorUnavailable",
+                    "the host to survive the module".to_string(),
+                    actual.clone(),
+                    "This is a defect in axiom or wasmtime and not in the module; the server's stderr has the panic",
+                );
+                return refused(
+                    CtopStatus::EvaluatorUnavailable,
+                    check,
+                    String::new(),
+                    actual,
+                );
+            }
+        };
+
+        let failed = match run.outcome {
+            wasm::Outcome::Returned => {
+                let mut report = CtopReport::pass(
+                    task_id.clone(),
+                    WASM_ENGINE.to_string(),
+                    elapsed_ms(),
+                    1,
+                    run.stdout,
+                );
+                report.stderr = run.stderr;
+                report.passed_checks_basis =
+                    format!("the exported `{entrypoint}` function returned without trapping");
+                return report;
+            }
+            wasm::Outcome::Trapped(trap) => check(
+                "Trap/ExecutionError",
+                format!("`{entrypoint}` to return"),
+                trap,
+                "The module trapped: check memory bounds, unreachable instructions, fuel, and how much it prints",
+            ),
+            wasm::Outcome::NoEntryPoint => check(
+                "SymbolNotFound",
+                format!("an exported function named `{entrypoint}` taking and returning nothing"),
+                "no such export, so nothing was executed".to_string(),
+                "Export the entry point under that name",
+            ),
+            wasm::Outcome::NotInstantiated(reason) => check(
+                "InstantiationError",
+                "a module that links against WASI preview 1 and fits its memory limit".to_string(),
+                reason,
+                "Check the module's imports, its initial memory, and AXIOM_SANDBOX_MEMORY_LIMIT_MB",
+            ),
+        };
+        refused(CtopStatus::Failed, failed, run.stdout, run.stderr)
     }
 }
 
@@ -172,135 +222,19 @@ fn unavailable_rustc(
 /// this under "Checked by", so it has to say what ran.
 const RUSTC_ENGINE: &str = "tier1_native_rustc";
 
+/// The edition a Rust snippet is compiled as, whatever its package says.
+///
+/// Named because `rustc` alone means 2015, where `async fn` is an error. It is
+/// part of the artifact cache's key.
+pub(crate) const RUST_EDITION: &str = "2024";
+
 #[async_trait]
 impl SandboxEngine for WasiEngine {
     async fn execute_wasi(&self, wasm_binary: &[u8], entrypoint: &str) -> Result<CtopReport> {
-        let start = Instant::now();
         let task_id = crate::native::next_task_id("task_wasi");
-
-        let module = match Module::from_binary(&self.engine, wasm_binary) {
-            Ok(m) => m,
-            Err(e) => {
-                let dur = start.elapsed().as_secs_f64() * 1000.0;
-                return Ok(CtopReport {
-                    task_id,
-                    engine: "tier1_wasi_cranelift".to_string(),
-                    status: CtopStatus::CompilationError,
-                    execution_duration_ms: dur,
-                    blast_radius_nodes: 1,
-                    failed_checks: vec![FailedCheck {
-                        symbol: entrypoint.to_string(),
-                        error_type: "WasmCompileError".to_string(),
-                        expected: Some("Valid WASM bytecode".to_string()),
-                        actual: Some(e.to_string()),
-                        stack_trace_ast_nodes: vec![],
-                        hint: Some("Verify WASM bytecode structure and magic header".to_string()),
-                        diagnostics: Vec::new(),
-                    }],
-                    passed_checks_count: 0,
-                    passed_checks_basis: String::new(),
-                    stdout: String::new(),
-                    stderr: e.to_string(),
-                    memory_allocated_bytes: None,
-                    compile_cache: None,
-                    diagnostics: Vec::new(),
-                    suggested_fixes: Vec::new(),
-                });
-            }
-        };
-
-        let mut linker: Linker<HostState> = Linker::new(&self.engine);
-        preview1::add_to_linker_sync(&mut linker, |s| &mut s.wasi)?;
-
-        let wasi = WasiCtxBuilder::new()
-            .inherit_stdout()
-            .inherit_stderr()
-            .build_p1();
-
-        let mut store = Store::new(&self.engine, HostState { wasi });
-        store.set_fuel(10_000_000)?;
-
-        let instance = match linker.instantiate(&mut store, &module) {
-            Ok(inst) => inst,
-            Err(e) => {
-                let dur = start.elapsed().as_secs_f64() * 1000.0;
-                return Ok(CtopReport::fail(
-                    task_id,
-                    "tier1_wasi_cranelift".to_string(),
-                    dur,
-                    vec![FailedCheck {
-                        symbol: entrypoint.to_string(),
-                        error_type: "InstantiationError".to_string(),
-                        expected: Some("Clean Instance".to_string()),
-                        actual: Some(e.to_string()),
-                        stack_trace_ast_nodes: vec![],
-                        hint: Some("Check WASI import resolution".to_string()),
-                        diagnostics: Vec::new(),
-                    }],
-                    String::new(),
-                    e.to_string(),
-                ));
-            }
-        };
-
-        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
-
-        // Written as a match rather than `if let ... else` because edition 2024
-        // drops the scrutinee's temporaries before the else block runs. Nothing
-        // here depends on that, but the explicit form has one reading under both
-        // editions rather than two.
-        match instance.get_typed_func::<(), ()>(&mut store, entrypoint) {
-            Ok(func) => match func.call(&mut store, ()) {
-                Ok(_) => {
-                    let total_ms = start.elapsed().as_secs_f64() * 1000.0;
-                    Ok(CtopReport::pass(
-                        task_id,
-                        "tier1_wasi_cranelift".to_string(),
-                        total_ms,
-                        1,
-                        format!("WASI function '{}' executed successfully", entrypoint),
-                    ))
-                }
-                Err(e) => {
-                    let total_ms = start.elapsed().as_secs_f64() * 1000.0;
-                    Ok(CtopReport::fail(
-                        task_id,
-                        "tier1_wasi_cranelift".to_string(),
-                        total_ms,
-                        vec![FailedCheck {
-                            symbol: entrypoint.to_string(),
-                            error_type: "Trap/ExecutionError".to_string(),
-                            expected: Some("Clean Return".to_string()),
-                            actual: Some(e.to_string()),
-                            stack_trace_ast_nodes: vec![entrypoint.to_string()],
-                            hint: Some("Check memory bounds or fuel limits".to_string()),
-                            diagnostics: Vec::new(),
-                        }],
-                        String::new(),
-                        e.to_string(),
-                    ))
-                }
-            },
-            Err(_) => Ok(CtopReport::fail(
-                task_id,
-                "tier1_wasi_cranelift".to_string(),
-                duration_ms,
-                vec![FailedCheck {
-                    symbol: entrypoint.to_string(),
-                    error_type: "SymbolNotFound".to_string(),
-                    expected: Some(format!("Exported function '{}'", entrypoint)),
-                    actual: Some("Missing Export".to_string()),
-                    stack_trace_ast_nodes: vec![],
-                    hint: Some(
-                        "Ensure function is marked #[no_mangle] or exported in WASM module"
-                            .to_string(),
-                    ),
-                    diagnostics: Vec::new(),
-                }],
-                String::new(),
-                format!("Symbol '{}' not found in WASI module", entrypoint),
-            )),
-        }
+        Ok(self
+            .evaluate_module(task_id, wasm_binary, entrypoint, entrypoint)
+            .await)
     }
 
     async fn execute_eval_in(
@@ -312,83 +246,12 @@ impl SandboxEngine for WasiEngine {
         let start = Instant::now();
         let task_id = crate::native::next_task_id("eval");
 
-        // 1. If WAT format is provided, compile directly with Wasmtime Cranelift JIT
+        // 1. A WebAssembly module in its text form.
         let trimmed = code_snippet.trim();
         if trimmed.starts_with("(module") || trimmed.starts_with("(func") {
-            match Module::new(&self.engine, code_snippet) {
-                Ok(module) => {
-                    let mut linker: Linker<HostState> = Linker::new(&self.engine);
-                    let _ = preview1::add_to_linker_sync(&mut linker, |s| &mut s.wasi);
-                    let wasi = WasiCtxBuilder::new()
-                        .inherit_stdout()
-                        .inherit_stderr()
-                        .build_p1();
-                    let mut store = Store::new(&self.engine, HostState { wasi });
-                    let _ = store.set_fuel(10_000_000);
-
-                    match linker.instantiate(&mut store, &module) {
-                        Ok(instance) => {
-                            // The call's result used to be discarded, so a
-                            // `run` that trapped, and a module with no `run`
-                            // at all, both came back PASSED with one passed
-                            // check. Nothing that did not return cleanly is a
-                            // pass.
-                            let outcome = instance
-                                .get_typed_func::<(), ()>(&mut store, "run")
-                                .map_err(|_| None)
-                                .and_then(|func| func.call(&mut store, ()).map_err(Some));
-                            let dur = start.elapsed().as_secs_f64() * 1000.0;
-                            return Ok(wat_verdict(outcome, task_id, symbol_path, dur));
-                        }
-                        Err(e) => {
-                            let dur = start.elapsed().as_secs_f64() * 1000.0;
-                            return Ok(CtopReport::fail(
-                                task_id,
-                                "tier1_wasi_cranelift".to_string(),
-                                dur,
-                                vec![FailedCheck {
-                                    symbol: symbol_path.to_string(),
-                                    error_type: "InstantiationError".to_string(),
-                                    expected: Some("Clean Instance".to_string()),
-                                    actual: Some(e.to_string()),
-                                    stack_trace_ast_nodes: vec![],
-                                    hint: Some("Check WASI import resolution".to_string()),
-                                    diagnostics: Vec::new(),
-                                }],
-                                String::new(),
-                                e.to_string(),
-                            ));
-                        }
-                    }
-                }
-                Err(e) => {
-                    let dur = start.elapsed().as_secs_f64() * 1000.0;
-                    return Ok(CtopReport {
-                        task_id,
-                        engine: "tier1_wasi_cranelift".to_string(),
-                        status: CtopStatus::CompilationError,
-                        execution_duration_ms: dur,
-                        blast_radius_nodes: 1,
-                        failed_checks: vec![FailedCheck {
-                            symbol: symbol_path.to_string(),
-                            error_type: "WatCompileError".to_string(),
-                            expected: Some("Valid WebAssembly syntax".to_string()),
-                            actual: Some(e.to_string()),
-                            stack_trace_ast_nodes: vec![],
-                            hint: Some("Fix WebAssembly text format syntax".to_string()),
-                            diagnostics: Vec::new(),
-                        }],
-                        passed_checks_count: 0,
-                        passed_checks_basis: String::new(),
-                        stdout: String::new(),
-                        stderr: e.to_string(),
-                        memory_allocated_bytes: None,
-                        compile_cache: None,
-                        diagnostics: Vec::new(),
-                        suggested_fixes: Vec::new(),
-                    });
-                }
-            }
+            return Ok(self
+                .evaluate_module(task_id, code_snippet.as_bytes(), symbol_path, "run")
+                .await);
         }
 
         // 2. Anything that is not Rust goes to its own toolchain.
@@ -475,59 +338,15 @@ impl SandboxEngine for WasiEngine {
         });
 
         // Format code into runnable harness
-        let source_code = if code_snippet.contains("fn main") {
-            code_snippet.to_string()
-        } else {
-            let mut calls = Vec::new();
-            for line in code_snippet.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("fn ")
-                    || trimmed.starts_with("pub fn ")
-                    || trimmed.starts_with("async fn ")
-                {
-                    let after_fn = trimmed.split("fn ").last().unwrap_or("");
-                    if let Some(name) = after_fn.split('(').next() {
-                        let name = name.trim();
-                        if after_fn.contains("()") && !name.is_empty() && name != "main" {
-                            calls.push(format!("    {}();", name));
-                        }
-                    }
-                }
-            }
-
-            if calls.is_empty() {
-                format!(
-                    r#"
-#![allow(unused_variables, unused_mut, dead_code, unused_imports)]
-fn validate_token(token: &str) -> bool {{
-    token.len() > 10
-}}
-
-fn main() {{
-    {}
-}}
-"#,
-                    code_snippet
-                )
-            } else {
-                format!(
-                    r#"
-#![allow(unused_variables, unused_mut, dead_code, unused_imports)]
-fn validate_token(token: &str) -> bool {{
-    token.len() > 10
-}}
-
-{}
-
-fn main() {{
-{}
-}}
-"#,
-                    code_snippet,
-                    calls.join("\n")
-                )
-            }
-        };
+        let source_code = rust_program(code_snippet);
+        let runs_tests = declares_tests(&source_code);
+        if let Some(check) =
+            unrun::unrun_check(&source_code, "rs", &["assert", "panic!("], runs_tests)
+        {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let nothing_ran = unavailable_rustc(task_id, symbol_path, ms, String::new());
+            return Ok(unrun::refusal(nothing_ran, unrun::uncalled(&check)));
+        }
 
         if let Err(e) = std::fs::write(&src_file, &source_code) {
             return Ok(unavailable_rustc(
@@ -565,11 +384,15 @@ fn main() {{
         if !have_binary {
             let mut rustc = Command::new("rustc");
             rustc
+                .args(["--edition", RUST_EDITION])
                 .arg(&src_file)
                 .arg("-o")
                 .arg(&bin_file)
                 .arg("--crate-type")
                 .arg("bin");
+            if runs_tests {
+                rustc.arg("--test");
+            }
             let c_out = match native::run_with_timeout(rustc, timeout) {
                 Ok(c) => c,
                 Err(e) => {
@@ -590,6 +413,19 @@ fn main() {{
                     timeout,
                     "rustc",
                     c_out,
+                ));
+            }
+            // A `rustc` from before the edition refuses the flag, having looked
+            // at no code.
+            if !c_out.succeeded() && c_out.stderr.contains("argument for `--edition`") {
+                return Ok(unavailable_rustc(
+                    task_id,
+                    symbol_path,
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    format!(
+                        "this rustc does not know edition {RUST_EDITION}, which needs 1.85: {}",
+                        c_out.stderr
+                    ),
                 ));
             }
             if !c_out.succeeded() {
@@ -656,6 +492,14 @@ fn main() {{
             report.compile_cache = compile_cache;
             return Ok(report);
         }
+        let executed = runs_tests.then(|| test_count::tests_executed(&r_out.stdout).unwrap_or(0));
+        if r_out.succeeded() && executed == Some(0) {
+            let mut report = unavailable_rustc(task_id, symbol_path, dur, String::new());
+            report = unrun::refusal(report, unrun::NO_TEST_RAN.to_string());
+            report.stdout = r_out.stdout;
+            report.compile_cache = compile_cache;
+            return Ok(report);
+        }
         if r_out.succeeded() {
             let mut report = CtopReport::pass(
                 task_id,
@@ -664,6 +508,10 @@ fn main() {{
                 code_snippet.matches("assert").count(),
                 String::new(),
             );
+            if let Some(tests) = executed {
+                report.passed_checks_count = tests as usize;
+                report.passed_checks_basis = "tests the harness reported as run".to_string();
+            }
             report.stdout = r_out.stdout;
             report.stderr = r_out.stderr;
             report.memory_allocated_bytes = r_out.peak_memory_bytes;
@@ -671,6 +519,8 @@ fn main() {{
             return Ok(report);
         }
         let stderr = r_out.stderr.clone();
+        // The test harness reports a failure on stdout.
+        let said = if runs_tests { &r_out.stdout } else { &stderr };
         let mut report = CtopReport::fail(
             task_id,
             RUSTC_ENGINE.to_string(),
@@ -679,13 +529,15 @@ fn main() {{
                 symbol: symbol_path.to_string(),
                 error_type: "Panic/AssertionFailure".to_string(),
                 expected: Some("the snippet to run to completion".to_string()),
-                actual: Some(if stderr.is_empty() {
+                actual: Some(if said.is_empty() {
                     "Process exited with non-zero status".to_string()
                 } else {
-                    stderr.clone()
+                    said.clone()
                 }),
                 stack_trace_ast_nodes: vec![symbol_path.to_string()],
-                hint: Some("The snippet ran under rustc's output and failed; the output above is the program's own".to_string()),
+                hint: Some(
+                    "The snippet compiled, ran and failed; the output is its own".to_string(),
+                ),
                 diagnostics: Vec::new(),
             }],
             r_out.stdout,
@@ -695,6 +547,61 @@ fn main() {{
         report.compile_cache = compile_cache;
         Ok(report)
     }
+}
+
+/// Whether `source` marks its checks with `#[test]`, which only the test
+/// harness runs. A plain build leaves them out, and a `#[cfg(test)]` module with
+/// them, so a failing test in one was a program with nothing in it and passed.
+pub(crate) fn declares_tests(source: &str) -> bool {
+    source.lines().map(str::trim_start).any(|line| {
+        line.starts_with("#[test]") || (line.starts_with("#[cfg(") && line.contains("test"))
+    })
+}
+
+/// The program a Rust snippet is compiled as.
+///
+/// A snippet with no `main` becomes the body of one, so statements and the
+/// functions they use can stand side by side. Each function it declares without
+/// parameters is then called: a snippet that only defines `fn check()` would
+/// otherwise compile, run nothing and pass. Methods are left alone, which is
+/// what the indentation is for.
+fn rust_program(snippet: &str) -> String {
+    if snippet.contains("fn main") {
+        return snippet.to_string();
+    }
+    if declares_tests(snippet) {
+        return format!(
+            "#![allow(unused_variables, unused_mut, dead_code, unused_imports)]\n{snippet}\n"
+        );
+    }
+    let indent_of = |line: &str| line.len() - line.trim_start().len();
+    let outermost = snippet
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(indent_of)
+        .min()
+        .unwrap_or(0);
+    let calls: String = snippet
+        .lines()
+        .filter(|line| indent_of(line) == outermost)
+        .filter_map(|line| {
+            let line = line.trim_start();
+            let declared = line.strip_prefix("pub ").unwrap_or(line);
+            let declared = declared.strip_prefix("async ").unwrap_or(declared);
+            let (name, parameters) = declared.strip_prefix("fn ")?.split_once('(')?;
+            let callable = parameters.trim_start().starts_with(')');
+            callable.then(|| format!("    {}();\n", name.trim()))
+        })
+        .collect();
+    // The statement before the calls may have ended without its semicolon.
+    let calls = if calls.is_empty() {
+        calls
+    } else {
+        format!(";\n{calls}")
+    };
+    format!(
+        "#![allow(unused_variables, unused_mut, dead_code, unused_imports)]\nfn main() {{\n{snippet}\n{calls}}}\n"
+    )
 }
 
 /// A rustc-tier command ran past the deadline. `what` names it.

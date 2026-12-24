@@ -1,8 +1,9 @@
 # axiom-vmm
 
-The evaluator. `src/native.rs` (1,776 lines) holds the toolchain recipes, `src/lib.rs` the tier
-selection, `src/artifact_cache.rs` the compiled-output cache, `src/daemon.rs` the pool and its
-telemetry, `src/sandbox.rs` the kernel-level containment.
+The evaluator. `src/native.rs` (2,051 lines) holds the toolchain recipes, `src/lib.rs` the tier
+selection, `src/wasm.rs` the WebAssembly host, `src/artifact_cache.rs` the compiled-output cache, `src/daemon.rs` the pool and its
+telemetry, `src/sandbox.rs` the kernel-level containment, `src/unrun.rs` the checks a snippet declares and never
+calls, `src/test_count.rs` how many tests a runner says it ran.
 
 Read this before touching a recipe, a timeout, the cache, or anything that decides a verdict.
 
@@ -20,6 +21,18 @@ code that never executed, which is the worst available failure for a tool an age
 `tests/unearned_verdicts.rs` pins the WAT cases: a module that traps and a module without a `run`
 export are both refused rather than passed.
 
+**A zero exit is not one either when the check was only defined.** `def test_a(): assert False` is a
+program that defines a function and exits zero, and every language here has its form of it.
+`src/unrun.rs` blanks comments and strings, works out which functions the code would reach, and
+answers `EvaluatorUnavailable` with `CheckNotRun` when one that holds an assertion, and takes no
+arguments or is named as a test, is not among them. It reads layout, not a syntax tree: a wrong refusal
+costs the caller one added call. Rust's `#[test]` functions are compiled with `--test` and counted by
+`src/test_count.rs`, since a plain build leaves them out and passes, and `main` is then not run.
+`a_check_that_nothing_calls_is_not_passed` holds the snippets that used to pass; a new language goes in
+that list. `test_count.rs` also reads `axiom_run_tests` output:
+its cases are captured from the runners, so add one by running it, not from memory. The `ctest` here
+printed a line that differs from the documented one.
+
 **A non-zero exit is not a verdict.** `scala` and the JVM launchers fetch their compiler on first
 use, and when that fetch fails they exit non-zero having executed nothing the caller wrote. That
 reached CI as a failure after 134 seconds of failed downloads, which tells an agent its code is
@@ -34,6 +47,22 @@ widening them until they swallow real failures trades one wrong answer for anoth
 resolves the name first, because comparing the caller's spelling against the stored keys returned
 `None` for every short name, and `None` meant Rust. An ambiguous name is refused with
 `AmbiguousSymbol` and its candidates rather than compiled as whichever language won.
+
+## Tier 1 shares a process with the server, so the guest must not reach it
+
+`src/wasm.rs` uses wasmtime-wasi's async shims and never the sync ones: those call `block_on`, which
+panics inside a runtime, and that took the whole server down for any module that made a WASI call.
+Async also means the deadline ends the guest, since dropping the call drops the store, where a
+blocking one could only be abandoned with its memory. That needs the guest to yield, and fuel does
+not make it: a loop over `random_get` or `memory.fill` ran for four minutes past a 200 ms deadline
+before the epoch ticker. Output goes to memory pipes, because the
+process's stdout is the JSON-RPC channel. Memory is capped because fuel does not count
+`memory.grow`, and capped in total: wasmtime's `memory_size` is per memory, so the number of memories
+and tables is limited beside it. A panic is `EvaluatorUnavailable` and a missed deadline is
+`TIMEOUT`; neither is a verdict on the module.
+`tests/wasm_guest_is_contained.rs` and `a_guest_that_prints_neither_ends_the_session_nor_writes_into_it`
+in axiom-cli pin it. Every other test here used a module with no imports, which is why nothing had
+noticed.
 
 ## Tier 2 is not a sandbox, and the docs must not say it is
 
@@ -119,7 +148,10 @@ about which toolchain built an artifact.
 
 The native tier is reached through `DaemonPool::global().evaluate`. `warmup` primes the probe and
 version caches and the cache root, nothing more, and `daemon.rs` says so in its module comment
-because an earlier one promised pre-warmed sandboxes that did not exist. The saving comes from the
+because an earlier one promised pre-warmed sandboxes that did not exist. Only `axiom serve` calls it,
+through `AxiomMcpServer::warm_up`, on a thread of its own and without holding the pool's lock: it was
+a part of building a server, so every command and every session's first answer waited for each compiler
+in turn to print its version. `no_answer_waits_for_a_toolchain_it_does_not_need` in axiom-cli pins it. The saving comes from the
 artifact cache, which the pool surfaces per language as `cache_hits`. The pool also owns eviction:
 idle workers are dropped after `idle_evict_duration`, and `evict_idle` prunes the artifact cache to
 its size cap at the same time.
@@ -151,7 +183,14 @@ strips, so it would read as a broken toolchain rather than a missing one. `cc`, 
 need nothing outside the existing allowlist: verified 2026-09-11 by compiling and running with only
 PATH, PATHEXT, SYSTEMROOT, TEMP and TMP set.
 
-**A Rust snippet without `fn main` is wrapped in one**, with a `validate_token` helper injected.
+**A Rust snippet without `fn main` becomes the body of one** (`rust_program`), and every function it
+declares without parameters is called at the end, because one that only defines `fn check()` would
+otherwise pass having run nothing. Nothing else is added. A `validate_token` helper used to be, which
+made a snippet calling it pass in a codebase with no such function.
+
+**A Rust snippet is compiled as edition 2024**, whatever its package says (`RUST_EDITION`). `rustc` alone
+means 2015, and `async fn`, `u8::try_from` and a let chain came back as `COMPILATION_ERROR`, which tells an
+agent that valid code is wrong. A `rustc` too old for the flag is `EvaluatorUnavailable`.
 
 **A TypeScript snippet cannot assume Node's type declarations.** A `node:assert` import runs under
 deno and is TS2591 under `tsc`, which has no Node type package, so the same snippet passes on one

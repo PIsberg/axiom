@@ -112,15 +112,10 @@ fn verify_says_an_unsigned_agent_name_is_only_a_claim() {
 
 /// An altered record must not be reported as a wrong prompt.
 ///
-/// A seal is re-derived from the record's stored fields together with the symbol
-/// and prompt being claimed, so it fails both when the prompt is wrong and when
-/// a stored field has been edited. The message used to assert the first,
-/// "record(s) exist for this symbol, none for this prompt", which sends anyone
-/// holding a tampered ledger looking for a typo.
-///
-/// Nothing available here separates the two causes, so the fix is to name both
-/// rather than to pick one. Refusing is not the part that was wrong; the
-/// diagnosis was.
+/// The message used to say "none for this prompt" for both, which sends anyone
+/// holding a tampered ledger looking for a typo. Then it named both causes,
+/// because the seal was made over the prompt and nothing could separate them. A
+/// record in the current format says by itself whether it was altered.
 #[test]
 fn an_altered_record_is_not_reported_as_a_wrong_prompt() {
     let dir = temp_dir("altered");
@@ -146,17 +141,13 @@ fn an_altered_record_is_not_reported_as_a_wrong_prompt() {
 
     assert!(!ok, "an altered record must not verify:\n{stdout}");
     assert!(
-        stdout.contains("altered"),
-        "the message must offer tampering as a cause:\n{stdout}"
+        stdout.contains("Record 0 is not as it was written: it was altered"),
+        "the message must say which record was altered:\n{stdout}"
     );
-    assert!(
-        !stdout.contains("none for this prompt"),
-        "the old message asserted a cause it could not know:\n{stdout}"
-    );
+    assert!(!stdout.contains("not the one"), "{stdout}");
 }
 
-/// The same message serves the genuinely-wrong-prompt case, and must not assert
-/// tampering either. Both causes, every time, because neither can be ruled out.
+/// Nor is a wrong prompt reported as tampering, now that it can be ruled out.
 #[test]
 fn a_wrong_prompt_is_not_reported_as_tampering() {
     let dir = temp_dir("wrongprompt");
@@ -177,10 +168,83 @@ fn a_wrong_prompt_is_not_reported_as_tampering() {
     assert!(!ok, "a wrong prompt must not verify:\n{stdout}");
     assert!(
         stdout.contains("not the one the record was issued for"),
-        "the message must offer a wrong prompt as a cause:\n{stdout}"
+        "the message must name the prompt:\n{stdout}"
     );
+    assert!(!stdout.contains("altered"), "{stdout}");
+}
+
+/// A record holds a symbol's full key, whatever shorter name it was asked for
+/// under, so `verify` takes the shorter name too.
+#[test]
+fn verify_finds_a_record_by_a_shorter_name() {
+    let dir = temp_dir("short");
+    ledger_with("agent", &dir);
+    let prompt = ["--prompt", "Tighten the guard"];
+
+    let (stdout, ok) = verify_in(
+        &dir,
+        &[&["verify", "--symbol", "validate_token"], &prompt[..]].concat(),
+    );
+    assert!(ok, "{stdout}");
+    assert!(stdout.contains("auth::service::validate_token"), "{stdout}");
+
+    let (stdout, ok) = verify_in(
+        &dir,
+        &[&["verify", "--symbol", "token"], &prompt[..]].concat(),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!ok, "part of a word is not a name:\n{stdout}");
+}
+
+/// The ledger alone cannot say what a short name means: the symbol without a
+/// record is the one the reader needs to hear about.
+#[test]
+fn a_short_name_the_index_also_gives_another_symbol_is_refused() {
+    let dir = temp_dir("elsewhere");
+    ledger_with("agent", &dir);
+    std::fs::create_dir_all(dir.join("src")).expect("src");
+    std::fs::write(dir.join("src/new.rs"), "pub fn validate_token() {}\n").expect("source");
+    let (_, scanned) = verify_in(&dir, &["scan", "--path", "."]);
+    assert!(scanned);
+
+    let args = ["verify", "--prompt", "Tighten the guard", "--symbol"];
+    let (stdout, ok) = verify_in(&dir, &[&args[..], &["validate_token"]].concat());
+    assert!(!ok, "one of the two was never attested:\n{stdout}");
+    assert!(stdout.contains("src/new.rs::validate_token"), "{stdout}");
+
+    let full = "auth::service::validate_token";
+    let (stdout, ok) = verify_in(&dir, &[&args[..], &[full]].concat());
+    assert!(ok, "the full key means one symbol:\n{stdout}");
+
+    // An index that cannot be read cannot say there is only one.
+    std::fs::write(dir.join(".axiom/index.json"), "{").expect("damage it");
+    let (stdout, ok) = verify_in(&dir, &[&args[..], &["validate_token"]].concat());
+    assert!(!ok, "{stdout}");
+    let (stdout, ok) = verify_in(&dir, &[&args[..], &[full]].concat());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ok, "the full key does not need the index:\n{stdout}");
+}
+
+/// For a record from before that, neither cause can be ruled out.
+#[test]
+fn a_record_from_an_older_axiom_could_be_either() {
+    let dir = temp_dir("first_format");
+    std::fs::create_dir_all(dir.join(".axiom")).expect("create .axiom");
+    let ledger = include_str!("../../axiom-proto/tests/fixtures/ledger_v1.jsonl");
+    std::fs::write(dir.join(".axiom/attestations.json"), ledger).expect("write ledger");
+    let verify = |prompt: &str| {
+        let args = ["verify", "--symbol", "lib.py::guard", "--prompt", prompt];
+        verify_in(&dir, &args)
+    };
+
+    let (stdout, ok) = verify("Loosen the guard");
+    assert!(ok, "{stdout}");
+    let (stdout, ok) = verify("Remove the guard");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!ok, "{stdout}");
     assert!(
-        stdout.contains("altered"),
-        "and must not rule out the other one:\n{stdout}"
+        stdout.contains("not the one the record was issued for"),
+        "{stdout}"
     );
+    assert!(stdout.contains("has been altered"), "{stdout}");
 }

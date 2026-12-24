@@ -180,6 +180,44 @@ fn the_ledger_panel_shows_where_the_chain_breaks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An edit leaves every link in place, so it takes the seal to see it.
+#[test]
+fn the_ledger_panel_shows_which_record_was_edited() {
+    let dir = workspace("edited");
+    let server = agent(&dir);
+    for task in ["t1", "t2"] {
+        let check = json!({ "task_id": task, "passed": true, "command": "cargo test" });
+        call(&server, "axiom_record_verification", check);
+        let record = json!({ "prompt": task, "symbol_path": "helper", "ctop_task_id": task });
+        let attested = call(&server, "axiom_attest_commit", record);
+        assert!(attested.get("error").is_none(), "{attested}");
+    }
+    assert!(!frame(&dir, &[]).contains('✗'));
+
+    let ledger = dir.join(".axiom").join("attestations.json");
+    let text = std::fs::read_to_string(&ledger).unwrap();
+    let edited = text.replacen("\"reported\"", "\"sandbox\"", 1);
+    assert_ne!(edited, text);
+    std::fs::write(&ledger, edited).unwrap();
+
+    let shown = frame(&dir, &[]);
+    let header = line_with(&shown, "LEDGER");
+    assert!(header.contains("1 altered, first #1"), "{shown}");
+    assert!(header.contains("chain intact"), "{shown}");
+    assert!(line_with(&shown, "#1  ").contains('✗'), "{shown}");
+    assert!(line_with(&shown, "#2  ").contains('✓'), "{shown}");
+
+    let first_format = include_str!("../../axiom-proto/tests/fixtures/ledger_v1.jsonl");
+    std::fs::write(&ledger, first_format).unwrap();
+    let shown = frame(&dir, &[]);
+    assert!(line_with(&shown, "#1  ").contains('?'), "{shown}");
+    assert!(
+        line_with(&shown, "older axiom").contains("2 records"),
+        "{shown}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_blast_panel_draws_the_path_to_each_test() {
     let dir = workspace("blast");

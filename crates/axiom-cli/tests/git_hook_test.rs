@@ -300,3 +300,124 @@ fn test_git_hook_verify_trusted_key_validation() {
         stderr
     );
 }
+
+/// The hook compared the key a record names with the one it was given, and said
+/// that it had verified the signatures. The key is public, so anybody can name it.
+#[test]
+fn a_record_that_only_names_the_trusted_key_is_refused() {
+    let dir = TempDir::new("forged_signer");
+    let ledger = dir.path().join(".axiom/attestations.json");
+    std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    let (key, public) = axiom_proto::signing::generate_keypair();
+    let record = |previous: &str, detail: &str| {
+        ProvenanceAttestation::generate(axiom_proto::NewAttestation {
+            parent_merkle_root: "root_0",
+            commit_merkle_root: "root_1",
+            agent_identity: "agent",
+            prompt: "prompt",
+            symbol_path: "auth::validate",
+            ctop_task_id: "task",
+            verified_by: "reported",
+            verification_detail: detail,
+            previous_seal: previous,
+        })
+    };
+    let signed = |previous: &str| {
+        let mut record = record(previous, "cargo test");
+        record.sign_with("auth::validate", "prompt", &key).unwrap();
+        record
+    };
+    let hook = |records: &[ProvenanceAttestation], public: &str| {
+        std::fs::write(&ledger, serde_json::to_string(records).unwrap()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .current_dir(dir.path())
+            .args(["git-hook", "--verify", "--trusted-key", public])
+            .output()
+            .expect("run git-hook");
+        let text = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    };
+
+    let genuine = signed("");
+    let (ok, said) = hook(std::slice::from_ref(&genuine), &public);
+    assert!(ok && said.contains("signatures of 1 record"), "{said}");
+
+    let mut forged = record("", "a check nobody ran");
+    forged.public_key = public.clone();
+    forged.signature = genuine.signature.clone();
+    let mut edited = genuine.clone();
+    edited.verified_by = "sandbox".into();
+    // An edited record passed off as one that cannot be checked.
+    let mut older = edited.clone();
+    older.seal = older.seal.replace("_v2_", "_");
+    for records in [
+        vec![forged],
+        vec![edited],
+        vec![older.clone()],
+        vec![genuine.clone(), {
+            older.previous_seal = genuine.seal.clone();
+            older
+        }],
+    ] {
+        let (ok, said) = hook(&records, &public);
+        assert!(!ok, "{records:?}\n{said}");
+    }
+}
+
+/// What nobody checked is not passed on as checked.
+#[test]
+fn a_record_that_was_not_checked_is_not_exported_or_let_through_a_strict_gate() {
+    let dir = TempDir::new("old_ledger");
+    let ledger = dir.path().join(".axiom/attestations.json");
+    std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    let old = include_str!("../../axiom-proto/tests/fixtures/ledger_v1.jsonl");
+    let last: ProvenanceAttestation = serde_json::from_str(old.lines().last().unwrap()).unwrap();
+    let new = ProvenanceAttestation::generate(axiom_proto::NewAttestation {
+        parent_merkle_root: "root_0",
+        commit_merkle_root: "root_1",
+        agent_identity: "agent",
+        prompt: "prompt",
+        symbol_path: "auth::validate",
+        ctop_task_id: "task",
+        verified_by: "reported",
+        verification_detail: "cargo test",
+        previous_seal: &last.seal,
+    });
+    let line = serde_json::to_string(&new).unwrap();
+    std::fs::write(&ledger, format!("{old}{line}\n")).unwrap();
+    let hook = |strict: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .current_dir(dir.path())
+            .args(["git-hook", "--verify", "--slsa", "slsa.json"])
+            .args(strict)
+            .output()
+            .expect("run git-hook");
+        let text = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    };
+
+    // The key is the one the last old record names.
+    for gate in [&["--strict"][..], &["--trusted-key", &last.public_key]] {
+        let (ok, said) = hook(gate);
+        assert!(
+            !ok && said.contains("2 record(s) cannot be checked"),
+            "{said}"
+        );
+        assert!(!dir.path().join("slsa.json").exists());
+    }
+
+    let (ok, said) = hook(&[]);
+    assert!(ok, "{said}");
+    assert!(said.contains("Verified 1 cryptographic"), "{said}");
+    assert!(said.contains("Not checked: 2"), "{said}");
+    let exported = std::fs::read_to_string(dir.path().join("slsa.json")).unwrap();
+    let exported: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    assert_eq!(exported.as_array().unwrap().len(), 1);
+    assert_eq!(exported[0]["subject"][0]["name"], "auth::validate");
+}

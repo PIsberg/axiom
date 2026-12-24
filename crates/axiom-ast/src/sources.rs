@@ -1,0 +1,176 @@
+//! Which files of a tree are its source.
+
+use crate::AstIndex;
+use crate::drift::{real_path, stays_below_root, without_prefix};
+use ignore::WalkState;
+use rayon::prelude::*;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// One file a scan reads.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourceFile {
+    /// Its path below the root, with forward slashes: what symbol keys start with.
+    pub key: String,
+    pub path: PathBuf,
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// What a scan finds in a tree.
+#[derive(Debug, Clone, Default)]
+pub struct Listing {
+    /// Sorted by key.
+    pub files: Vec<SourceFile>,
+    /// The links that lead out of the tree, which are not followed.
+    pub links_out: Vec<String>,
+}
+
+/// Where the file `key` names is, if that is in the tree at `root`. A key can
+/// climb out of it, and so can a link on the way. Both can come with a clone, and
+/// what is read here is handed to whoever asks.
+pub(crate) fn inside(root: &Path, key: &str) -> Option<PathBuf> {
+    let path = root.join(key);
+    (stays_below_root(key) && resolves_inside(root, &path)).then_some(path)
+}
+
+fn resolves_inside(root: &Path, path: &Path) -> bool {
+    // A file that somebody is putting a new one in the place of has no path for a
+    // moment. Windows then answers with one outside the tree, so for a file that
+    // is no link the question is where its directory is.
+    let asked = match path.parent() {
+        Some(directory) if !path.is_symlink() => directory,
+        _ => path,
+    };
+    match asked.canonicalize() {
+        Ok(real) => without_prefix(real).starts_with(root),
+        // It is not there, or it is on a drive that cannot say where it leads,
+        // as some RAM disks cannot. No link on the way is enough to know.
+        Err(_) => path
+            .ancestors()
+            .take_while(|part| *part != root)
+            .all(|part| !part.is_symlink()),
+    }
+}
+
+/// The files of the tree at `root` that go by these keys, sorted. For what an
+/// indexer other than the parsers here has read, which can be in any language.
+pub(crate) fn files_named<'a>(
+    root: &Path,
+    keys: impl ParallelIterator<Item = &'a String>,
+) -> Vec<SourceFile> {
+    let mut files: Vec<SourceFile> = keys
+        .filter_map(|key| {
+            let path = inside(root, key)?;
+            let meta = std::fs::metadata(&path).ok()?;
+            meta.is_file().then(|| SourceFile {
+                key: key.clone(),
+                path,
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            })
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Every source file under `root`. The one walk there is: a scan,
+/// the fingerprint `axiom watch` polls and the check for a stale index have to
+/// mean the same files.
+///
+/// `SKIP_DIRS`, hidden directories and whatever the project's own `.gitignore`
+/// and `.ignore` files name are left out, with `.ignore` deciding where the two
+/// disagree. They hold when the tree is not a git checkout too, so that a copy
+/// of it has the same index. The user's global git excludes are not read: they
+/// are not part of the tree, and would make its index depend on the machine.
+///
+/// A link is followed to somewhere else in the tree and not out of it.
+pub fn source_files(root: &Path) -> std::io::Result<Listing> {
+    // Asked first, because a walk of nothing finds nothing and says so as if it
+    // had looked.
+    if !std::fs::metadata(root)?.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            format!("{} is not a directory", root.display()),
+        ));
+    }
+
+    let links_out = Arc::new(Mutex::new(Vec::new()));
+    let leads_out = {
+        let (links_out, root, real_root) = (links_out.clone(), root.to_path_buf(), real_path(root));
+        move |entry: &ignore::DirEntry| {
+            let out = entry.path_is_symlink() && !resolves_inside(&real_root, entry.path());
+            if out && (is_source(entry.path()) || entry.path().is_dir()) {
+                let key = AstIndex::key_under_root(&root, entry.path());
+                links_out.lock().unwrap().push(key);
+            }
+            out
+        }
+    };
+    let walk = ignore::WalkBuilder::new(root)
+        .standard_filters(false)
+        .parents(true)
+        .ignore(true)
+        .git_ignore(true)
+        .git_exclude(true)
+        .require_git(false)
+        .follow_links(true)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            let skipped = entry.file_type().is_some_and(|kind| kind.is_dir())
+                && (name.starts_with('.') || AstIndex::SKIP_DIRS.contains(&name.as_ref()));
+            !skipped && !leads_out(entry)
+        })
+        .build_parallel();
+
+    let files = Mutex::new(Vec::new());
+    let failed = Mutex::new(None);
+    walk.run(|| {
+        Box::new(|entry| {
+            match entry {
+                Ok(entry) => files.lock().unwrap().extend(source_file(root, &entry)),
+                Err(e) => match e.io_error().map(std::io::Error::kind) {
+                    // A link that leads back up or nowhere, or a file that was
+                    // gone by the time it was looked at.
+                    None | Some(std::io::ErrorKind::NotFound) => {}
+                    Some(_) => {
+                        *failed.lock().unwrap() = e.into_io_error();
+                        return WalkState::Quit;
+                    }
+                },
+            }
+            WalkState::Continue
+        })
+    });
+    if let Some(e) = failed.into_inner().unwrap() {
+        return Err(e);
+    }
+    let mut files = files.into_inner().unwrap();
+    files.sort();
+    let mut links_out = std::mem::take(&mut *links_out.lock().unwrap());
+    links_out.sort();
+    Ok(Listing { files, links_out })
+}
+
+fn is_source(path: &Path) -> bool {
+    let ext = path.extension().and_then(|ext| ext.to_str());
+    ext.is_some_and(|ext| AstIndex::SOURCE_EXTS.contains(&ext))
+}
+
+fn source_file(root: &Path, entry: &ignore::DirEntry) -> Option<SourceFile> {
+    let path = entry.path();
+    if !is_source(path) || !entry.file_type()?.is_file() {
+        return None;
+    }
+    let meta = entry.metadata().ok()?;
+    Some(SourceFile {
+        key: AstIndex::key_under_root(root, path),
+        path: path.to_path_buf(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}

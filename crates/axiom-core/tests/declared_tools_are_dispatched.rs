@@ -131,7 +131,12 @@ async fn every_argument_the_schema_advertises_is_one_the_dispatch_reads() {
     let schema_end = source
         .find("\"tools/call\" =>")
         .expect("the dispatch arm follows the schema block");
-    let dispatch = format!("{}{}", &source[..schema_start], &source[schema_end..]);
+    let dispatch = format!(
+        "{}{}{}",
+        &source[..schema_start],
+        &source[schema_end..],
+        include_str!("../src/source_write.rs")
+    );
 
     for tool in tools {
         let name = tool["name"].as_str().expect("named");

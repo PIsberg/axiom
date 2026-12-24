@@ -23,6 +23,8 @@ Before making edits, look up symbol dependencies, exact signatures, and hashes:
 }
 ```
 
+Answers follow edits, so there is no need to scan again after one. If any answer has an `index_stale` field, it is from before the files it names changed: do not rely on it for those.
+
 ### 2. Compute Predictive Blast Radius
 Determine which test suites are impacted by changes to the symbol:
 ```json
@@ -34,7 +36,7 @@ Determine which test suites are impacted by changes to the symbol:
   }
 }
 ```
-Use `impacted_tests` to run only affected tests rather than full project suites.
+Run `impacted_tests` while you work instead of the full suite, and the full suite once before the change is finished: a test it does not name can still fail.
 
 ### 3. Evaluate Hypotheses in Sandbox
 Run rapid validation snippets across Java, Rust, Python, Go, TypeScript/JavaScript, Kotlin, and Scala:
@@ -58,6 +60,8 @@ Execute project test runners (e.g. Maven, Gradle, Cargo, Pytest) for impacted te
   }
 }
 ```
+
+`NO_TESTS_RAN` means the filter matched nothing: fix it before going on. Pass the `task_id` that comes back to the next step.
 
 ### 5. Attest Verified Changes
 Record tamper-evident Ed25519-signed provenance in the ledger:

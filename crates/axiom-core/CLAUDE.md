@@ -1,6 +1,6 @@
 # axiom-core
 
-The MCP server. `src/mcp.rs` (1,973 lines) declares and dispatches every surface the agent sees:
+The MCP server. `src/mcp.rs` (2,408 lines) declares and dispatches every surface the agent sees:
 8 tools, 3 prompts, 3 resources. The CLI is not a separate code path; every subcommand constructs
 an `AxiomMcpServer` and calls these same functions, so a bug reproduced through
 `axiom blast-radius` is the bug an agent sees through `axiom_get_blast_radius`.
@@ -25,6 +25,14 @@ prompt argument marked required is refused when absent rather than rendered as a
 That last one is the tool-schema bug in the prompt surface: a prompt reading a missing required
 argument as `""` hands an agent an instruction to refactor a symbol with no name.
 
+## One resolver turns a name into a symbol
+
+`resolve.rs` holds `resolve_symbol`, and every tool, resource and prompt goes through it. There were
+four copies, and they split a CAS reference at the first `#`, which is inside every SCIP method key.
+Its three refusals (`Unknown`, `Ambiguous`, `Stale`) carry what the caller needs to ask again; a new
+surface that takes a symbol calls it rather than `ast_index.get_symbol`, which answers `None` for an
+ambiguous name and a missing one alike. `tests/scip_symbols_are_reachable.rs` pins it.
+
 ## Index discovery walks up from the current directory
 
 `find_index_file` climbs parent directories looking for `.axiom/index.json`. The MCP server
@@ -45,6 +53,44 @@ through `find_axiom_dir`.
 not fold an ancestor index into it. `tests/server_writes_where_it_reads.rs` and
 `axiom-cli/tests/scan_is_anchored.rs` pin both halves.
 
+## A damaged file is refused, not read as an empty one
+
+`read_log` is the one reader for the ledger and the op log: missing or blank is empty, content that
+yields no record is an error. `with_index` still builds a server over a damaged index or op log,
+because `axiom scan` builds one, and `catch_up` makes every tool, resource and prompt answer
+with the file's name until it is repaired. `append_record` closes off a torn last line before writing,
+or the next record becomes the end of it. Patch memory is advisory: a damaged `fix_cache.json` does
+not stop an attestation, which carries `fix_not_recorded` instead.
+
+There is one op log, `crdt_ops.json`. A binary copy beside it was preferred on read and written with
+its errors dropped, so whenever it fell behind, operations other agents had recorded were missing.
+A `crdt_ops.bin` in an old workspace is a leftover and is ignored.
+`tests/damaged_files_are_not_empty_ones.rs` pins each case.
+
+## Every request catches up with the code first
+
+`catch_up` in `src/fresh.rs` runs before each tool, resource and prompt, and before each CLI command
+that reads the index itself. It reloads an index another process wrote, replays an op log that grew,
+and scans again when a source file changed. The index used to be a snapshot of the last scan, so a
+server went on answering with a function that had been deleted, with nothing to show for it (#105).
+
+- **It does not write the index.** The file may be under version control, and asking a question is not
+  a reason to change it. Mutations and `axiom scan` write it.
+- **An answer it could not bring up to date says so**, in `index_stale` with a reason and the changed
+  files: a tree a SCIP indexer read (a scan would replace what the compiler resolved), one that cannot
+  be read, `AXIOM_AUTO_REFRESH=off`, or an index from before the files it was made from were recorded.
+- **A symbol that is gone is not one nobody had heard of.** `gone` remembers when each symbol left the
+  index, so a test run from before that does not attest it.
+- **Staged changes come off before a scan and go back on after**, or a rollback would restore the text
+  from before the edit.
+
+A new surface that reads the graph goes through `catch_up`; in the CLI that is `index_now`.
+`tests/answers_follow_the_code.rs` pins each of these.
+
+A test that puts symbols in memory, or saves a mutation, needs a workspace of its own, as in
+`tests/mcp_test.rs`. `with_index(None)` is the `.axiom` of the crate's directory, and a server reads what
+another test saves there.
+
 ## Seeding is asked for, not automatic
 
 `AxiomMcpServer::new` once inserted two fixture symbols whenever the index was empty, which made a
@@ -60,16 +106,30 @@ which is exactly when telling a real index from an empty one matters, but do not
 hit. To check the index directly, run `axiom scan` and read the symbol count it prints, or look
 for `.axiom/index.json` above the working directory.
 
+## An index-only mutation is one path, and it is exact
+
+`record_mutation` serves both a plain mutation and `commit_staged`: replay the op log, append, change
+the node, save the one symbol, and answer `INDEX_NOT_SAVED` with an `error` when the last step fails.
+The two used to be copies that printed that failure to stderr and answered `APPLIED`. The symbol goes
+through `subject` first, because a short name used to add a second symbol beside the real one.
+`StagedMutation` keeps the whole node, since restoring a signature through `index_node_at` gave the
+symbol a hash it never had, and `AstIndex::set_content` changes content without passing a one-based
+`source_range` back as a zero-based one. `tests/mutations_are_exact.rs` pins each.
+
 ## A source write merges or refuses; it never writes what it was sent
 
 `axiom_apply_mutation` changed only the index and the op log until `write_source`, so two agents
 on one symbol had nothing to merge: the second overwrote the first in the index and the code saw
-neither. `write_symbol_source` now takes the caller's `base_content` (the `source_text` a query
-returned) and its `content`, finds the symbol in the file as it reads now through
-`AstIndex::locate_source`, and runs `merge_statements_3way(base, current, content)`. A clean
+neither. `write_source` in `src/source_write.rs` now takes the caller's `base_content` (the `source_text`
+a query returned) and its `content`, finds the symbol in the file as it reads now through
+`AstIndex::source_extent`, and runs `merge_statements_3way(base, current, content)`. A clean
 merge is written; a conflict is returned with `current_content` and the file untouched.
 
-Three things hold it together, and each has a test that goes red without it:
+`edit` makes it add a symbol or delete one, which agents did in an editor before, past the merge and
+the lock (#106). A deletion merges nothing: whatever changed there is in the lines that go, so its base has
+to be all of the current text, attributes included.
+
+Four things hold it together, and each has a test that goes red without it:
 
 - **The workspace lock** (`.axiom/source_writes.lock`), held from the read through the op-log
   append. Without it, `edited` in `concurrent_agents_check.py` lost 4 or 5 of 8 edits in every
@@ -80,14 +140,18 @@ Three things hold it together, and each has a test that goes red without it:
   fails three of the tests in `tests/mutation_writes_source.rs`; the merge's own cases are in
   `axiom-crdt/tests/merge_refuses_what_it_cannot_order.rs`.
 
+- **The rest of the file stays what it was.** `AstIndex::replace_lines` reads the result with the parser
+  before it is written, and refuses it when the code around the new lines reads differently, their
+  brackets do not close each other, a symbol outside them is gone, or one is declared twice.
+
 Every outcome, a refusal included, is appended to `.axiom/source_writes.jsonl` under the same
 lock, with the caller's `agent_identity` run through `agent_identity_of`: it is caller-set and
 `axiom dashboard` prints it, so the control-character rule below applies. A refusal changes no
 file, index or op log, so without this log a collision is seen by one agent and nobody else.
 
 The op log is replayed before the write's operation is stamped, so its Lamport time is later than
-every recorded one and last-writer-wins agrees with the file. Other symbols' positions in a
-written file are left stale in the index; nothing that writes relies on them.
+every recorded one and last-writer-wins agrees with the file. The saved index keeps the old positions
+of the other symbols in a written file; `catch_up` reads that file again before the next answer.
 
 ## A caller-supplied field that is printed is an injection surface
 
@@ -109,6 +173,25 @@ own evaluator ran it) and `reported` (an agent says it ran something). The comma
 confined environment `run_with_timeout` gives every evaluation, so it cannot read the signing key,
 and is killed as a whole process tree past `AXIOM_TEST_TIMEOUT_SECS` (default 600, separate from
 the evaluator's).
+
+## A check vouches for what it ran, and for nothing else
+
+`tests/a_check_vouches_for_what_it_ran.rs` holds the ways a record was once issued on a check that did
+not support it. Four rules came out of them:
+
+- **A zero exit is not a test run.** `axiom_vmm::test_count` reads the runner's own summary; zero is
+  `NO_TESTS_RAN` and records nothing, and unrecognised output is an unknown count, never zero.
+- **An id stands for one outcome.** Generated ids come from `next_task_id`; a rerun under a chosen id
+  replaces the old outcome with one that did not pass before it starts, and only a pass replaces that;
+  `axiom_record_verification` refuses an id axiom ran itself.
+- **A check that named a symbol attests that symbol** (`check_covers`), and a test run only while the
+  symbol's source is what it was when the run started. That is compared per symbol, so another agent's
+  edit elsewhere in the file does not void it, and with the attributes above the declaration, where a
+  `#[cfg]` or `#[ignore]` goes (`AstIndex::source_extent`). Where the run held no text to compare, an edit to the file since it
+  started is enough, and for a symbol with no file the record says nothing was compared. The record
+  holds the resolved key, never the caller's short name.
+- **What a caller sends is one line in a record.** `required_line` refuses control characters in names
+  and ids; `on_one_line` escapes them in a command, since a command of several lines is valid.
 
 ## The docs go stale silently, and tests stop the parts that can be checked
 

@@ -135,3 +135,119 @@ fn a_body_that_never_closes_is_refused() {
     let err = located("lib.rs", scanned, "target", now).unwrap_err();
     assert!(err.contains("where"), "{err}");
 }
+
+/// What is written above a declaration is everything since the last line that
+/// belongs to something else, and an attribute on that something is not it.
+#[test]
+fn what_is_written_above_a_symbol_ends_at_the_item_before_it() {
+    let above = |name: &str, src: &str| -> String {
+        let dir = TempDir::new("above");
+        std::fs::write(dir.path().join(name), src).expect("write the fixture");
+        let index = AstIndex::new();
+        index.scan_directory(dir.path()).expect("scan");
+        let at = index.source_extent("target", src).expect("located");
+        src.lines().collect::<Vec<_>>()[at.above..at.start].join("\n")
+    };
+    let cases = [
+        (
+            "a.rs",
+            "#[inline] fn before() {\n    1;\n}\n",
+            "/// Doc.\n#[cfg(\n    any(unix, windows)\n)]\n\n// Why.\n#[inline]",
+            "fn target() {}\n",
+        ),
+        ("b.rs", "mod m;\n", "", "fn target() {}\n"),
+        (
+            "c.py",
+            "x = [\n    1,\n]\n",
+            "\n@cache\n@retry(\n    times=3,\n)\n# Why.",
+            "def target():\n    return 1\n",
+        ),
+        (
+            "d.ts",
+            "@Wired() before: Thing;\n",
+            "/** Doc. */",
+            "export function target() {\n}\n",
+        ),
+        (
+            "f.c",
+            "int before;\n",
+            "#if 0\n",
+            "int target() {\n    return 1;\n}\n",
+        ),
+        ("g.rs", "mod m;\n", "# [cfg(any())]\n", "fn target() {}\n"),
+        (
+            "e.cpp",
+            "int before;\n",
+            "template <typename T>\n[[nodiscard]]",
+            "int target() {\n    return 1;\n}\n",
+        ),
+    ];
+    for (name, before, expected, declaration) in cases {
+        let gap = if expected.is_empty() { "" } else { "\n" };
+        let src = format!("{before}{expected}{gap}{declaration}");
+        assert_eq!(above(name, &src), expected, "{name}");
+    }
+}
+
+/// The braces of a destructured parameter are not the body.
+#[test]
+fn an_arrow_function_keeps_the_body_below_its_parameters() {
+    let src = "export const target = ({ a, b }) =>\n  a +\n  b;\n\nexport const after = 1;\n";
+    let got = located("a.ts", src, "target", src).unwrap();
+    assert_eq!(got, "export const target = ({ a, b }) =>\n  a +\n  b;");
+}
+
+/// What is edited or deleted together with a symbol: its attributes and the
+/// comments that are about it, and nothing that belongs to the file or to the
+/// item before.
+#[test]
+fn a_symbol_leads_with_its_own_attributes_and_comments() {
+    let cases = [
+        (
+            "a.rs",
+            "fn before() {} // done\n\n// ---- section ----\n\n",
+            "/// Doc.\n#[inline]\n",
+            "fn target() {}\n",
+        ),
+        ("b.rs", "//! The file.\n", "/// Doc.\n", "fn target() {}\n"),
+        (
+            "c.rs",
+            "// A note.\n\n",
+            "/// Doc.\n\n#[inline]\n\n",
+            "fn target() {}\n",
+        ),
+        ("d.rs", "fn before() {}\n", "", "fn target() {}\n"),
+        (
+            "e.py",
+            "#!/usr/bin/env python\n",
+            "# About it.\n@cache\n",
+            "def target():\n    pass\n",
+        ),
+        (
+            "f.c",
+            "#ifdef X\nvoid before(void) {\n}\n#endif\n",
+            "/* Two\n\n   paragraphs. */\n",
+            "void target(void) {\n}\n",
+        ),
+        (
+            "G.java",
+            "class G {\n    int x;\n\n",
+            "    /**\n     * Doc.\n     */\n    @Override\n",
+            "    public int target() {\n        return 1;\n    }\n",
+        ),
+    ];
+    for (name, before, own, declaration) in cases {
+        let text = format!("{before}{own}{declaration}");
+        let dir = TempDir::new("leading");
+        std::fs::write(dir.path().join(name), &text).expect("write the fixture");
+        let index = AstIndex::new();
+        index.scan_directory(dir.path()).expect("scan");
+        let at = index.source_extent("target", &text).expect("located");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[at.leading..at.start].join("\n"),
+            own.strip_suffix('\n').unwrap_or_default(),
+            "{name}"
+        );
+    }
+}

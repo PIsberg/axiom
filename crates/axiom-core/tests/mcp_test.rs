@@ -1,6 +1,42 @@
 use axiom_core::{AxiomMcpServer, mcp::JsonRpcRequest, mcp::JsonRpcResponse};
 use serde_json::{Value, json};
 
+/// A server with a workspace of its own, removed with it.
+///
+/// `with_index(None)` uses the `.axiom` of the directory the tests run in. A
+/// running server reads an index that somebody saves there, so a mutation made
+/// by one test took the place of what another had put in memory: 273 of 400
+/// runs on Linux, and never on Windows.
+struct Workspace {
+    server: AxiomMcpServer,
+    dir: std::path::PathBuf,
+}
+
+impl Workspace {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("axiom-mcp-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".axiom")).expect("create the workspace");
+        let server = AxiomMcpServer::with_index(Some(&dir.join(".axiom/index.json")))
+            .expect("Failed to create MCP server");
+        Self { server, dir }
+    }
+}
+
+impl std::ops::Deref for Workspace {
+    type Target = AxiomMcpServer;
+
+    fn deref(&self) -> &AxiomMcpServer {
+        &self.server
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 fn extract_tool_result(resp: &JsonRpcResponse) -> Value {
     let res = resp
         .result
@@ -14,11 +50,7 @@ fn extract_tool_result(resp: &JsonRpcResponse) -> Value {
 
 #[tokio::test]
 async fn test_mcp_initialize() {
-    // Explicitly no ambient index: new() searches upwards from the working
-    // directory, so a test using it asserts something about the machine it runs
-    // on. This one passed locally only because a scan had left an index above
-    // the repository, and failed on a clean checkout in CI.
-    let server = AxiomMcpServer::with_index(None).expect("Failed to create MCP server");
+    let server = Workspace::new("initialize");
     let req = JsonRpcRequest {
         jsonrpc: "2.0".into(),
         id: Some(json!(1)),
@@ -49,20 +81,17 @@ async fn test_mcp_initialize() {
             "the instructions must name {tool}: {instructions:?}"
         );
     }
-    // And it must say the index is a snapshot, or an agent trusts a stale read.
+    // And how to tell an answer that is older than the code, or an agent trusts
+    // a stale read.
     assert!(
-        instructions.contains("snapshot") || instructions.contains("scan"),
-        "the instructions must say the index is a snapshot: {instructions:?}"
+        instructions.contains("index_stale"),
+        "the instructions must name the field that marks a stale answer: {instructions:?}"
     );
 }
 
 #[tokio::test]
 async fn test_mcp_tools_list() {
-    // Explicitly no ambient index: new() searches upwards from the working
-    // directory, so a test using it asserts something about the machine it runs
-    // on. This one passed locally only because a scan had left an index above
-    // the repository, and failed on a clean checkout in CI.
-    let server = AxiomMcpServer::with_index(None).expect("Failed to create MCP server");
+    let server = Workspace::new("tools");
     let req = JsonRpcRequest {
         jsonrpc: "2.0".into(),
         id: Some(json!(2)),
@@ -81,11 +110,7 @@ async fn test_mcp_tools_list() {
 
 #[tokio::test]
 async fn test_mcp_blast_radius_valid_and_invalid() {
-    // Explicitly no ambient index: new() searches upwards from the working
-    // directory, so a test using it asserts something about the machine it runs
-    // on. This one passed locally only because a scan had left an index above
-    // the repository, and failed on a clean checkout in CI.
-    let server = AxiomMcpServer::with_index(None).expect("Failed to create MCP server");
+    let server = Workspace::new("radius");
     server.seed_demo_workspace();
 
     // 1. Valid symbol
@@ -131,11 +156,7 @@ async fn test_mcp_blast_radius_valid_and_invalid() {
 
 #[tokio::test]
 async fn test_mcp_eval_syntax_error_and_assertion_failure() {
-    // Explicitly no ambient index: new() searches upwards from the working
-    // directory, so a test using it asserts something about the machine it runs
-    // on. This one passed locally only because a scan had left an index above
-    // the repository, and failed on a clean checkout in CI.
-    let server = AxiomMcpServer::with_index(None).expect("Failed to create MCP server");
+    let server = Workspace::new("eval");
 
     // 1. Invalid syntax with @@@ must return CompilationError
     let req_syntax_err = JsonRpcRequest {
@@ -198,11 +219,7 @@ async fn test_mcp_eval_syntax_error_and_assertion_failure() {
 
 #[tokio::test]
 async fn test_mcp_java_symbol_indexing() {
-    // Explicitly no ambient index: new() searches upwards from the working
-    // directory, so a test using it asserts something about the machine it runs
-    // on. This one passed locally only because a scan had left an index above
-    // the repository, and failed on a clean checkout in CI.
-    let server = AxiomMcpServer::with_index(None).expect("Failed to create MCP server");
+    let server = Workspace::new("java");
 
     // Simulate indexing a Java source file
     let java_code = r#"
@@ -255,7 +272,7 @@ public class ConcurrencyRunner {
 
 #[tokio::test]
 async fn test_mcp_mutation_search_and_attestation_loop() {
-    let server = AxiomMcpServer::with_index(None).expect("Failed to create MCP server");
+    let server = Workspace::new("loop");
 
     // 1. Search text via axiom_search_regex
     let req_search = JsonRpcRequest {

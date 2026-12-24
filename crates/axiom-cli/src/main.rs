@@ -1,12 +1,14 @@
 use anyhow::Result;
 use axiom_ast::SearchMode;
 use axiom_core::{AxiomMcpServer, mcp::JsonRpcRequest};
+use axiom_proto::RecordState;
 use clap::{Parser, Subcommand};
 
 mod dashboard;
 mod export;
 mod mutate;
-use std::io::{self, BufRead, Write};
+mod serve;
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -219,8 +221,31 @@ fn tool_payload(resp: &axiom_core::mcp::JsonRpcResponse) -> serde_json::Value {
         })
 }
 
+/// Say on stderr that an answer is older than the code, when it is.
+fn warn_if_stale(stale: Option<&serde_json::Value>) {
+    let Some(stale) = stale else { return };
+    eprintln!("Warning: {}", stale["reason"].as_str().unwrap_or_default());
+    for file in stale["changed_files"].as_array().into_iter().flatten() {
+        eprintln!("  {}", file.as_str().unwrap_or_default());
+    }
+}
+
+/// The server's index, in step with the code, for a command that reads it
+/// without going through a request.
+fn index_now(server: &AxiomMcpServer) -> &axiom_ast::AstIndex {
+    match server.catch_up() {
+        Ok(stale) => warn_if_stale(stale.as_ref()),
+        Err(damaged) => {
+            eprintln!("Error: {damaged}");
+            std::process::exit(2);
+        }
+    }
+    &server.ast_index
+}
+
 /// Report an error payload and stop, or hand back the payload.
 fn payload_or_exit(payload: serde_json::Value) -> serde_json::Value {
+    warn_if_stale(payload.get("index_stale"));
     if let Some(err) = payload.get("error").and_then(|e| e.as_str()) {
         eprintln!("Error: {err}");
         if let Some(candidates) = payload.get("candidates").and_then(|c| c.as_array()) {
@@ -238,7 +263,12 @@ fn payload_or_exit(payload: serde_json::Value) -> serde_json::Value {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let server = Arc::new(AxiomMcpServer::new()?);
+    let server = Arc::new(match cli.command {
+        // These read the index they are about to replace themselves. Loading it
+        // here as well was a third of what scanning a large tree again took.
+        Commands::Scan { .. } | Commands::Watch { .. } => AxiomMcpServer::with_index(None)?,
+        _ => AxiomMcpServer::new()?,
+    });
 
     match cli.command {
         Commands::Serve => {
@@ -247,44 +277,8 @@ async fn main() -> Result<()> {
                 "Axiom MCP Server running over stdio (JSON-RPC 2.0)... (Loaded {} symbols into Merkle CAS)",
                 total_syms
             );
-            let stdin = io::stdin();
-            let mut stdout = io::stdout();
-
-            for line in stdin.lock().lines() {
-                let line = line?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-
-                match serde_json::from_str::<JsonRpcRequest>(&line) {
-                    Ok(req) => {
-                        // A JSON-RPC message with no id is a notification, and a
-                        // notification draws no reply. Answering
-                        // `notifications/initialized` with an id:null error is a
-                        // protocol violation a strict client will reject.
-                        let is_notification = req.id.is_none();
-                        let resp = server.handle_request(req).await;
-                        if is_notification {
-                            continue;
-                        }
-                        let out = serde_json::to_string(&resp)?;
-                        writeln!(stdout, "{}", out)?;
-                        stdout.flush()?;
-                    }
-                    // A line that does not parse is a parse error, reported with
-                    // a null id, rather than dropped in silence: a client that
-                    // sent it and is waiting would otherwise wait for ever.
-                    Err(e) => {
-                        let out = serde_json::to_string(&serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": serde_json::Value::Null,
-                            "error": { "code": -32700, "message": format!("parse error: {e}") }
-                        }))?;
-                        writeln!(stdout, "{}", out)?;
-                        stdout.flush()?;
-                    }
-                }
-            }
+            server.warm_up();
+            serve::run(server).await?;
         }
 
         Commands::Eval { symbol, snippet } => {
@@ -331,14 +325,14 @@ async fn main() -> Result<()> {
                 }
             }
 
-            if let Some(fixes) = report["suggested_fixes"].as_array() {
-                if !fixes.is_empty() {
-                    println!();
-                    println!("  suggested fixes from patch memory ({}):", fixes.len());
-                    for fix in fixes {
-                        if let Some(p) = fix["patch_content"].as_str() {
-                            println!("    -> {}", p.trim());
-                        }
+            if let Some(fixes) = report["suggested_fixes"].as_array()
+                && !fixes.is_empty()
+            {
+                println!();
+                println!("  suggested fixes from patch memory ({}):", fixes.len());
+                for fix in fixes {
+                    if let Some(p) = fix["patch_content"].as_str() {
+                        println!("    -> {}", p.trim());
                     }
                 }
             }
@@ -366,10 +360,10 @@ async fn main() -> Result<()> {
             println!("{}", node["symbol_path"].as_str().unwrap_or("?"));
             println!("  kind       {}", node["kind"].as_str().unwrap_or("?"));
             println!("  hash       {}", node["hash"].as_str().unwrap_or("?"));
-            if let Some(sig) = node["signature"].as_str() {
-                if sig != node["symbol_path"].as_str().unwrap_or("") {
-                    println!("  signature  {sig}");
-                }
+            if let Some(sig) = node["signature"].as_str()
+                && sig != node["symbol_path"].as_str().unwrap_or("")
+            {
+                println!("  signature  {sig}");
             }
             let deps = node["dependencies"].as_array().cloned().unwrap_or_default();
             println!("  depends on {} symbol(s)", deps.len());
@@ -682,6 +676,8 @@ async fn main() -> Result<()> {
             // it there deliberately rather than relying on a server that seeds
             // itself behind every user's back.
             server.seed_demo_workspace();
+            // A snippet is compiled with nothing it did not bring.
+            let demo_source = "fn validate_token(token: &str) -> bool { token.len() > 10 }";
 
             println!(
                 "================================================================================"
@@ -765,7 +761,7 @@ async fn main() -> Result<()> {
                     "name": "axiom_eval_patch",
                     "arguments": {
                         "symbol_path": "auth::service::validate_token",
-                        "code_snippet": "assert!(validate_token(\"\")); // BUG: empty token"
+                        "code_snippet": format!("{demo_source}\nassert!(validate_token(\"\")); // BUG: empty token")
                     }
                 })),
             };
@@ -796,7 +792,7 @@ async fn main() -> Result<()> {
                     "name": "axiom_eval_patch",
                     "arguments": {
                         "symbol_path": "auth::service::validate_token",
-                        "code_snippet": "assert!(validate_token(\"secret_bearer_token_998\")); // FIXED"
+                        "code_snippet": format!("{demo_source}\nassert!(validate_token(\"secret_bearer_token_998\")); // FIXED")
                     }
                 })),
             };
@@ -1030,6 +1026,42 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
 
+            // A record holds the symbol's full key. Take the shorter name an
+            // agent would use for it, when it can only mean one symbol, whether
+            // that one has a record or is only in the index.
+            let symbol = if ledger.iter().any(|a| a.symbol_path == symbol) {
+                symbol
+            } else {
+                match server.catch_up() {
+                    Ok(stale) => warn_if_stale(stale.as_ref()),
+                    Err(damaged) => {
+                        println!("❌ CANNOT TELL what '{symbol}' names: {damaged}");
+                        println!("   The symbol's full key does not need the index.");
+                        std::process::exit(2);
+                    }
+                }
+                let indexed = server.ast_index.list_symbols();
+                let mut named: Vec<&str> = ledger
+                    .iter()
+                    .map(|a| a.symbol_path.as_str())
+                    .chain(indexed.iter().map(|node| node.symbol_path.as_str()))
+                    .filter(|key| axiom_ast::AstIndex::ends_in_name(key, &symbol))
+                    .collect();
+                named.sort();
+                named.dedup();
+                match named.as_slice() {
+                    [] => symbol,
+                    [one] => one.to_string(),
+                    several => {
+                        println!("❌ AMBIGUOUS: '{symbol}' could mean several symbols.");
+                        for key in several {
+                            println!("   {key}");
+                        }
+                        std::process::exit(1);
+                    }
+                }
+            };
+
             // Resolve the anchor before choosing a record, because which
             // record counts depends on it.
             let expected = trusted_key.as_ref().map(|k| {
@@ -1055,51 +1087,57 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
 
-                // Two different things land here and this used to name only one
-                // of them. A seal is re-derived from the record's stored fields
-                // together with the symbol and prompt being claimed, so it fails
-                // both when the prompt is not the one the record was issued for
-                // and when a stored field has been edited since. Reporting
-                // "none for this prompt" asserted the first, and sent anyone
-                // holding an altered record looking for a typo.
-                //
-                // Nothing here can separate the two. The prompt is not stored,
-                // only a digest over it and everything else, so there is no
-                // prompt-independent copy of the record to compare against.
-                // Saying so is the honest answer; picking one would be the
-                // confident wrong one.
+                // A record says by itself whether it is as it was written. When all
+                // of them are, what is left is that the prompt is another one.
+                // The first format cannot say, so for that both causes are named:
+                // reporting a wrong prompt sent anyone holding an altered record
+                // looking for a typo.
                 println!(
-                    "❌ NO MATCH: {for_symbol} record(s) exist for this symbol, and none of them"
+                    "❌ NO MATCH: {for_symbol} record(s) exist for this symbol, and none verifies"
                 );
-                println!("   verifies against this prompt. Two things do that, and this check");
-                println!("   cannot tell them apart:");
-                println!();
-                println!("     - the prompt is not the one the record was issued for, or");
-                println!("     - the record has been altered since it was written.");
-                println!();
-                println!("   The prompt itself is not stored, only a digest covering it, so the");
-                println!("   ledger cannot tell you which prompt was used.");
+                println!("   against this prompt.");
+                let (mut altered, mut old) = (0, 0);
+                for (i, record) in ledger.iter().enumerate() {
+                    if record.symbol_path != symbol {
+                        continue;
+                    }
+                    match record.state() {
+                        RecordState::Intact => {}
+                        RecordState::NeedsPrompt => old += 1,
+                        RecordState::Altered(how) => {
+                            altered += 1;
+                            println!("   Record {i} is not as it was written: {how}.");
+                        }
+                    }
+                }
+                if old > 0 {
+                    println!();
+                    println!(
+                        "   {old} of them were written by an older axiom. Two things do this to such a"
+                    );
+                    println!("   record, and nothing in the ledger can tell them apart:");
+                    println!();
+                    println!("     - the prompt is not the one the record was issued for, or");
+                    println!("     - the record has been altered since it was written.");
+                } else if altered < for_symbol {
+                    println!("   The prompt is not the one the record was issued for.");
+                }
+                if altered < for_symbol {
+                    println!();
+                    println!("   The prompt itself is not stored, only a digest of it, so the");
+                    println!("   ledger cannot tell you which prompt was used.");
+                }
 
-                // A broken chain is the one piece of evidence available here
-                // that points at tampering rather than at a wrong prompt, and it
-                // was previously reported only on the paths that found a record.
                 match &chain {
                     Ok(()) => println!(
-                        "   The ledger chain is intact across {} record(s), so no record has",
+                        "   The ledger's {} record(s) are linked, so none has been removed or reordered.",
                         ledger.len()
                     ),
                     Err(e) => {
                         println!();
                         println!("⚠  LEDGER ALTERED: {e}");
-                        println!(
-                            "   The ledger has been altered, which makes the second explanation"
-                        );
-                        println!("   the likelier of the two.");
-                        std::process::exit(1);
                     }
                 }
-                println!("   been removed or reordered; that says nothing about the fields");
-                println!("   inside one.");
                 std::process::exit(1);
             }
 
@@ -1165,8 +1203,8 @@ async fn main() -> Result<()> {
 
             if let (Err(broken), Some(_)) = (&chain, &expected) {
                 println!("❌ LEDGER ALTERED: {broken}");
-                println!("   Refusing to report a record as trusted from a ledger that has had");
-                println!("   records removed. Verify without --trusted-key to inspect it anyway.");
+                println!("   Refusing to report a record as trusted from a ledger that has been");
+                println!("   changed. Verify without --trusted-key to inspect it anyway.");
                 std::process::exit(1);
             }
 
@@ -1219,12 +1257,9 @@ async fn main() -> Result<()> {
                     println!();
                     println!("⚠  LEDGER ALTERED: {e}");
                     println!(
-                        "   This record verifies on its own, but the ledger it sits in has had"
+                        "   This record verifies on its own, but the ledger it sits in does not,"
                     );
-                    println!(
-                        "   a record removed or reordered, so treat what it says about history"
-                    );
-                    println!("   as incomplete.");
+                    println!("   so treat what it says about history as incomplete.");
                 }
             }
 
@@ -1277,6 +1312,13 @@ async fn main() -> Result<()> {
                 "================================================================================"
             );
             println!(" Source Files Scanned:       {}", summary.files_scanned);
+            if !summary.unread.is_empty() {
+                println!(
+                    " Files Not Read:             {} ({})",
+                    summary.unread.len(),
+                    summary.unread.join(", ")
+                );
+            }
             println!(" AST Nodes Extracted:        {}", summary.nodes_indexed);
             println!(" Total Symbols in Merkle CAS:{}", summary.total_symbols);
             println!(
@@ -1321,32 +1363,30 @@ async fn main() -> Result<()> {
                 .unwrap_or(100)
                 .clamp(60, 160);
 
-            let index_file = axiom_dir.join("index.json");
-            let modified =
-                |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-            let mut index = server.ast_index.clone();
-            let mut seen = modified(&index_file);
             loop {
-                let view = dashboard::gather(&index, &axiom_dir, symbol.as_deref(), depth);
+                // Shown beside the frame, since a dashboard of a workspace that
+                // cannot be read is when somebody looks at one.
+                let behind = match server.catch_up() {
+                    Ok(stale) => {
+                        stale.map(|s| s["reason"].as_str().unwrap_or_default().to_string())
+                    }
+                    Err(damaged) => Some(damaged),
+                };
+                let index = &server.ast_index;
+                let view = dashboard::gather(index, &axiom_dir, symbol.as_deref(), depth);
                 let frame = dashboard::render(&view, width, color, live.then_some(interval));
+                if live {
+                    print!("\x1b[H\x1b[2J");
+                }
+                print!("{frame}");
+                io::stdout().flush()?;
+                if let Some(behind) = behind {
+                    eprintln!("{behind}");
+                }
                 if !live {
-                    print!("{frame}");
                     break;
                 }
-                print!("\x1b[H\x1b[2J{frame}");
-                io::stdout().flush()?;
                 tokio::time::sleep(std::time::Duration::from_secs(interval.max(1))).await;
-
-                // A scan rewrites the index. Showing the counts and the blast
-                // radius the dashboard started with would be a stale frame
-                // presented as a live one, so a changed index is read again.
-                let now = modified(&index_file);
-                if now != seen {
-                    if let Ok(fresh) = axiom_ast::AstIndex::load_from_disk(&index_file) {
-                        index = Arc::new(fresh);
-                    }
-                    seen = now;
-                }
             }
         }
 
@@ -1416,8 +1456,8 @@ async fn main() -> Result<()> {
             // "SLSA Level 4+ Seal: ed25519_verified" while touching nothing. The
             // name promises an export, so write one: a summary a human or a
             // commit hook can actually read.
+            let symbols = index_now(&server).list_symbols();
             let root = server.tree_crdt.compute_tree_merkle_root();
-            let symbols = server.ast_index.list_symbols();
             let out_dir = std::path::Path::new(".axiom");
             std::fs::create_dir_all(out_dir)?;
             let out = out_dir.join("export.md");
@@ -1503,7 +1543,7 @@ async fn main() -> Result<()> {
                     std::process::exit(2);
                 }
             };
-            let (applied, matches) = match server.ast_index.search(&query, parsed, max) {
+            let (applied, matches) = match index_now(&server).search(&query, parsed, max) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -1620,6 +1660,24 @@ async fn main() -> Result<()> {
                             .unwrap_or_else(|_| k.trim().to_string())
                     });
 
+                    // Records in the first format, whose seals and signatures need
+                    // their prompts. An edited record can be made to look like one,
+                    // so a gate that was asked for more than the links stops here.
+                    let unchecked = records
+                        .iter()
+                        .filter(|r| r.state() == RecordState::NeedsPrompt)
+                        .count();
+                    if unchecked > 0 && (strict || expected_key.is_some()) {
+                        eprintln!(
+                            "❌ {unchecked} record(s) cannot be checked: they are in the format of an older axiom, which needs their prompts."
+                        );
+                        eprintln!(
+                            "   Check each with 'axiom verify --prompt', then move {} aside: the next record starts a new ledger.",
+                            ledger_path.display()
+                        );
+                        std::process::exit(1);
+                    }
+
                     if let Some(want_key) = &expected_key {
                         for (idx, r) in records.iter().enumerate() {
                             if r.signature.is_empty() {
@@ -1649,12 +1707,22 @@ async fn main() -> Result<()> {
 
                     println!(
                         "Verified {} cryptographic attestation seal(s) in unbroken ledger chain.",
-                        records.len()
+                        records.len() - unchecked
                     );
+                    if unchecked > 0 {
+                        println!(
+                            "Not checked: {unchecked} record(s) from an older axiom, whose seals need their prompts. Only their links were."
+                        );
+                    }
 
                     if let Some(out_path) = &slsa {
-                        let statements: Vec<_> =
-                            records.iter().map(|r| r.to_slsa_statement()).collect();
+                        // A statement goes to somebody who sees no more than
+                        // that, so it is made only of what was checked.
+                        let statements: Vec<_> = records
+                            .iter()
+                            .filter(|r| r.state() == RecordState::Intact)
+                            .map(|r| r.to_slsa_statement())
+                            .collect();
                         let json = serde_json::to_string_pretty(&statements)?;
                         std::fs::write(out_path, json)?;
                         println!(
@@ -1721,13 +1789,10 @@ fn run_cache_validate(
 
     // A test's key moves exactly when the mutated symbol is in its closure, so
     // the closures are computed once here rather than re-scanned per mutation.
-    let closures: std::collections::HashMap<String, std::collections::HashSet<String>> = tests
-        .iter()
-        .filter_map(|t| {
-            index
-                .forward_closure(t, axiom_ast::AstIndex::CLOSURE_DEPTH)
-                .map(|c| (t.clone(), c.reachable.into_iter().collect()))
-        })
+    let closures: std::collections::HashMap<String, std::collections::HashSet<String>> = index
+        .test_closures()
+        .into_iter()
+        .map(|(test, closure)| (test, closure.reachable.into_iter().collect()))
         .collect();
 
     // Deterministic sampling, evenly spaced through the sorted symbols, so two
@@ -1757,29 +1822,12 @@ fn run_cache_validate(
         return Ok(());
     }
     // Only symbols that can actually be mutated are worth a sample. Checking
-    // costs a file read; not checking cost whole sampling budgets, since the
+    // costs reading and parsing a file; not checking cost whole sampling budgets, since the
     // first run over this repository spent three of four samples on symbols
     // with no swappable line and established nothing.
     let mutable: Vec<String> = candidates
         .iter()
-        .filter(|symbol| {
-            let Some(node) = index.get_symbol(symbol) else {
-                return false;
-            };
-            let Some(file) = index.file_of_symbol(symbol) else {
-                return false;
-            };
-            let Ok(content) = std::fs::read_to_string(&file) else {
-                return false;
-            };
-            let short = node
-                .symbol_path
-                .rsplit([':', '#', '.'])
-                .next()
-                .unwrap_or(&node.symbol_path)
-                .to_string();
-            mutate::mutate_lines(&content, &short).is_some()
-        })
+        .filter(|symbol| mutate::plan(&index, symbol).is_some())
         .cloned()
         .collect();
 
@@ -1801,6 +1849,25 @@ fn run_cache_validate(
         .cloned()
         .collect();
 
+    // The suite as it is, before anything is broken. A test that is red already
+    // fails under every mutation too, and would be reported each time as one the
+    // graph missed.
+    println!(" Running the suite once without a change...");
+    let unchanged = run_test_command(test_command, root)?;
+    if did_not_compile(&unchanged) {
+        anyhow::bail!(
+            "the project does not compile with `{test_command}` before anything is changed, so breaking a symbol would show nothing"
+        );
+    }
+    let red_already = failing_test_names(&unchanged);
+    if !red_already.is_empty() {
+        println!(
+            " {} test(s) fail without a change and are left out: {}",
+            red_already.len(),
+            red_already.join(", ")
+        );
+    }
+
     let mut produced_failure = 0usize;
     let mut equivalent = 0usize;
     let mut skipped = 0usize;
@@ -1812,7 +1879,15 @@ fn run_cache_validate(
         print!(" [{}/{}] {symbol} ... ", n + 1, chosen.len());
         let _ = std::io::stdout().flush();
 
-        match mutate_and_run(&index, symbol, test_command, root, depth, &closures)? {
+        match mutate_and_run(
+            &index,
+            symbol,
+            test_command,
+            root,
+            depth,
+            &closures,
+            &red_already,
+        )? {
             None => {
                 skipped += 1;
                 println!("no mutable line in range, skipped");
@@ -1900,45 +1975,28 @@ fn mutate_and_run(
     root: &std::path::Path,
     depth: usize,
     closures: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+    red_already: &[String],
 ) -> anyhow::Result<Option<Outcome>> {
     let Some(node) = index.get_symbol(symbol) else {
         return Ok(None);
     };
-    let Some(file) = index.file_of_symbol(symbol) else {
-        return Ok(None);
-    };
-    let file_path = std::path::Path::new(&file);
-    let Ok(content) = std::fs::read_to_string(file_path) else {
-        return Ok(None);
-    };
-    // Located by the declaration in the source rather than by `source_range`,
-    // which brackets the declaration and not the body, and describes the file
-    // as it was scanned rather than as it is now. Reading it as a body range,
-    // back when it held (0, signature length), made the mutator edit from line
-    // 0 to line `len`, which on a short file is all of it, and produced a run
-    // blaming one symbol for breaking a test that a different symbol covered.
-    let short = node
-        .symbol_path
-        .rsplit([':', '#', '.'])
-        .next()
-        .unwrap_or(&node.symbol_path)
-        .to_string();
-    let Some((mutated, _description)) = mutate::mutate_lines(&content, &short) else {
+    let Some(mutation) = mutate::plan(index, symbol) else {
         return Ok(None);
     };
 
     // Restore before looking at the output, so a parse that panics still leaves
     // the tree as it was found.
-    let guard = mutate::Restore::write(file_path, &mutated)?;
+    let guard = mutate::Restore::write(&mutation.file, &mutation.mutated)?;
     let output = run_test_command(test_command, root);
     guard.restore()?;
     let output = output?;
 
-    if output.contains("error[E") || output.contains("could not compile") {
+    if did_not_compile(&output) {
         return Ok(Some(Outcome::DidNotCompile));
     }
 
-    let failed = failing_test_names(&output);
+    let mut failed = failing_test_names(&output);
+    failed.retain(|test| !red_already.contains(test));
     if failed.is_empty() {
         return Ok(Some(Outcome::NothingFailed));
     }
@@ -2007,6 +2065,10 @@ fn run_test_command(test_command: &str, root: &std::path::Path) -> anyhow::Resul
     let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
     combined.push_str(&String::from_utf8_lossy(&out.stderr));
     Ok(combined)
+}
+
+fn did_not_compile(output: &str) -> bool {
+    output.contains("error[E") || output.contains("could not compile")
 }
 
 /// Test names a run reported as failing, in cargo's shape:

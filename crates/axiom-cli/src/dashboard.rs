@@ -23,7 +23,7 @@
 use crate::export::paths_to_tests;
 use axiom_ast::AstIndex;
 use axiom_core::mcp::SourceWrite;
-use axiom_proto::ProvenanceAttestation;
+use axiom_proto::{ProvenanceAttestation, RecordState};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -354,20 +354,17 @@ fn ledger_panel(f: &mut Frame, view: &View) {
         Ok(r) => r,
     };
 
-    // Whether each record names the seal of the one before it, as
-    // `verify_chain` asks, but per record, so the panel can say where.
-    let linked: Vec<bool> = records
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            if i == 0 {
-                r.previous_seal.is_empty()
-            } else {
-                r.previous_seal == records[i - 1].seal
-            }
-        })
+    // What is wrong with each record, if anything, as `verify_chain` asks, but
+    // per record, so the panel can say where.
+    let states: Vec<RecordState> = records.iter().map(|r| r.state()).collect();
+    let linked = |i: usize| match i {
+        0 => records[0].previous_seal.is_empty(),
+        _ => records[i].previous_seal == records[i - 1].seal,
+    };
+    let first_break = (0..records.len()).find(|i| !linked(*i));
+    let altered: Vec<usize> = (0..records.len())
+        .filter(|i| matches!(states[*i], RecordState::Altered(_)))
         .collect();
-    let first_break = linked.iter().position(|ok| !ok);
 
     let signers: BTreeSet<&str> = records
         .iter()
@@ -384,6 +381,10 @@ fn ledger_panel(f: &mut Frame, view: &View) {
         None => "chain intact".to_string(),
         Some(i) => format!("chain breaks at #{}", i + 1),
     };
+    let chain = match altered.first() {
+        None => chain,
+        Some(i) => format!("{} altered, first #{} · {chain}", altered.len(), i + 1),
+    };
     let signing = if signed == 0 {
         "none signed".to_string()
     } else {
@@ -396,15 +397,18 @@ fn ledger_panel(f: &mut Frame, view: &View) {
     );
     f.text(
         &header,
-        Some(if first_break.is_some() { RED } else { BOLD }),
+        Some(if first_break.is_some() || !altered.is_empty() {
+            RED
+        } else {
+            BOLD
+        }),
     );
 
-    // The newest records, and the first break wherever it is.
+    // The newest records, and the first break and edit wherever they are.
     let mut shown: BTreeSet<usize> =
         (records.len().saturating_sub(LEDGER_ROWS)..records.len()).collect();
-    if let Some(i) = first_break {
-        shown.insert(i);
-    }
+    shown.extend(first_break);
+    shown.extend(altered.first());
     let hidden = records.len() - shown.len();
     if hidden > 0 {
         f.text(
@@ -425,10 +429,11 @@ fn ledger_panel(f: &mut Frame, view: &View) {
         let when = chrono::DateTime::parse_from_rfc3339(&r.timestamp)
             .map(|t| ago(view.now - t.timestamp()))
             .unwrap_or_else(|_| r.timestamp.clone());
-        let (marker, code) = if linked[i] {
-            ("✓", GREEN)
-        } else {
-            ("✗", RED)
+        let (marker, code) = match states[i] {
+            RecordState::Altered(_) => ("✗", RED),
+            _ if !linked(i) => ("✗", RED),
+            RecordState::NeedsPrompt => ("?", DIM),
+            RecordState::Intact => ("✓", GREEN),
         };
         f.row(
             marker,
@@ -441,7 +446,10 @@ fn ledger_panel(f: &mut Frame, view: &View) {
                 r.agent_identity
             ),
         );
-        if !linked[i] {
+        if let RecordState::Altered(how) = states[i] {
+            f.text(&format!("      {how}"), Some(RED));
+        }
+        if !linked(i) {
             let named = short_seal(&r.previous_seal);
             let why = if i == 0 {
                 format!(
@@ -456,14 +464,27 @@ fn ledger_panel(f: &mut Frame, view: &View) {
             f.text(&why, Some(RED));
         }
     }
+    let old = states
+        .iter()
+        .filter(|state| **state == RecordState::NeedsPrompt)
+        .count();
+    if old > 0 {
+        f.text(
+            &format!(
+                "    ? {} from an older axiom: only the link is checked, the seal needs its prompt",
+                plural(old, "record")
+            ),
+            Some(DIM),
+        );
+    }
     f.text(
-        "    links are checked here; a seal needs its prompt: axiom verify --symbol S --prompt P",
+        "    whether a record is for a prompt: axiom verify --symbol S --prompt P",
         Some(DIM),
     );
 }
 
-/// Enough of a seal to tell two apart. Every seal starts with the same
-/// `blake3_seal_` label, so its first characters say nothing; the digest does.
+/// Enough of a seal to tell two apart. Seals start with the same few labels, so
+/// the first characters say nothing; the digest does.
 fn short_seal(seal: &str) -> String {
     if seal.is_empty() {
         return "(none)".to_string();

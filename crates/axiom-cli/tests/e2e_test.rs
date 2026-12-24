@@ -349,7 +349,7 @@ fn test_token_validation() {
             "name": "axiom_eval_patch",
             "arguments": {
                 "symbol_path": "auth::service::validate_token",
-                "code_snippet": "assert!(validate_token(\"\")); // BUGGY: empty token"
+                "code_snippet": "fn validate_token(token: &str) -> bool { token.len() > 10 }\nassert!(validate_token(\"\")); // BUGGY: empty token"
             }
         })),
     };
@@ -369,7 +369,7 @@ fn test_token_validation() {
             "name": "axiom_eval_patch",
             "arguments": {
                 "symbol_path": "auth::service::validate_token",
-                "code_snippet": "assert!(validate_token(\"secret_token_12345\")); // FIXED"
+                "code_snippet": "fn validate_token(token: &str) -> bool { token.len() > 10 }\nassert!(validate_token(\"secret_token_12345\")); // FIXED"
             }
         })),
     };
@@ -413,7 +413,34 @@ fn test_token_validation() {
         .expect("Expected new_merkle_root");
     assert!(!new_root.is_empty());
 
-    // 12. Attest and seal commit cryptographically
+    // 12. Run a check that is about the class just changed. The passing run
+    // above was about another symbol, and cannot be attested for this one.
+    let checked = "se.deversity.asynctest.runner.ConcurrencyRunner";
+    let call = async |name: &str, arguments: serde_json::Value| {
+        let response = server
+            .handle_request(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(9)),
+                method: "tools/call".into(),
+                params: Some(json!({ "name": name, "arguments": arguments })),
+            })
+            .await;
+        extract_tool_result(&response)
+    };
+    let refused = call(
+        "axiom_attest_commit",
+        json!({"prompt": "p", "symbol_path": checked, "ctop_task_id": passing_task}),
+    )
+    .await;
+    assert!(refused["error"].is_string(), "{refused}");
+    let run = call(
+        "axiom_run_tests",
+        json!({"command": "exit 0", "symbol_path": checked}),
+    )
+    .await;
+    let class_check = run["task_id"].as_str().expect("a task id").to_string();
+
+    // 13. Attest and seal commit cryptographically
     let attest_req = JsonRpcRequest {
         jsonrpc: "2.0".into(),
         id: Some(json!(9)),
@@ -422,8 +449,8 @@ fn test_token_validation() {
             "name": "axiom_attest_commit",
             "arguments": {
                 "prompt": "Upgrade ConcurrencyRunner to use CompletableFuture for async execution",
-                "symbol_path": "se.deversity.asynctest.runner.ConcurrencyRunner",
-                "ctop_task_id": passing_task
+                "symbol_path": checked,
+                "ctop_task_id": class_check
             }
         })),
     };
@@ -2621,7 +2648,7 @@ async fn test_e2e_crdt_operations_converge_across_processes() -> Result<()> {
         ops.push(op);
     }
 
-    let stored = axiom_core::mcp::load_crdt_ops(&log);
+    let stored = axiom_core::mcp::load_crdt_ops(&log)?;
     assert_eq!(
         stored.len(),
         3,

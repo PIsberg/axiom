@@ -279,3 +279,140 @@ fn scip_ingest_reads_text_from_disk_when_doc_text_is_omitted() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A source write finds the symbol by parsing the file as it reads now, and the
+/// line parsers spell a member `Gate::isOpen` where SCIP spells it
+/// `Gate#isOpen`. Compared as written the two never met, so no method indexed
+/// from SCIP had a `source_text` and none could be written.
+#[test]
+fn a_member_from_scip_is_located_in_its_file() {
+    let source = "package com.example;\n\npublic class Gate {\n    boolean isOpen() {\n        return true;\n    }\n\n    void check() {\n        isOpen();\n    }\n\n    void check(int n) {\n        check();\n    }\n}\n";
+    let mut doc = Document::new();
+    doc.relative_path = "Gate.java".into();
+    doc.text = source.into();
+    doc.occurrences = vec![
+        occ(sym("com/example/Gate#"), 2, DEF, 14),
+        occ(sym("com/example/Gate#isOpen()."), 3, DEF, 5),
+        occ(sym("com/example/Gate#check()."), 7, DEF, 9),
+        occ(sym("com/example/Gate#check(+1)."), 11, DEF, 13),
+    ];
+    let mut index = Index::new();
+    index.documents = vec![doc];
+    let ast = AstIndex::new();
+    ast.ingest_scip_index(&index, &std::env::temp_dir())
+        .expect("ingest");
+
+    assert_eq!(
+        ast.locate_source("com.example.Gate#isOpen", source),
+        Ok((3, 6))
+    );
+    assert_eq!(ast.locate_source("com.example.Gate", source), Ok((2, 15)));
+
+    // Two overloads are one name to the parser, and it says so.
+    let refused = ast
+        .locate_source("com.example.Gate#check", source)
+        .expect_err("two declarations answer to it");
+    assert!(refused.contains("declared 2 times"), "{refused}");
+
+    // Another type's member of the same name is not this one.
+    let other = source.replace("class Gate", "class Door");
+    let refused = ast
+        .locate_source("com.example.Gate#isOpen", &other)
+        .expect_err("Gate is gone");
+    assert!(refused.contains("is not declared"), "{refused}");
+}
+
+/// The indexer runs on the project, but the file it wrote is only a file.
+#[test]
+fn a_document_outside_the_project_is_not_read() {
+    let dir = std::env::temp_dir().join(format!("axiom-scip-outside-{}", std::process::id()));
+    let project = dir.join("project");
+    std::fs::create_dir_all(&project).expect("project");
+    std::fs::write(dir.join("Gate.java"), "class Gate { /* NEEDLE */ }\n").expect("write");
+
+    let absolute = dir.join("Gate.java").to_string_lossy().into_owned();
+    for path in ["../Gate.java", absolute.as_str()] {
+        let mut index = tiny_index();
+        index.documents[0].relative_path = path.into();
+        let ast = AstIndex::new();
+        let summary = ast.ingest_scip_index(&index, &project).expect("ingest");
+        let found = ast
+            .search("NEEDLE", axiom_ast::SearchMode::Literal, 10)
+            .expect("search");
+        assert!(found.1.is_empty(), "{path}: {found:?}");
+        assert_eq!(summary.unread, [path.replace('\\', "/")], "{path}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Make `at` a link to the directory `to`. On Windows a junction, which unlike a
+/// symbolic link takes no privilege to make.
+fn link(to: &std::path::Path, at: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, at).expect("link");
+    #[cfg(windows)]
+    {
+        // To mklink a slash starts an option.
+        let plain = |path: &std::path::Path| path.to_string_lossy().replace('/', "\\");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([plain(at), plain(to)])
+            .output()
+            .expect("run mklink");
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+#[test]
+fn a_document_behind_a_link_out_of_the_project_is_not_read() {
+    let dir = std::env::temp_dir().join(format!("axiom-scip-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("project")).expect("project");
+    std::fs::create_dir_all(dir.join("private")).expect("private");
+    std::fs::write(
+        dir.join("private/Gate.java"),
+        "class Gate { /* NEEDLE */ }\n",
+    )
+    .expect("write");
+    link(&dir.join("private"), &dir.join("project/shared"));
+
+    let mut index = tiny_index();
+    index.documents[0].relative_path = "shared/Gate.java".into();
+    let ast = AstIndex::new();
+    let summary = ast
+        .ingest_scip_index(&index, &dir.join("project"))
+        .expect("ingest");
+    assert_eq!(summary.unread, ["shared/Gate.java"]);
+    let found = ast
+        .search("NEEDLE", axiom_ast::SearchMode::Literal, 10)
+        .expect("search");
+    assert!(found.1.is_empty(), "{found:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SCIP has indexers for languages there is no parser for here.
+#[test]
+fn a_file_no_parser_reads_changes_only_when_it_does() {
+    let dir = std::env::temp_dir().join(format!("axiom-scip-cs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("project");
+    let file = dir.join("Gate.cs");
+    std::fs::write(&file, "class Gate {}\n").expect("write");
+    let mut index = tiny_index();
+    index.documents[0].relative_path = "Gate.cs".into();
+    let ast = AstIndex::new();
+    ast.ingest_scip_index(&index, &dir).expect("ingest");
+    let saved = dir.join(".axiom/index.json");
+    ast.save_to_disk(&saved).expect("save");
+
+    let loaded = AstIndex::load_from_disk(&saved).expect("load");
+    for ast in [&ast, &loaded] {
+        let drift = ast.drift().expect("known");
+        assert!(drift.is_empty(), "{drift:?}");
+    }
+    std::fs::write(&file, "class Gate { void Open() {} }\n").expect("edit");
+    for ast in [&ast, &loaded] {
+        assert_eq!(ast.drift().expect("known")[0].changed, ["Gate.cs"]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

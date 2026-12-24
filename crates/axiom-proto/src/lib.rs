@@ -128,6 +128,14 @@ impl CasSymbolRef {
         }
     }
 
+    /// Split `symbol#hash` or `symbol@hash` where the hash starts, which is the
+    /// last separator: a SCIP key is itself written `Type#member`.
+    pub fn split(reference: &str) -> Option<(&str, &str)> {
+        let (symbol, hash) = reference.rsplit_once(['#', '@'])?;
+        let (symbol, hash) = (symbol.trim(), hash.trim());
+        (!symbol.is_empty() && !hash.is_empty()).then_some((symbol, hash))
+    }
+
     /// Parse compact string reference: `symbol_path@hash` or URI `axiom://symbols/{symbol}#{hash}`,
     /// `axiom://slice/{symbol}#{hash}`, or `cas://{symbol}#{hash}`
     pub fn parse(s: &str) -> Option<Self> {
@@ -142,29 +150,13 @@ impl CasSymbolRef {
                 .strip_prefix("symbols/")
                 .or_else(|| rest.strip_prefix("slice/"))?;
 
-            let (sym, hash) = path_part.split_once('#')?;
-            let sym = sym.trim();
-            let hash = hash.trim();
-            if !sym.is_empty() && !hash.is_empty() {
-                return Some(Self {
-                    symbol_path: sym.to_string(),
-                    hash: hash.to_string(),
-                });
-            }
-            return None;
+            let (symbol, hash) = Self::split(path_part)?;
+            return Some(Self::new(symbol, hash));
         }
 
         if let Some(rest) = trimmed.strip_prefix("cas://") {
-            let (sym, hash) = rest.split_once('#').or_else(|| rest.split_once('@'))?;
-            let sym = sym.trim();
-            let hash = hash.trim();
-            if !sym.is_empty() && !hash.is_empty() {
-                return Some(Self {
-                    symbol_path: sym.to_string(),
-                    hash: hash.to_string(),
-                });
-            }
-            return None;
+            let (symbol, hash) = Self::split(rest)?;
+            return Some(Self::new(symbol, hash));
         }
 
         // Compact format: `symbol_path@hash`
@@ -339,10 +331,12 @@ pub struct ProvenanceAttestation {
     pub sandbox_trace_hash: String,
     pub ctop_proof_hash: String,
     pub timestamp: String,
-    /// Integrity tag over this attestation's own fields plus the symbol and
-    /// prompt it was issued for. It is a BLAKE3 digest, not a signature: there
-    /// is no private key, so anyone holding the same inputs can recompute it.
-    /// That detects an altered record; it does not establish who wrote one.
+    /// Integrity tag over every other field but the signature. It is a BLAKE3
+    /// digest, not a signature: there is no private key, so anyone can recompute
+    /// it. That detects an altered record; it does not establish who wrote one.
+    ///
+    /// It says which format it is in: `blake3_seal_v2_` and the digest, or
+    /// `blake3_seal_` and the digest for the first one.
     pub seal: String,
 }
 
@@ -365,18 +359,31 @@ pub struct NewAttestation<'a> {
     pub previous_seal: &'a str,
 }
 
-/// Re-derive the seal from a record's stored fields and the prompt it is
-/// claimed for.
-///
-/// Every field is here, and every field is length-prefixed. The old seal
-/// covered the roots, the identity, the prompt, the symbol, the task id and
-/// the previous seal, so editing `verified_by`, `verification_detail` or
-/// `timestamp` left a record that still verified. Measured: a `reported`
-/// record was re-labelled `sandbox` in the ledger and `axiom verify` still
-/// said VALID. Those three are inside it now, and the prefixing stops two
-/// different field splits, `a` + `bc` against `ab` + `c`, from hashing alike.
-///
-/// `generate` and `verify` both go through here so they cannot drift.
+/// What a record says about itself, without the prompt it was issued for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordState {
+    /// Its fields are the ones it was sealed with, and its signature, if it has
+    /// one, was made over them.
+    Intact,
+    /// They are not, or its seal is none that axiom writes. In what way.
+    Altered(&'static str),
+    /// It is in the first format, whose seal is over the prompt itself.
+    NeedsPrompt,
+}
+
+/// How a seal starts, in the first format and in the current one. No digest
+/// starts with a `v`, so the two cannot be mistaken for each other.
+const SEAL_V1: &str = "blake3_seal_";
+const SEAL_V2: &str = "blake3_seal_v2_";
+
+/// What the seal and the signature are digests for. BLAKE3 keeps digests made
+/// for different contexts apart, so neither can stand in for the other or for
+/// one of anything else.
+const SEALING: &str = "axiom 2026-12-24 provenance record seal v2";
+const SIGNING: &str = "axiom 2026-12-24 provenance record signature v2";
+
+/// Re-derive the seal of a record in the first format from its stored fields
+/// and the prompt it is claimed for. New records are sealed by `digest_for`.
 #[allow(clippy::too_many_arguments)]
 fn seal_over(
     parent_merkle_root: &str,
@@ -406,21 +413,19 @@ fn seal_over(
         hasher.update(&(field.len() as u64).to_le_bytes());
         hasher.update(field.as_bytes());
     }
-    format!("blake3_seal_{}", hasher.finalize().to_hex())
+    format!("{SEAL_V1}{}", hasher.finalize().to_hex())
 }
 
 /// The stored digest of the prompt a record was issued for.
 ///
 /// One function so `generate` and `verify` cannot disagree about how it is
-/// computed, which is the same reason `seal_over` is one function.
+/// computed. The whole digest, since it is what ties the record to the prompt;
+/// the first format kept half of it.
 fn prompt_digest_of(prompt: &str) -> String {
-    format!("blake3:{}", &blake3::hash(prompt.as_bytes()).to_hex()[..32])
+    format!("blake3:{}", blake3::hash(prompt.as_bytes()).to_hex())
 }
 
 /// The stored digest of what was checked and how.
-///
-/// Every input is a field the seal covers, which is what lets `verify` re-derive
-/// it rather than the seal having to cover it too.
 fn sandbox_trace_hash_of(
     verified_by: &str,
     verification_detail: &str,
@@ -464,20 +469,7 @@ impl ProvenanceAttestation {
         let sandbox_trace_hash =
             sandbox_trace_hash_of(verified_by, verification_detail, ctop_task_id);
 
-        let seal = seal_over(
-            parent_merkle_root,
-            commit_merkle_root,
-            agent_identity,
-            symbol_path,
-            ctop_task_id,
-            verified_by,
-            verification_detail,
-            &timestamp,
-            previous_seal,
-            prompt,
-        );
-
-        Self {
+        let mut record = Self {
             previous_seal: previous_seal.to_string(),
             // Filled in by sign_with when a signing key is configured; a record
             // with no key stays tamper-evident through `seal` and anonymous.
@@ -493,13 +485,84 @@ impl ProvenanceAttestation {
             sandbox_trace_hash,
             ctop_proof_hash: ctop_task_id.to_string(),
             timestamp,
-            seal,
+            seal: String::new(),
+        };
+        record.seal = record.own_seal();
+        record
+    }
+
+    /// A digest of everything the record says, for one of the two things that
+    /// vouch for it.
+    ///
+    /// Taken apart by name, so that a field added to the record does not compile
+    /// until it is decided whether it is covered. Each is preceded by its length,
+    /// so that `a` and `bc` do not hash as `ab` and `c` do.
+    fn digest_for(&self, context: &str) -> blake3::Hash {
+        let Self {
+            verified_by,
+            verification_detail,
+            previous_seal,
+            signature: _,
+            public_key,
+            symbol_path,
+            parent_merkle_root,
+            commit_merkle_root,
+            agent_identity,
+            prompt_digest,
+            sandbox_trace_hash,
+            ctop_proof_hash,
+            timestamp,
+            seal: _,
+        } = self;
+        let mut hasher = blake3::Hasher::new_derive_key(context);
+        for field in [
+            verified_by,
+            verification_detail,
+            previous_seal,
+            public_key,
+            symbol_path,
+            parent_merkle_root,
+            commit_merkle_root,
+            agent_identity,
+            prompt_digest,
+            sandbox_trace_hash,
+            ctop_proof_hash,
+            timestamp,
+        ] {
+            hasher.update(&(field.len() as u64).to_le_bytes());
+            hasher.update(field.as_bytes());
+        }
+        hasher.finalize()
+    }
+
+    fn own_seal(&self) -> String {
+        format!("{SEAL_V2}{}", self.digest_for(SEALING).to_hex())
+    }
+
+    /// Whether this record is as it was written, from the record alone.
+    ///
+    /// `Intact` does not say who wrote it: anybody can seal a record, and sign
+    /// one with a key of their own.
+    pub fn state(&self) -> RecordState {
+        if !self.seal.starts_with(SEAL_V2) {
+            let digest = self.seal.strip_prefix(SEAL_V1).unwrap_or_default();
+            if !digest.is_empty() && digest.chars().all(|c| c.is_ascii_hexdigit()) {
+                return RecordState::NeedsPrompt;
+            }
+            return RecordState::Altered("its seal is in no format this version of axiom knows");
+        }
+        if self.seal != self.own_seal() {
+            return RecordState::Altered("it was altered after it was sealed");
+        }
+        if self.signature.is_empty() && self.public_key.is_empty() {
+            return RecordState::Intact;
+        }
+        match signing::check(self, self.digest_for(SIGNING).as_bytes()) {
+            Ok(()) => RecordState::Intact,
+            Err(_) => RecordState::Altered("its signature is not one the key it names made for it"),
         }
     }
 
-    /// Re-derive the seal from this attestation's own stored fields plus the
-    /// symbol and prompt being claimed, and compare. A caller that supplies a
-    /// different prompt, or asks about a different symbol, gets false.
     /// Generate a tamper-evident provenance record directly from a typed `AgentHandoff`
     pub fn generate_from_handoff(
         handoff: &AgentHandoff,
@@ -530,30 +593,50 @@ impl ProvenanceAttestation {
         self.verify(&handoff.target_symbol, &handoff.to_dense_wire())
     }
 
-    /// Sign this record with a key, binding the signature to the symbol and
-    /// prompt so it cannot be lifted onto a different record.
+    /// Sign this record with a key. The symbol and prompt are the ones it was
+    /// issued for, so that a caller cannot sign one record taking it for another.
+    ///
+    /// The key becomes part of what is sealed, so taking the signature off later
+    /// is an edit like any other. This has to happen before the next record
+    /// names this one's seal.
     pub fn sign_with(
         &mut self,
         symbol_path: &str,
         prompt: &str,
         private_hex: &str,
     ) -> Result<(), String> {
-        let (signature, public_key) = crate::signing::sign(self, symbol_path, prompt, private_hex)?;
-        self.signature = signature;
-        self.public_key = public_key;
+        if !self.verify(symbol_path, prompt) || self.state() == RecordState::NeedsPrompt {
+            return Err(
+                "only a new record can be signed, for the symbol and prompt it was issued for"
+                    .to_string(),
+            );
+        }
+        let key = signing::load_signing_key(private_hex)?;
+        self.public_key = signing::public_half(&key);
+        self.seal = self.own_seal();
+        self.signature = signing::sign(&key, self.digest_for(SIGNING).as_bytes());
         Ok(())
     }
 
+    /// Whether this record is as it was written, and is about this symbol and
+    /// this prompt.
     pub fn verify(&self, expected_symbol: &str, prompt: &str) -> bool {
         if self.symbol_path != expected_symbol {
             return false;
         }
+        match self.state() {
+            RecordState::Intact => self.prompt_digest == prompt_digest_of(prompt),
+            RecordState::Altered(_) => false,
+            RecordState::NeedsPrompt => self.verify_first_format(prompt),
+        }
+    }
 
+    fn verify_first_format(&self, prompt: &str) -> bool {
         let expected = seal_over(
             &self.parent_merkle_root,
             &self.commit_merkle_root,
             &self.agent_identity,
-            expected_symbol,
+            &self.symbol_path,
             &self.ctop_proof_hash,
             &self.verified_by,
             &self.verification_detail,
@@ -565,19 +648,12 @@ impl ProvenanceAttestation {
             return false;
         }
 
-        // Both of these are stored, published, and outside the seal. They are
-        // also pure functions of fields the seal does cover, so they do not need
-        // to go into `seal_over`, which would invalidate every record ever
-        // issued. Re-deriving them here rejects a record whose stored digest
-        // disagrees with the fields it is supposed to be a digest of.
-        //
-        // Without this, editing `sandbox_trace_hash` in a ledger left a record
-        // that still printed VALID while naming a verification that never
-        // happened, and `prompt_digest` is exported as
-        // `externalParameters.promptDigest` in the SLSA statement, so an edited
-        // one is published as though the seal vouched for it. That is the defect
-        // that widened `seal_over` to cover `verified_by`, one field along.
-        self.prompt_digest == prompt_digest_of(prompt)
+        // Both of these are stored and published, and this seal does not cover
+        // them. They are digests of what it does cover, so they are made again.
+        // Unchecked, editing `sandbox_trace_hash` left a record that printed VALID
+        // while naming a verification that never happened, and an edited
+        // `prompt_digest` went out in the SLSA statement.
+        self.prompt_digest == prompt_digest_of(prompt)[.."blake3:".len() + 32]
             && self.sandbox_trace_hash
                 == sandbox_trace_hash_of(
                     &self.verified_by,
@@ -697,8 +773,8 @@ impl CtopReport {
 /// Signing and verifying provenance records with Ed25519.
 ///
 /// The `seal` field is a BLAKE3 digest over the record. It shows the record has
-/// not been altered and nothing about who wrote it, because anyone holding the
-/// same inputs recomputes it. A signature is what distinguishes those two
+/// not been altered and nothing about who wrote it, because anyone can recompute
+/// it. A signature is what distinguishes those two
 /// claims.
 ///
 /// The key must be able to live outside the workspace, and that is the whole
@@ -711,13 +787,9 @@ impl CtopReport {
 pub mod signing {
     use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 
-    /// The bytes a signature covers: the record's own fields plus the symbol and
-    /// prompt it is about, so a signature cannot be lifted onto another record.
-    pub fn signable_bytes(
-        attestation: &crate::ProvenanceAttestation,
-        symbol_path: &str,
-        prompt: &str,
-    ) -> Vec<u8> {
+    /// The bytes a signature in the first format covers: the record's own fields
+    /// and the prompt.
+    fn first_format(attestation: &crate::ProvenanceAttestation, prompt: &str) -> Vec<u8> {
         let mut hasher = blake3::Hasher::new();
         for field in [
             attestation.parent_merkle_root.as_str(),
@@ -728,7 +800,7 @@ pub mod signing {
             attestation.verification_detail.as_str(),
             attestation.timestamp.as_str(),
             attestation.previous_seal.as_str(),
-            symbol_path,
+            attestation.symbol_path.as_str(),
             prompt,
         ] {
             // Length-prefixed, so two different field splits cannot hash alike.
@@ -762,9 +834,11 @@ pub mod signing {
     }
 
     pub fn public_key_of(private_hex: &str) -> Result<String, String> {
-        Ok(hex::encode(
-            load_signing_key(private_hex)?.verifying_key().to_bytes(),
-        ))
+        Ok(public_half(&load_signing_key(private_hex)?))
+    }
+
+    pub(crate) fn public_half(key: &SigningKey) -> String {
+        hex::encode(key.verifying_key().to_bytes())
     }
 
     /// A short, human-comparable form of a public key.
@@ -773,7 +847,7 @@ pub mod signing {
         hex::encode(&digest.as_bytes()[..8])
     }
 
-    fn load_signing_key(private_hex: &str) -> Result<SigningKey, String> {
+    pub(crate) fn load_signing_key(private_hex: &str) -> Result<SigningKey, String> {
         let raw =
             hex::decode(private_hex.trim()).map_err(|e| format!("signing key is not hex: {e}"))?;
         let bytes: [u8; 32] = raw
@@ -782,21 +856,12 @@ pub mod signing {
         Ok(SigningKey::from_bytes(&bytes))
     }
 
-    pub fn sign(
-        attestation: &crate::ProvenanceAttestation,
-        symbol_path: &str,
-        prompt: &str,
-        private_hex: &str,
-    ) -> Result<(String, String), String> {
-        let key = load_signing_key(private_hex)?;
-        let sig = key.sign(&signable_bytes(attestation, symbol_path, prompt));
-        Ok((
-            hex::encode(sig.to_bytes()),
-            hex::encode(key.verifying_key().to_bytes()),
-        ))
+    pub(crate) fn sign(key: &SigningKey, message: &[u8]) -> String {
+        hex::encode(key.sign(message).to_bytes())
     }
 
-    /// Check a signature against the public key the record carries.
+    /// Check that a record is signed, for this symbol and this prompt, by the key
+    /// it carries.
     ///
     /// Passing on its own says the holder of that key issued this record. It
     /// does not say the key is one you should trust: that is what comparing the
@@ -809,7 +874,22 @@ pub mod signing {
         if attestation.signature.is_empty() || attestation.public_key.is_empty() {
             return Err("record carries no signature".to_string());
         }
+        if !attestation.verify(symbol_path, prompt) {
+            return Err("signature does not match this record".to_string());
+        }
+        // In the current format that included the signature.
+        if attestation.state() == crate::RecordState::NeedsPrompt {
+            return check(attestation, &first_format(attestation, prompt));
+        }
+        Ok(())
+    }
 
+    /// Check the signature a record carries, against the key it carries, over
+    /// `message`.
+    pub(crate) fn check(
+        attestation: &crate::ProvenanceAttestation,
+        message: &[u8],
+    ) -> Result<(), String> {
         let pk_raw = hex::decode(&attestation.public_key)
             .map_err(|e| format!("public key is not hex: {e}"))?;
         let pk_bytes: [u8; 32] = pk_raw
@@ -825,15 +905,17 @@ pub mod signing {
             .map_err(|_| "signature must be 64 bytes".to_string())?;
 
         verifying
-            .verify(
-                &signable_bytes(attestation, symbol_path, prompt),
-                &Signature::from_bytes(&sig_bytes),
-            )
+            .verify(message, &Signature::from_bytes(&sig_bytes))
             .map_err(|_| "signature does not match this record".to_string())
     }
 }
 
-/// Check that a ledger's records still form an unbroken chain.
+/// Check that a ledger's records are as they were written and still form an
+/// unbroken chain.
+///
+/// Records in the first format are checked for the chain only, since their seals
+/// need the prompts, and a record that was altered and then given a seal of that
+/// format looks like one. The record after it still names the seal it had.
 ///
 /// Each record after the first names the seal of the one before it. A record
 /// removed from the middle leaves the next one pointing at a seal that is no
@@ -844,6 +926,15 @@ pub mod signing {
 /// Catching that needs the expected head recorded somewhere the writer of the
 /// ledger cannot reach, which is outside what this file can do for itself.
 pub fn verify_chain(records: &[ProvenanceAttestation]) -> Result<(), String> {
+    for (i, record) in records.iter().enumerate() {
+        if let RecordState::Altered(how) = record.state() {
+            return Err(format!(
+                "record {i}, about {}, is not as it was written: {how}.",
+                record.symbol_path
+            ));
+        }
+    }
+
     for (i, window) in records.windows(2).enumerate() {
         let (before, after) = (&window[0], &window[1]);
         if after.previous_seal != before.seal {
@@ -863,14 +954,14 @@ pub fn verify_chain(records: &[ProvenanceAttestation]) -> Result<(), String> {
         }
     }
 
-    if let Some(first) = records.first() {
-        if !first.previous_seal.is_empty() {
-            return Err(format!(
-                "chain starts mid-way: the first record names predecessor {}, which is not in the ledger. \
+    if let Some(first) = records.first()
+        && !first.previous_seal.is_empty()
+    {
+        return Err(format!(
+            "chain starts mid-way: the first record names predecessor {}, which is not in the ledger. \
                  Records before it have been removed.",
-                first.previous_seal
-            ));
-        }
+            first.previous_seal
+        ));
     }
 
     Ok(())

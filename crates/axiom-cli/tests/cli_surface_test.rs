@@ -132,3 +132,53 @@ fn lookup<'a>(commands: &'a [(String, String)], name: &str) -> &'a str {
         .map(|(_, d)| d.as_str())
         .unwrap_or_else(|| panic!("`{name}` is missing from the subcommand table"))
 }
+
+/// The commands answered from the last scan, and said nothing when the code had
+/// moved on since.
+#[test]
+fn a_command_answers_about_the_code_as_it_is() {
+    let dir = std::env::temp_dir().join(format!("axiom-cli-now-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create the workspace");
+    std::fs::write(dir.join("lib.py"), "def before():\n    pass\n").expect("write");
+    let axiom = |args: &[&str], refresh: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .args(args)
+            .current_dir(&dir)
+            .env("AXIOM_AUTO_REFRESH", refresh)
+            .output()
+            .expect("run axiom");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    assert!(axiom(&["scan", "--path", "."], "on").0);
+    std::fs::write(dir.join("lib.py"), "def after():\n    pass\n").expect("edit");
+
+    for args in [
+        ["symbol", "--path", "after"],
+        ["blast-radius", "--symbol", "after"],
+        ["search", "--query", "def after"],
+    ] {
+        let (ok, out, err) = axiom(&args, "on");
+        assert!(ok && out.contains("lib.py"), "{args:?}: {out}{err}");
+        assert!(!err.contains("Warning"), "{args:?}: {err}");
+    }
+    assert!(!axiom(&["symbol", "--path", "before"], "on").0);
+
+    // Told to leave the index as it was, it says what that means.
+    for args in [
+        ["symbol", "--path", "before"],
+        ["search", "--query", "nowhere"],
+    ] {
+        let (ok, _, err) = axiom(&args, "off");
+        assert!(ok, "{args:?}: {err}");
+        assert!(
+            err.contains("lib.py") && err.contains("axiom scan"),
+            "{err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

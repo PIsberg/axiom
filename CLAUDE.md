@@ -16,7 +16,7 @@ answer rather than about coverage.
 
 ```bash
 cargo build --release --bin axiom     # Windows needs the MSVC env loaded first, see below
-cargo test --release --all-targets    # 349 tests over 72 binaries; 346 run on Windows, see README
+cargo test --release --all-targets    # 481 tests over 87 binaries; 478 run on Windows, see README
 cargo test --test e2e_test            # one test file
 cargo test test_e2e_same_package      # one test by name substring
 ```
@@ -76,16 +76,18 @@ Dependencies run one way. `axiom-proto` is the leaf; nothing depends on `axiom-c
 
 ```
 axiom-proto ──► everything     wire types only: AstNode, CtopReport, ProvenanceAttestation
-axiom-ast   ──► core, crdt     the indexer: parsers, symbol graph, blast radius, Zoekt, disk I/O
+axiom-ast   ──► core           the indexer: parsers, symbol graph, blast radius, Zoekt, disk I/O
 axiom-vmm   ──► core           the evaluator: wasmtime (a sandbox) and native toolchains (not)
 axiom-crdt  ──► core           Tree-CRDT, the 3-way merge source writes use, swarm simulation
 axiom-core  ──► cli            the MCP server: tool schemas and dispatch
 axiom-cli                      clap subcommands, all of which drive AxiomMcpServer
 ```
 
-Source is 14,831 lines over 13 files as of 2026-09-11. Four files hold most of it:
-`axiom-ast/src/lib.rs` (4,999), `axiom-core/src/mcp.rs` (2,114), `axiom-vmm/src/native.rs` (2,025),
-`axiom-cli/src/main.rs` (2,007).
+Source is 19,653 lines over 27 files as of 2026-12-24. Four files hold most of it:
+`axiom-ast/src/lib.rs` (5,388), `axiom-core/src/mcp.rs` (2,408), `axiom-cli/src/main.rs` (2,110),
+`axiom-vmm/src/native.rs` (2,051).
+The smaller ones are each one subject: in axiom-ast `strip.rs`, `sources.rs`, `drift.rs`, `edit.rs` and
+`trigram.rs`, in axiom-core `resolve.rs`, `fresh.rs` and `source_write.rs`, in axiom-cli `serve.rs`.
 
 The CLI is not a separate code path. Every subcommand constructs an `AxiomMcpServer` and calls the
 same crates the MCP tools use, so a bug reproduced through `axiom blast-radius` is the same bug an
@@ -140,7 +142,7 @@ that touches one.
    same number. → `axiom-ast/CLAUDE.md`, `axiom-cli/CLAUDE.md`
 
 6. **Everything stored must be covered by the seal; everything caller-set and displayed must be
-   sanitised where it enters.** A new field on `ProvenanceAttestation` that is not in `seal_over`
+   sanitised where it enters.** A new field on `ProvenanceAttestation` that is not in `digest_for`
    is forgeable. → `axiom-proto/CLAUDE.md`, `axiom-core/CLAUDE.md`
 
 7. **Keys are portable or the index is machine-local.** Symbol keys are relative to the scan root,
@@ -153,6 +155,10 @@ that touches one.
 
 9. **Failures stay loud.** Persistence errors propagate rather than printing a success banner.
    A skipped gate is reported as skipped, not passed. → `axiom-ast/CLAUDE.md`
+
+10. **An answer is about the code as it is, or says that it is not.** Every request first looks whether
+    a file changed. An index, a ledger and a SCIP file may have been written by somebody else, so nothing
+    outside the tree is read on their word. → `axiom-core/CLAUDE.md`, `axiom-ast/CLAUDE.md`
 
 ## Where the reasoning lives
 

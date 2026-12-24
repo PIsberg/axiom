@@ -70,6 +70,25 @@ were captured from a running server rather than written from memory.
 A tool that cannot answer returns an `error` field rather than a plausible
 answer. That distinction is the point of most of what follows.
 
+An answer is about the code as it is when you ask. Files edited, added or removed
+since the last call are read again first, whoever changed them, so there is no
+need to run `axiom scan` after an edit. Where that is not possible the answer is
+from before the change, and carries a field that says so:
+
+```json
+"index_stale": {
+  "reason": "this answer is from before these files changed, and C:/work/shop was indexed from a SCIP file, which only its indexer can make again. Run that, and 'axiom scan --scip' on the result",
+  "changed_files": ["src/main/java/com/example/OrderService.java"],
+  "changed_count": 1
+}
+```
+
+Treat anything such an answer says about a file it names as unknown. The other
+reasons are `AXIOM_AUTO_REFRESH=off`, a tree that cannot be read, an index that
+was scanned from a directory outside its workspace, which is not read again, and
+an index written by an axiom from before this was recorded, which one
+`axiom scan` settles.
+
 ---
 
 ### 3.1 `axiom_query_symbol`
@@ -102,15 +121,22 @@ recorded no position, which is what a node inserted by hand through
 `source_text` is the symbol as its file reads now, from the declaration line to
 the end of its body, found again in the file rather than taken from the index's
 line numbers. Attributes, annotations, decorators and doc comments above the
-declaration are not part of it. It is what `axiom_apply_mutation` expects back
+declaration are not part of it unless the request sets `with_attributes`. It is what `axiom_apply_mutation` expects back
 as `base_content` when it writes the file. When the symbol cannot be located,
 because it was renamed or deleted since the scan, is declared twice under one
 key, or has a body whose end the brackets do not show, `source_text_unavailable`
 says which instead.
 
 A shorter name resolves when it identifies exactly one symbol: `validate_token`
-finds `pkg.Class::validate_token`. A name matching several returns the candidates
-instead of picking one, under `error` and `candidates`.
+finds `pkg.Class::validate_token`, and `Gate#isOpen` finds the
+`com.example.Gate#isOpen` a SCIP index holds. A name matching several returns the
+candidates instead of picking one, under `error` and `candidates`.
+
+The answer's `cas_ref` (`symbol@hash`) and `cas_uri` name the symbol as it was
+just read, so another agent can be handed the exact version. Any tool, resource
+or prompt that takes a symbol takes one of these, and refuses it as a hash
+mismatch once the symbol has changed. The text is tried as a name first, so a
+`#` inside a SCIP key is part of the name.
 
 A missing, blank or non-string `symbol_path` is an error, not a lookup for the
 empty string.
@@ -139,9 +165,11 @@ and is usually not worth it: at depth 2 one symbol went from 57 impacted tests t
 146 with no recall gain, and the overlap between the blast radii of unrelated
 symbols rose from 0.00 to 0.19.
 
-**Agent directive**: run the tests in `impacted_tests` rather than the whole
-suite. That is direct references plus calls through an accessor returning the
-type.
+**Agent directive**: while you work, run the tests in `impacted_tests` rather
+than the whole suite. That is direct references plus calls through an accessor
+returning the type. Run the whole suite once before the change is finished: when
+`axiom cache-validate` broke ten symbols of this repository on 2026-12-24, 240
+tests failed and depth 2 had named 84 of them.
 
 `tests_by_depth` goes further than `impacted_tests` does. Depth 2 and beyond are
 tests that reach the symbol through another function or class; they are surveyed
@@ -170,11 +198,11 @@ mentions in comment-stripped source, attributed to the function they sit in
 rather than to the file. Attribution by line is wrong for a nested function; the
 error it makes is charging a sibling rather than charging every test in the file.
 
-Measured on this repository on 2026-10-01 with
-`.github/scripts/blast_radius_stats.py`, 586 non-test symbols against 365 tests at
-depth 1: 332 symbols reach at least one test, and those select a mean of 14.0 and
-a median of 7, pruning a mean of 96.2% and a median of 98.1%. Mean pairwise
-Jaccard overlap between two symbols' answers is 0.02. The 254 symbols that reach
+Measured on this repository on 2026-12-24 with
+`.github/scripts/blast_radius_stats.py`, 790 non-test symbols against 484 tests at
+depth 1: 428 symbols reach at least one test, and those select a mean of 37.5 and
+a median of 7, pruning a mean of 92.3% and a median of 98.6%. Mean pairwise
+Jaccard overlap between two symbols' answers is 0.03. The 362 symbols that reach
 no test are the honest answer for a helper nothing exercises directly, not a
 claim that changing one is safe.
 
@@ -199,7 +227,7 @@ These figures move with the graph. Re-run the script rather than quoting them.
 
 Compile and run a snippet.
 
-* **Request**: `{"symbol_path": "auth::service::validate_token", "code_snippet": "assert!(validate_token(\"\"));"}`
+* **Request**: `{"symbol_path": "auth::service::validate_token", "code_snippet": "fn validate_token(t: &str) -> bool { t.len() > 10 }\nassert!(validate_token(\"\"));"}`
 * **Response (failure)**:
   ```json
   {
@@ -218,6 +246,11 @@ Compile and run a snippet.
   }
   ```
 
+The snippet has to bring everything it uses: the symbol names the language and
+is not linked in, so a snippet about a function carries that function's source,
+which is the `source_text` of a query. A Rust snippet with no `main` becomes the
+body of one, and each function it declares without parameters is called.
+
 The snippet is written out and run by the toolchain of the language the symbol
 was indexed from, so expect a few hundred milliseconds rather than microseconds,
 and real compiler errors for code that does not compile. Which toolchain ran it
@@ -225,7 +258,7 @@ is in `engine`.
 
 | Language of the symbol | Toolchain | `engine` |
 | --- | --- | --- |
-| Rust | `rustc`, then the compiled binary | `tier1_wasi_cranelift` |
+| Rust | `rustc --edition 2024`, then the compiled binary | `tier1_native_rustc` |
 | WAT or wasm snippet | wasmtime Cranelift | `tier1_wasi_cranelift` |
 | Python | `python3`, else `python` | `tier2_native_python` |
 | JavaScript | `node` | `tier2_native_node` |
@@ -253,6 +286,11 @@ outright. A command that has not finished after `AXIOM_EVAL_TIMEOUT_SECS`
 (default 30) is killed and reported as `TIMEOUT`, so a snippet that never
 terminates cannot hold the session open.
 
+**A WebAssembly module exports its entry point as `run`**, taking and returning
+nothing. It may import WASI preview 1, and it is given no files, network or
+environment. What it prints is in the report's `stdout` and `stderr`. Its memory
+is capped at `AXIOM_SANDBOX_MEMORY_LIMIT_MB`, 256 when unset.
+
 **The compile step is cached; the verdict is not.** Byte-identical source under
 the same toolchain and platform reuses the compiled artifact, and the report's
 `compile_cache` field says so: `hit` when the artifact was restored and the
@@ -275,8 +313,11 @@ Three answers mean nothing ran, and none of them is ever `PASSED`:
   network error is not a verdict on your code.
 * `EVALUATOR_UNAVAILABLE` with `AmbiguousSymbol` and a `candidates` list: the
   name matches several symbols, so which language to use is unknown. Name one.
+* `EVALUATOR_UNAVAILABLE` with `CheckNotRun`: the snippet defines a check such as
+  `def test_open():` and never calls it, which every toolchain here exits zero for.
+  Call it at the end of the snippet. In Rust, `#[test]` functions are run for you.
 
-In all three, run the project's own tests. Prefer `axiom_run_tests`, which runs
+Otherwise, run the project's own tests. Prefer `axiom_run_tests`, which runs
 them and sees the exit code itself; fall back to `axiom_record_verification` when
 you ran them some other way. `axiom_get_blast_radius` will name the tests.
 
@@ -313,7 +354,8 @@ record keeps the difference visible.
 
 Prefer `axiom_run_tests` where it applies. That one runs the command itself and
 records the outcome as `executed`, which axiom can vouch for; this one records
-`reported`, which it cannot.
+`reported`, which it cannot. A `task_id` axiom ran itself is refused here, so a
+run it saw fail cannot be reported over.
 
 ---
 
@@ -333,13 +375,32 @@ Apply a Tree-CRDT mutation and persist the symbol.
   ```
 
 Only the mutated symbol is written, under a lock, so an agent sharing the
-workspace does not lose its work to this one.
+workspace does not lose its work to this one. `symbol_path` may be a shorter
+name for one symbol, and the answer carries the full one; a name several symbols
+answer to changes none of them and returns its `candidates`. `node_id` defaults
+to the symbol. When the op log was written and the index could not be, the
+answer has an `error` and the status `INDEX_NOT_SAVED`: no other server sees the
+change.
+
+A symbol recorded this way is answered from the record until its source file
+changes, after which the file is right. With `speculative: true` nothing is written: the change is held in this server's
+memory (`STAGED`), and shows in its answers until the same symbol is sent with
+`commit_staged: true` or `rollback_staged: true`. A rollback puts back the symbol
+as it was before the first of the staged changes. A commit the op log could not
+take leaves the change staged; one it took cannot be rolled back.
 
 #### Writing the source file
 
 By default a mutation changes axiom's own records, the index and the op log,
-and no source file. With `write_source` it rewrites the symbol in its file too,
-and this is the mode for several agents working on the same code:
+and no source file. With `write_source` it changes the symbol in its file too,
+and this is the mode for several agents working on the same code. `edit` says
+what to do:
+
+| `edit` | Sends | Does |
+|---|---|---|
+| `replace` (default) | `base_content`, `content` | Writes the symbol's new text, merged with what changed there since |
+| `insert_after` | `content` | Adds a symbol below this one, which stays as it is |
+| `delete` | `base_content` | Takes the symbol out, with its attributes and doc comment |
 
 * **Request**: `{"symbol_path": "validate_token", "write_source": true, "base_content": "<source_text as you read it>", "content": "<the whole symbol as you want it>"}`
 * **Response**, written:
@@ -365,7 +426,7 @@ and this is the mode for several agents working on the same code:
   }
   ```
 
-`base_content` is required. The symbol is found again in the file as it reads
+`base_content` is required to replace a symbol. The symbol is found again in the file as it reads
 now and your change is merged with whatever changed there since you read it:
 edits to different lines are both kept, in the order the lines already had, and
 edits to the same lines, or an insertion touching another agent's edit, are
@@ -374,14 +435,33 @@ line another agent changed in between, which is the loss this exists to
 prevent. On `CONFLICT`, make your change to `current_content` and send it again
 with `current_content` as the new `base_content`.
 
+To change what is written above the declaration, set `with_attributes` on the
+query and on the write. Both texts then start at the attributes, decorators and
+doc comment. A comment set apart by a blank line is not taken for the symbol's
+own, except Rust's `///`.
+
+A deletion always takes those along, since left behind they would belong to the
+next symbol. So its `base_content` is what a query with `with_attributes`
+returns, and anything else is a `CONFLICT` whose `current_content` is what would
+go. It answers `DELETED`. Ask for the blast radius first: afterwards nothing is
+left to ask about.
+
+`insert_after` adds `content` as you indent it, and answers with the new symbol's
+key as `symbol_path`. Two agents adding different symbols in the same place both
+get theirs in. A symbol the file already declares is refused, so a request sent
+twice adds it once.
+
+No edit may change what the rest of the file declares. Text whose brackets do
+not close each other, whose comment runs on, or that takes a neighbour out of its
+class is refused with the file untouched. A replacement under a new name is a
+rename, and the answer lists what it declares in `now_declares`; the callers are
+yours to change.
+
 Writes to source files are serialised per workspace, so a second writer always
 merges against the first one's result. Every outcome, `CONFLICT` included, is
 appended to `.axiom/source_writes.jsonl` with the caller's `agent_identity`
 (checked where it enters, as for attestations), which is what `axiom dashboard`
-shows. The file keeps its line endings. The
-index's line numbers for other symbols in the same file are not recomputed,
-since a write never relies on them; `axiom scan` refreshes them. `write_source`
-cannot be combined with `speculative`, `commit_staged` or `rollback_staged`.
+shows. The file keeps its line endings. `write_source` cannot be combined with `speculative`, `commit_staged` or `rollback_staged`.
 
 ---
 
@@ -417,8 +497,9 @@ Record the provenance of a change.
     "ctop_proof_hash": "eval_1f4",
     "parent_merkle_root": "merkle_root_prev_77a1",
     "commit_merkle_root": "merkle_root_1a9dab4c",
-    "previous_seal": "blake3_seal_0147bb",
-    "seal": "blake3_seal_26ba03bb89e57ade9e0ca6214daeb22f",
+    "prompt_digest": "blake3:94acb43d669d4517402dbc86ce8fe36a0b1c17e18a41f0cfab306d09e53943b3",
+    "previous_seal": "blake3_seal_v2_0147bb",
+    "seal": "blake3_seal_v2_26ba03bb",
     "signature": "ddcc139ce344",
     "public_key": "2c37bfc05ad1",
     "agent_identity": "claude-code",
@@ -428,10 +509,20 @@ Record the provenance of a change.
 
 `ctop_task_id` must name a check this server performed or was told about. A task
 it has no record of, or one that failed, is refused with an `error` explaining
-which of the two paths to take.
+which of the two paths to take. So is a check that named a different symbol, and
+a test run whose symbol has been edited since: the code as it is now is not the
+code those tests saw. The attributes or annotations above it count as part of it. For a run that named no symbol, an edit anywhere in the symbol's file since
+it started counts. A symbol the index does not hold has no file to compare, and its
+`verification_detail` says so.
 
-`seal` is a BLAKE3 digest over the record, so it shows the record is unaltered
-and nothing about who wrote it. `signature` and `public_key` are present when a
+`symbol_path` in the record is the symbol's full key, whatever shorter name the
+request used. `axiom verify` takes either, and refuses a shorter name that several
+symbols answer to, recorded or only indexed.
+
+`seal` is a BLAKE3 digest over every other field but `signature`, so it shows,
+without the prompt, that the record is unaltered, and nothing about who wrote it.
+A seal without `v2` is from an older axiom and was made over the prompt itself:
+only `axiom verify --prompt` can check that one. `signature` and `public_key` are present when a
 signing key was configured through `AXIOM_SIGNING_KEY_FILE`. `previous_seal`
 chains the record to the one before it, so removing a record from the ledger is
 visible.
@@ -497,6 +588,7 @@ axiom watched happen.
     "task_id": "run_01",
     "status": "PASSED",
     "passed": true,
+    "tests_executed": 2,
     "recorded_as": "executed",
     "command": "cargo test --test e2e_test search_modes",
     "stdout": "...last 40 lines...",
@@ -505,8 +597,17 @@ axiom watched happen.
   }
   ```
 
-`command` is required; `task_id` is generated if omitted; `symbol_path` is
-recorded for context.
+`command` is required; `task_id` is generated if omitted. With a `symbol_path`,
+the run can be attested for that symbol only, and only while its source is what
+it was when the tests started. Leave it out when one run covers several symbols;
+the record then says that none was named.
+
+**A command that succeeds without running a test answers `NO_TESTS_RAN`** and
+records nothing, because a filter with a typo in it exits zero in most runners.
+`tests_executed` is read from the summary that cargo, go, pytest, unittest,
+Maven, node, deno, vitest or ctest printed, and skipped tests are not in it. It
+is `null` when the output gives no number, as `go test` without `-v` does not, and
+the record says that too.
 
 **Build the command from what `axiom_get_blast_radius` named**, so only the
 affected tests run. That is the whole point of pairing the two:
@@ -539,7 +640,7 @@ carries a claim.
 | `axiom eval --symbol <SYM> -c <CODE>` | Compiles and runs a snippet in the symbol's own language, exiting non-zero if it fails or if nothing could be run. Not a sandbox outside WebAssembly |
 | `axiom symbol --path <SYM>` | Queries AST node metadata and type signatures |
 | `axiom blast-radius --symbol <SYM> [--depth N] [--format text\|json\|dot]` | The tests that can reach a symbol, and the percentage pruned. `json` is the whole answer with its causal paths; `dot` draws those paths for Graphviz, `\| dot -Tsvg > radius.svg` |
-| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and checks the blast radius selected every test that really failed |
+| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select. Tests that fail without a change are left out |
 | `axiom cache-audit --path <DIR>` | Measures what a verdict cache would decide against what the blast radius selects, without caching anything or skipping any test |
 | `axiom bench --iterations <N>` | Measures how long one Rust evaluation takes on this machine, reporting min, median, max and mean |
 | `axiom demo` | Runs live end-to-end agent workflow demonstration |
@@ -547,7 +648,7 @@ carries a claim.
 | `axiom verify --symbol <SYM> --prompt <P> [--trusted-key K]` | Looks the provenance record up, checks the chain, and checks the signature against a signer you name |
 | `axiom keygen --out <PATH>` | Generates an Ed25519 keypair for signing provenance records. Keep the private key outside any workspace you index |
 | `axiom mcp-config` | Outputs ready-to-copy JSON configuration for AI IDEs |
-| `axiom scan --path <DIR>` | Scans and indexes a real codebase into the Merkle AST store |
+| `axiom scan --path <DIR>` | Scans and indexes a real codebase into the Merkle AST store. Follows the tree's `.gitignore` files; a `.ignore` file overrides them |
 | `axiom scan --scip <FILE> --path <DIR>` | Ingests a precise SCIP index instead of the heuristic line scan |
 | `axiom search --query <STR> [--mode literal\|regex\|auto]` | Trigram text search across the repository. Literal by default |
 | `axiom watch --path <DIR> [--interval-ms N] [--once]` | Re-indexes the tree when it changes, polling a cheap fingerprint between scans |
@@ -577,7 +678,7 @@ LEDGER  3 records · chain breaks at #2 · none signed · 3 reported
   ✗ #2  target  reported  unsigned  alice  8m ago
       names predecessor 2b32c1a129, but #1 seals as 2b32fe4773: a record was removed or reordered
   ✓ #3  target  reported  unsigned  alice  7m ago
-    links are checked here; a seal needs its prompt: axiom verify --symbol S --prompt P
+    whether a record is for a prompt: axiom verify --symbol S --prompt P
 
 BLAST  src/lib.rs::helper  2 of 2 tests · 0.0% pruned
   helper  src/lib.rs
@@ -594,11 +695,11 @@ BLAST  src/lib.rs::helper  2 of 2 tests · 0.0% pruned
   symbol was refused, and names them: Carol's write landed after Bob's was
   refused, but Bob's change is still not in the file. Yellow means several
   agents wrote the symbol; green, one.
-* **Ledger** reads `.axiom/attestations.json` and checks that each record names
-  the seal of the one before it, which is how a removed or reordered record
-  shows. It does not check seals or signatures: both are computed over the
-  prompt, which the ledger does not store, so that stays with `axiom verify
-  --prompt`.
+* **Ledger** reads `.axiom/attestations.json` and checks each record's seal and
+  signature, which is how an edited record shows, and that it names the seal of
+  the one before it, which is how a removed or reordered one does. A `?` marks a
+  record from an older axiom, whose seal needs its prompt. Whether a signature
+  is by somebody you trust stays with `--trusted-key`.
 * **Blast**, with `--symbol`, draws the path from the symbol to each test within
   `--depth`, from the same paths `axiom blast-radius --format dot` exports, and
   counts the tests that reach it deeper.

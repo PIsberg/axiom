@@ -3,7 +3,7 @@
 Open-standard agent plugin for Antigravity, Claude Code, Cursor, Windsurf, and Model Context Protocol (MCP) clients.
 
 ## Features
-- **In-Memory Merkle AST CAS**: Sub-millisecond symbol queries, signatures, and dependency tracking.
+- **In-Memory Merkle AST CAS**: Symbol queries, signatures and dependency tracking over the code as it is now: about 10 ms on 115 files, 0.2 s on 3,314.
 - **Topological Blast Radius**: 80–99% test pruning by targeting only direct and transitive dependents.
 - **Sub-Second Multi-Language Sandbox**: Instant evaluation for Java, Rust, Python, TypeScript, JavaScript, Go, Kotlin, Scala, and WASM.
 - **Tree-CRDT Multi-Agent Mutation**: Conflict-free concurrent multi-agent swarms.

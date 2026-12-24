@@ -1,3 +1,5 @@
+use crate::resolve::Unresolved;
+use crate::source_write::SourceEdit;
 use anyhow::Result;
 use axiom_ast::{AstIndex, SearchMode};
 pub use axiom_crdt;
@@ -46,9 +48,10 @@ const MAX_AGENT_IDENTITY: usize = 128;
 /// What an agent is meant to do with these tools, and in what order. Returned
 /// from `initialize`, which is where MCP expects a server to say so.
 const INSTRUCTIONS: &str = "\
-Axiom indexes a codebase into a symbol graph and answers queries against it. The \
-index is a snapshot from `axiom scan`; it does not track edits made since, so a \
-result reflects the code as last scanned.
+Axiom indexes a codebase into a symbol graph and answers queries against it. Files \
+edited since the last call are read again before a call is answered, so a result \
+is about the code as it is. When it cannot be, the answer has an index_stale \
+field that says why and names the changed files.
 
 A change to one symbol is checked like this:
 1. axiom_query_symbol to read a symbol, its signature and its dependencies. A \
@@ -59,13 +62,14 @@ is affected.
 3. axiom_eval_patch to compile and run a snippet in the language of the symbol's \
 file. It never returns PASSED for something that did not run, and the snippet \
 runs with a confined environment.
-4. Either attest against that run, or run the project's own tests and report the \
-outcome with axiom_record_verification, then axiom_attest_commit. A record is \
-only issued for a check that happened and passed, and says whether axiom ran it \
-or an agent reported it.
+4. Either attest against that run, or run the project's own tests with \
+axiom_run_tests, then axiom_attest_commit. Report a check axiom could not run \
+with axiom_record_verification. A record is only issued for a check that \
+happened and passed, and says whether axiom ran it or an agent reported it.
 
-axiom_apply_mutation records a Tree-CRDT change, and axiom_search_regex searches \
-source text.";
+axiom_apply_mutation records a Tree-CRDT change. With write_source it changes, adds \
+or deletes a symbol in its file, and keeps what other agents wrote there meanwhile. \
+axiom_search_regex searches source text.";
 
 /// The identity a caller asked to be recorded as, or an error naming the field.
 ///
@@ -142,24 +146,23 @@ pub fn load_attestations() -> Result<Vec<ProvenanceAttestation>> {
 /// As above, from an explicit ledger. Kept separate so a caller that must not
 /// touch the working directory, a test above all, can point somewhere else.
 pub fn load_attestations_from(path: &std::path::Path) -> Result<Vec<ProvenanceAttestation>> {
-    // A missing or empty ledger is an empty one. A file with content that yields
-    // no records is corruption, and `load_records` returns None for it, so this
-    // reports an error rather than reading a damaged ledger as nothing attested.
-    if !path.exists() {
-        return Ok(Vec::new());
+    read_log(path)
+}
+
+/// Every record in a log another process may be appending to. A missing or blank
+/// file is an empty log. One with content that yields no record is damaged, and
+/// is an error rather than an empty log, because the callers go on to write.
+fn read_log<T: DeserializeOwned>(path: &std::path::Path) -> Result<Vec<T>> {
+    if let Some(records) = load_records(path) {
+        return Ok(records);
     }
-    match load_records(path) {
-        Some(records) => Ok(records),
-        None => {
-            if std::fs::read_to_string(path)
-                .map(|r| r.trim().is_empty())
-                .unwrap_or(true)
-            {
-                Ok(Vec::new())
-            } else {
-                anyhow::bail!("{path:?} exists but no attestation records could be read from it")
-            }
-        }
+    match std::fs::read_to_string(path) {
+        Ok(raw) if raw.trim().is_empty() => Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Ok(_) => anyhow::bail!(
+            "{path:?} exists but no records could be read from it. Restore it, or move it aside to start a new one."
+        ),
+        Err(e) => anyhow::bail!("{path:?} could not be read: {e}"),
     }
 }
 
@@ -230,9 +233,10 @@ fn is_array_format(path: &std::path::Path) -> bool {
 /// The append is not a rename-over-whole-file, so it does not rewrite every
 /// record on every write, which was O(n) per append and O(n^2) over a session.
 /// The cost is that a crash mid-append can leave a torn final line, which the
-/// loaders skip. Callers hold the index lock across the read-check-append, so
+/// loaders skip, and which is closed off here first: appended to, it would take
+/// this record with it. Callers hold the index lock across the read-check-append, so
 /// two agents do not interleave.
-fn append_record<T: Serialize + DeserializeOwned>(
+pub(crate) fn append_record<T: Serialize + DeserializeOwned>(
     path: &std::path::Path,
     record: &T,
 ) -> std::io::Result<()> {
@@ -240,7 +244,7 @@ fn append_record<T: Serialize + DeserializeOwned>(
         std::fs::create_dir_all(parent)?;
     }
     if path.exists() && is_array_format(path) {
-        let existing: Vec<T> = load_records(path).unwrap_or_default();
+        let existing: Vec<T> = read_log(path).map_err(std::io::Error::other)?;
         let mut buf = String::new();
         for r in &existing {
             buf.push_str(&serde_json::to_string(r).map_err(std::io::Error::other)?);
@@ -250,11 +254,20 @@ fn append_record<T: Serialize + DeserializeOwned>(
     }
     let mut line = serde_json::to_string(record).map_err(std::io::Error::other)?;
     line.push('\n');
-    use std::io::Write;
+    use std::io::{Read, Seek, SeekFrom, Write};
     let mut file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)?;
+    if file.metadata()?.len() > 0 {
+        let mut last = [0u8];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            line.insert(0, '\n');
+        }
+    }
     file.write_all(line.as_bytes())?;
     file.flush()?;
     Ok(())
@@ -292,7 +305,7 @@ pub fn append_attestation_to(
     // cover the link check too: a tail read before the lock can be stale by the
     // time the write happens.
     let _lock = axiom_ast::IndexLock::acquire(path)?;
-    let all = load_attestations_from(path).unwrap_or_default();
+    let all = load_attestations_from(path)?;
 
     let tail = all.last().map(|a| a.seal.as_str()).unwrap_or("");
     if attestation.previous_seal != tail {
@@ -353,17 +366,16 @@ fn test_timeout() -> std::time::Duration {
 }
 
 pub fn configured_signing_key() -> Option<String> {
-    if let Ok(key) = std::env::var("AXIOM_SIGNING_KEY") {
-        if !key.trim().is_empty() {
-            return Some(key.trim().to_string());
-        }
+    if let Ok(key) = std::env::var("AXIOM_SIGNING_KEY")
+        && !key.trim().is_empty()
+    {
+        return Some(key.trim().to_string());
     }
-    if let Ok(path) = std::env::var("AXIOM_SIGNING_KEY_FILE") {
-        if let Ok(contents) = std::fs::read_to_string(&path) {
-            if !contents.trim().is_empty() {
-                return Some(contents.trim().to_string());
-            }
-        }
+    if let Ok(path) = std::env::var("AXIOM_SIGNING_KEY_FILE")
+        && let Ok(contents) = std::fs::read_to_string(&path)
+        && !contents.trim().is_empty()
+    {
+        return Some(contents.trim().to_string());
     }
     None
 }
@@ -396,6 +408,41 @@ fn required_str<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
     }
 }
 
+/// Read a required argument that is stored and later shown as one line.
+///
+/// `axiom verify` prints a record as a column of labelled lines, so a name with
+/// a newline in it could add a `Checked by: sandbox` line of its own.
+fn required_line<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
+    let line = required_str(args, name)?;
+    match line.chars().find(|c| c.is_control()) {
+        Some(bad) => Err(format!(
+            "{name} must be a single printable line; it contains {bad:?}"
+        )),
+        None => Ok(line),
+    }
+}
+
+/// A command as the one line a record shows it on. Escaped and not refused,
+/// because a command of several lines is a command that runs.
+fn on_one_line(command: &str) -> String {
+    let mut line = String::with_capacity(command.len());
+    for c in command.trim().chars() {
+        if c.is_control() {
+            line.extend(c.escape_default());
+        } else {
+            line.push(c);
+        }
+    }
+    line
+}
+
+/// Whether a file was written after `moment`, or cannot be asked.
+fn changed_after(file: &str, moment: std::time::SystemTime) -> bool {
+    std::fs::metadata(file)
+        .and_then(|meta| meta.modified())
+        .map_or(true, |written| written > moment)
+}
+
 /// Read an optional count, distinguishing "absent" from "present and unusable".
 ///
 /// The distinction is the whole point. `as_u64()` returns `None` for a negative
@@ -424,7 +471,7 @@ fn optional_count(args: &Value, name: &str, default: usize) -> Result<usize, Str
 ///
 /// `"true"` is a string, and `as_bool()` reads it as absent, so a caller who
 /// quoted the value was silently given the default and the opposite behaviour.
-fn optional_flag(args: &Value, name: &str, default: bool) -> Result<bool, String> {
+pub(crate) fn optional_flag(args: &Value, name: &str, default: bool) -> Result<bool, String> {
     match args.get(name) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(b)) => Ok(*b),
@@ -440,88 +487,31 @@ pub fn crdt_op_log_path() -> PathBuf {
     find_axiom_dir().join("crdt_ops.json")
 }
 
-/// Where the binary Tree-CRDT operation log lives, beside the index it describes.
-pub fn crdt_op_log_binary_path() -> PathBuf {
-    find_axiom_dir().join("crdt_ops.bin")
+/// Every operation recorded so far.
+pub fn load_crdt_ops(path: &std::path::Path) -> Result<Vec<axiom_crdt::TreeOp>> {
+    read_log(path)
 }
 
-/// Load binary operations from length-prefixed stream.
-pub fn load_crdt_ops_binary(path: &std::path::Path) -> Vec<axiom_crdt::TreeOp> {
-    if !path.exists() {
-        return Vec::new();
-    }
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(_) => return Vec::new(),
-    };
-    let mut offset = 0;
-    let mut ops = Vec::new();
-    while offset + 4 <= bytes.len() {
-        let len = u32::from_le_bytes([
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ]) as usize;
-        offset += 4;
-        if offset + len > bytes.len() {
-            break;
-        }
-        if let Ok(op) = axiom_crdt::TreeOp::decode_binary(&bytes[offset..offset + len]) {
-            ops.push(op);
-        }
-        offset += len;
-    }
-    ops
-}
-
-/// Every operation recorded so far. Checks binary op log first, falling back to JSON.
-pub fn load_crdt_ops(path: &std::path::Path) -> Vec<axiom_crdt::TreeOp> {
-    let bin_path = path.with_extension("bin");
-    if bin_path.exists() {
-        let bin_ops = load_crdt_ops_binary(&bin_path);
-        if !bin_ops.is_empty() {
-            return bin_ops;
-        }
-    }
-    load_records(path).unwrap_or_default()
-}
-
-fn append_crdt_op_binary_unlocked(path: &std::path::Path, op: &axiom_crdt::TreeOp) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    let bin = op.encode_binary();
-    file.write_all(&(bin.len() as u32).to_le_bytes())?;
-    file.write_all(&bin)?;
-    file.flush()?;
-    Ok(())
-}
-
-/// Append one operation to the binary op log.
-pub fn append_crdt_op_binary(path: &std::path::Path, op: &axiom_crdt::TreeOp) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let _lock = axiom_ast::IndexLock::acquire(path)?;
-    append_crdt_op_binary_unlocked(path, op)
-}
-
-/// Append one operation. Writes both JSON and high-speed binary wire logs.
+/// Append one operation.
 pub fn append_crdt_op(path: &std::path::Path, op: &axiom_crdt::TreeOp) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let _lock = axiom_ast::IndexLock::acquire(path)?;
     append_record(path, op)?;
-    let bin_path = path.with_extension("bin");
-    let _ = append_crdt_op_binary_unlocked(&bin_path, op);
     Ok(())
+}
+
+/// Every fix recorded in a workspace's patch memory, by fingerprint.
+type FixCache = HashMap<String, Vec<axiom_proto::VerifiedFixCandidate>>;
+
+fn load_fix_cache(path: &std::path::Path) -> Result<FixCache> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map_err(|e| anyhow::anyhow!("{path:?} exists but does not parse: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FixCache::new()),
+        Err(e) => Err(anyhow::anyhow!("{path:?} could not be read: {e}")),
+    }
 }
 
 /// A check that was performed before a provenance record was issued.
@@ -533,6 +523,14 @@ pub struct Verification {
     /// first and is only repeating the second.
     pub kind: String,
     pub detail: String,
+    /// The symbol the check was about, when it named one.
+    pub symbol: Option<String>,
+    /// What was written above that symbol and its source, when axiom ran the
+    /// check on it, so a record issued later can tell whether the code is still
+    /// the code that was checked.
+    pub source: Option<(String, String)>,
+    /// When the project's tests started, for the code they were run on.
+    pub started: Option<std::time::SystemTime>,
 }
 
 /// One outcome of a source write, as `.axiom/source_writes.jsonl` records it:
@@ -559,7 +557,9 @@ pub struct StagedMutation {
     pub node_id: String,
     pub symbol_path: String,
     pub content: String,
-    pub original_signature: Option<String>,
+    /// The symbol as it was before anything was staged on it, or `None` when
+    /// staging is what added it.
+    pub original: Option<axiom_proto::AstNode>,
     pub timestamp: u64,
 }
 
@@ -583,7 +583,7 @@ pub struct AxiomMcpServer {
     /// In-memory speculative mutation overlay.
     pub staged_mutations: Arc<RwLock<HashMap<String, StagedMutation>>>,
     /// Historical patch memory linking diagnostic fingerprints to verified fixes.
-    pub verified_fix_cache: Arc<RwLock<HashMap<String, Vec<axiom_proto::VerifiedFixCandidate>>>>,
+    pub verified_fix_cache: Arc<RwLock<FixCache>>,
     pub ast_index: Arc<AstIndex>,
     pub wasi_engine: Arc<WasiEngine>,
     pub tree_crdt: Arc<TreeCrdt>,
@@ -597,6 +597,11 @@ pub struct AxiomMcpServer {
     /// the next read would not look. Recording the directory here and deriving
     /// every path from it keeps the two together.
     axiom_dir: PathBuf,
+    /// The op log as this last replayed it, and the lock under which the index
+    /// is brought up to date. See `fresh.rs`.
+    pub(crate) replayed: std::sync::Mutex<crate::fresh::Replayed>,
+    /// The symbols that have left the index while this was running, and when.
+    pub(crate) gone: RwLock<HashMap<String, std::time::SystemTime>>,
 }
 
 impl AxiomMcpServer {
@@ -675,233 +680,157 @@ impl AxiomMcpServer {
         self.axiom_dir.join("fix_cache.json")
     }
 
+    /// Where this server's files are.
+    pub(crate) fn axiom_dir(&self) -> &std::path::Path {
+        &self.axiom_dir
+    }
+
     /// Add a symbol's source, as its file reads now, to a query answer.
     ///
-    /// This is the `base_content` a write with `write_source` needs, so it is
-    /// cut by the same `locate_source` the write uses. A symbol that cannot be
-    /// located gets the reason instead, which is also why a write would refuse.
-    fn attach_source_text(&self, answer: &mut Value, symbol: &str) {
-        let located = self
-            .ast_index
-            .file_of_symbol(symbol)
-            .ok_or_else(|| format!("{symbol} was not indexed from a file"))
-            .and_then(|file| {
-                let text = std::fs::read_to_string(&file)
-                    .map_err(|e| format!("could not read {file}: {e}"))?
-                    .replace("\r\n", "\n");
-                let (start, end) = self.ast_index.locate_source(symbol, &text)?;
-                Ok(text.lines().collect::<Vec<_>>()[start..end].join("\n"))
-            });
-        match located {
+    /// This is the `base_content` a source write needs, so it is cut by the same
+    /// `source_extent` the write uses. A symbol that cannot be located gets the
+    /// reason instead, which is also why a write would refuse.
+    fn attach_source_text(&self, answer: &mut Value, symbol: &str, with_attributes: bool) {
+        let source = self.locate_now(symbol).map(|(text, at)| {
+            let from = if with_attributes {
+                at.leading
+            } else {
+                at.start
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            lines[from..at.end].join("\n")
+        });
+        match source {
             Ok(source) => answer["source_text"] = json!(source),
             Err(why) => answer["source_text_unavailable"] = json!(why),
         }
     }
 
-    /// Write one symbol's new text into its file, merged with whatever changed
-    /// there since the caller read it.
-    ///
-    /// `base` is the symbol's text as the caller read it, `content` the text it
-    /// wants. The symbol is found again in the file as it reads now, and the
-    /// caller's change is merged with every change made there since: applied
-    /// when the two touch different lines, refused with both versions when they
-    /// touch the same ones. Writing `content` as sent would discard whatever
-    /// another agent wrote in between, silently, which is the one outcome this
-    /// exists to prevent.
-    ///
-    /// Writes to source are serialised through one lock per workspace, held
-    /// from the read through the op-log append, so a second writer always reads
-    /// the first one's result and the op log orders the writes as the file did.
-    fn write_symbol_source(
-        &self,
-        symbol: &str,
-        base: &str,
-        content: &str,
-        node_id: Option<&str>,
-        agent: &str,
-    ) -> Value {
-        let Some(node) = self.ast_index.get_symbol(symbol) else {
-            let candidates = self.ast_index.candidates_for(symbol);
-            return json!({
-                "error": format!("{symbol} is not in the index, or names more than one symbol; a write needs exactly one"),
-                "candidates": candidates.iter().take(10).collect::<Vec<_>>()
-            });
-        };
-        let canonical = node.symbol_path.clone();
-        let Some(file) = self.ast_index.file_of_symbol(&canonical) else {
-            return json!({ "error": format!("{canonical} was not indexed from a file, so there is nothing to write") });
-        };
+    /// A symbol's file as it reads now, and where the symbol is in it.
+    fn locate_now(&self, symbol: &str) -> Result<(String, axiom_ast::SourceExtent), String> {
+        let file = self
+            .ast_index
+            .file_of_symbol(symbol)
+            .ok_or_else(|| format!("{symbol} was not indexed from a file"))?;
+        let text = std::fs::read_to_string(&file)
+            .map_err(|e| format!("could not read {file}: {e}"))?
+            .replace("\r\n", "\n");
+        let at = self.ast_index.source_extent(symbol, &text)?;
+        Ok((text, at))
+    }
 
-        let _lock = match axiom_ast::IndexLock::acquire(&self.axiom_dir.join("source_writes")) {
-            Ok(lock) => lock,
-            Err(e) => {
-                return json!({ "error": format!("could not lock the workspace for a source write: {e}") });
-            }
-        };
-
-        let raw = match std::fs::read_to_string(&file) {
-            Ok(text) => text,
-            Err(e) => return json!({ "error": format!("could not read {file}: {e}") }),
-        };
-        // A file is written back with the line endings it had. One that mixes
-        // them cannot be, without rewriting lines nobody touched.
-        let crlf = raw.contains("\r\n");
-        let text = raw.replace("\r\n", "\n");
-        if crlf && raw.matches("\r\n").count() != raw.matches('\n').count() {
-            return json!({ "error": format!("{file} mixes CRLF and LF line endings; writing it would change lines outside {canonical}") });
-        }
-
-        let (start, end) = match self.ast_index.locate_source(&canonical, &text) {
-            Ok(range) => range,
-            Err(why) => return json!({ "error": why }),
-        };
+    /// What is written above a symbol's declaration, and its source. The first
+    /// holds its attributes, annotations and decorators, which decide whether
+    /// and how the second is compiled.
+    fn source_and_what_is_above(&self, symbol: &str) -> Result<(String, String), String> {
+        let (text, at) = self.locate_now(symbol)?;
         let lines: Vec<&str> = text.lines().collect();
-        let current = lines[start..end].join("\n");
-        let norm = |s: &str| s.replace("\r\n", "\n").trim_end_matches('\n').to_string();
-        let (base, content) = (norm(base), norm(content));
+        // Whatever touches the declaration counts too, read as an attribute or
+        // not: an `#if` or a spelling the walk does not know is no less a change.
+        let touching = lines[..at.start]
+            .iter()
+            .rposition(|line| line.trim().is_empty())
+            .map_or(0, |blank| blank + 1);
+        Ok((
+            lines[at.above.min(touching)..at.start].join("\n"),
+            lines[at.start..at.end].join("\n"),
+        ))
+    }
 
-        let (merged, has_conflicts) = axiom_crdt::merge_statements_3way(&base, &current, &content);
-        if has_conflicts {
-            let mut answer = json!({
-                "error": format!("CONFLICT: {canonical} changed since you read it, on the lines you are changing. {file} was not written."),
-                "status": "CONFLICT",
-                "symbol_path": canonical,
-                "file": file,
-                "current_content": current,
-                "conflict_preview": merged,
-                "how_to_resolve": "In conflict_preview, LOCAL is the file as it reads now and REMOTE is your content. Make your change to current_content and send it again with base_content set to current_content."
-            });
-            self.log_source_write(&mut answer, &canonical, agent, "conflict");
-            return answer;
+    /// What a check and the record resting on it are compared by: the symbol's
+    /// key, or the caller's own words for one the index does not hold.
+    fn subject(&self, name: &str) -> Result<String, Unresolved> {
+        match self.resolve_symbol(name) {
+            Ok(node) => Ok(node.symbol_path),
+            Err(Unresolved::Unknown { name }) => Ok(name),
+            Err(refused) => Err(refused),
         }
-        let merged_since_read = base != current;
+    }
 
-        if merged != current {
-            let mut out: Vec<&str> = lines[..start].to_vec();
-            out.extend(merged.lines());
-            out.extend(&lines[end..]);
-            let mut written = out.join("\n");
-            if text.ends_with('\n') {
-                written.push('\n');
-            }
-            if crlf {
-                written = written.replace('\n', "\r\n");
-            }
-            if let Err(e) =
-                axiom_ast::write_atomically(std::path::Path::new(&file), written.as_bytes())
-            {
-                return json!({ "error": format!("could not write {file}: {e}") });
-            }
+    /// Whether a check still says something about `symbol`, or why it does not.
+    fn check_covers(&self, check: &Verification, symbol: &str) -> Result<(), String> {
+        if let Some(checked) = &check.symbol
+            && checked != symbol
+        {
+            return Err(format!(
+                "the check was about {checked} and the record would be about {symbol}. Run a check of {symbol}, or run the tests without a symbol_path when one run covers several symbols"
+            ));
         }
+        // By the symbol's own text where the run held on to it, so another
+        // agent's edit elsewhere in the file does not matter. Otherwise by the
+        // file, which is all there is to go on.
+        let changed = match (&check.source, check.started) {
+            (Some(then), _) => self.source_and_what_is_above(symbol).as_ref() != Ok(then),
+            (None, Some(started)) => match self.ast_index.file_of_symbol(symbol) {
+                Some(file) => changed_after(&file, started),
+                None => self.gone_since(symbol, started),
+            },
+            (None, None) => false,
+        };
+        if changed {
+            return Err(format!(
+                "{symbol} has changed since the check ran, so the code as it is now has not been checked. Run the check again, with symbol_path set to compare that symbol and not its whole file"
+            ));
+        }
+        Ok(())
+    }
 
-        // Catch up with what other agents recorded, so this operation's Lamport
-        // stamp is later than theirs and last-writer-wins agrees with the file.
-        for op in load_crdt_ops(&self.op_log_path()) {
+    /// Catch up with what other agents recorded, so the next operation's Lamport
+    /// stamp is later than theirs and last-writer-wins agrees with the order the
+    /// changes were made in.
+    pub(crate) fn replay_op_log(&self) -> Result<()> {
+        for op in load_crdt_ops(&self.op_log_path())? {
             self.tree_crdt.apply_op(op);
         }
-        let op = self.tree_crdt.insert_node(
-            "root",
-            node_id.unwrap_or(&canonical),
-            &canonical,
-            &node.kind,
-            &merged,
-        );
-        if let Err(e) = append_crdt_op(&self.op_log_path(), &op) {
-            return json!({
-                "error": format!("{file} was written, but the mutation could not be recorded in the op log: {e}"),
-                "status": "WRITTEN",
-                "file": file
-            });
-        }
+        Ok(())
+    }
 
-        let declaration = merged.lines().next().unwrap_or_default().trim().to_string();
-        self.ast_index.index_node_at(
-            &canonical,
-            &node.kind,
-            &declaration,
-            &merged,
-            node.dependencies.clone(),
-            Some((start, start)),
-        );
-        let mut answer = json!({
-            "status": "WRITTEN",
-            "symbol_path": canonical,
-            "file": file,
-            "lines": [start + 1, start + merged.lines().count().max(1)],
-            "merged_with_changes_since_read": merged_since_read,
-            "crdt_op": op,
-            "new_merkle_root": self.tree_crdt.compute_tree_merkle_root()
-        });
-        if let Err(e) = self
-            .ast_index
-            .persist_symbol(&self.index_path(), &canonical)
-        {
-            answer["index_not_saved"] = json!(e.to_string());
+    /// Record a change to one symbol in the op log and the index, leaving its
+    /// file alone. `status` is what to answer once both have been written.
+    fn record_mutation(&self, symbol: &str, node_id: &str, content: &str, status: &str) -> Value {
+        if let Err(e) = self.replay_op_log() {
+            return json!({ "error": format!("nothing was changed: {e}") });
         }
-        let outcome = if merged_since_read {
-            "merged"
-        } else {
-            "written"
-        };
-        self.log_source_write(&mut answer, &canonical, agent, outcome);
+        let kind = self
+            .ast_index
+            .get_symbol(symbol)
+            .map_or_else(|| "function".to_string(), |node| node.kind);
+        let op = self
+            .tree_crdt
+            .insert_node("root", node_id, symbol, &kind, content);
+        if let Err(e) = append_crdt_op(&self.op_log_path(), &op) {
+            return json!({ "error": format!("could not record the mutation: {e}") });
+        }
+        self.ast_index.record_content(symbol, content);
+
+        let mut answer = json!({
+            "status": status,
+            "symbol_path": symbol,
+            "crdt_op": op,
+            "new_merkle_root": self.tree_crdt.compute_tree_merkle_root(),
+            "active_ast_nodes": self.tree_crdt.active_nodes_count()
+        });
+        // Just this symbol. Writing the whole in-memory index here would also
+        // write back every other symbol as this process last saw it, discarding
+        // what another agent recorded meanwhile.
+        if let Err(e) = self.ast_index.persist_symbol(&self.index_path(), symbol) {
+            answer["status"] = json!("INDEX_NOT_SAVED");
+            answer["error"] = json!(format!(
+                "the change to {symbol} is in the op log and in this server's memory, and could not be saved to the index, so other servers will not see it: {e}"
+            ));
+        }
         answer
     }
 
-    /// Where every source write and every refusal is recorded, one JSON line
-    /// each, for `axiom dashboard` to show where agents collided.
-    pub fn source_writes_path(&self) -> PathBuf {
-        self.axiom_dir.join("source_writes.jsonl")
-    }
-
-    /// Record one outcome of `write_symbol_source`. Called under the source
-    /// lock, so the log's order is the order the writes happened in.
+    /// Drop what is staged on a symbol once the op log holds a change to it.
     ///
-    /// A refused write leaves no trace in the file, the index or the op log, so
-    /// without this a conflict is known to the one agent that received it and
-    /// to nobody else. The write has already happened or been refused by the
-    /// time this runs, so a failure to log is reported beside the answer
-    /// rather than turned into one.
-    fn log_source_write(&self, answer: &mut Value, symbol: &str, agent: &str, outcome: &str) {
-        let record = SourceWrite {
-            at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            agent: agent.to_string(),
-            symbol: symbol.to_string(),
-            outcome: outcome.to_string(),
-        };
-        if let Err(e) = append_record(&self.source_writes_path(), &record) {
-            answer["write_not_logged"] = json!(e.to_string());
+    /// That is what other agents replay, so from there on a change cannot be
+    /// rolled back, whether or not the index could be saved after it. Before
+    /// there, nothing happened, and what was staged can be committed again.
+    fn unstage_if_recorded(&self, symbol: &str, answer: &Value) {
+        if answer.get("crdt_op").is_some() {
+            self.staged_mutations.write().unwrap().remove(symbol);
         }
-    }
-
-    /// Resolve a symbol candidate (exact match or single unambiguous prefix match, with optional CAS hash verification)
-    pub fn resolve_symbol_candidate(&self, symbol: &str) -> Option<String> {
-        let (sym, exp_hash) = match symbol.split_once('#').or_else(|| symbol.rsplit_once('@')) {
-            Some((s, h)) if !h.is_empty() => (s, Some(h)),
-            _ => (symbol, None),
-        };
-        if let Some(node) = self.ast_index.get_symbol(sym) {
-            if let Some(exp) = exp_hash {
-                if node.hash != exp {
-                    return None;
-                }
-            }
-            return Some(node.symbol_path);
-        }
-        let candidates = self.ast_index.candidates_for(sym);
-        if candidates.len() == 1 {
-            if let Some(node) = self.ast_index.get_symbol(&candidates[0]) {
-                if let Some(exp) = exp_hash {
-                    if node.hash != exp {
-                        return None;
-                    }
-                }
-                return Some(candidates[0].clone());
-            }
-        }
-        None
     }
 
     /// Record an attested mutation as a verified fix candidate in patch memory.
@@ -919,21 +848,14 @@ impl AxiomMcpServer {
         if fix.timestamp.is_empty() {
             fix.timestamp = chrono::Utc::now().to_rfc3339();
         }
-        let fp = fix.fingerprint.clone();
-        {
-            let mut cache = self.verified_fix_cache.write().unwrap();
-            cache.entry(fp).or_default().push(fix.clone());
-        }
-
-        // Persist to fix_cache.json
-        let cache_path = self.fix_cache_path();
-        if let Some(parent) = cache_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let cache_data = self.verified_fix_cache.read().unwrap();
-        if let Ok(json) = serde_json::to_string_pretty(&*cache_data) {
-            let _ = std::fs::write(&cache_path, json);
-        }
+        // Read, add and write under one lock. Each server used to write the
+        // whole file from its own memory, which erased what others had added.
+        let path = self.fix_cache_path();
+        let _lock = axiom_ast::IndexLock::acquire(&path)?;
+        let mut fixes = load_fix_cache(&path)?;
+        fixes.entry(fix.fingerprint.clone()).or_default().push(fix);
+        axiom_ast::write_atomically(&path, serde_json::to_string_pretty(&fixes)?.as_bytes())?;
+        *self.verified_fix_cache.write().unwrap() = fixes;
         Ok(())
     }
 
@@ -993,14 +915,6 @@ impl AxiomMcpServer {
     /// not depend on what happens to be above it. A test that constructs a
     /// server through `new` is really testing this machine's directory tree.
     pub fn with_index(index_path: Option<&std::path::Path>) -> Result<Self> {
-        let ast_index = match index_path {
-            Some(path) => match AstIndex::load_from_disk(path) {
-                Ok(idx) => Arc::new(idx),
-                Err(_) => Arc::new(AstIndex::new()),
-            },
-            None => Arc::new(AstIndex::new()),
-        };
-
         // Reads and writes share one directory. When an index was discovered,
         // it is that index's own `.axiom`; otherwise it is `<cwd>/.axiom`, so a
         // server started with no index still writes somewhere consistent.
@@ -1017,42 +931,47 @@ impl AxiomMcpServer {
         // last-writer-wins rule cannot order a tie it cannot see.
         let tree_crdt = Arc::new(TreeCrdt::new(std::process::id()));
 
-        // Replay what other agents have recorded, so this server starts from the
-        // shared state rather than an empty tree of its own.
-        {
-            let ops = load_crdt_ops(&axiom_dir.join("crdt_ops.json"));
-            for op in ops {
-                tree_crdt.apply_op(op);
-            }
-        }
+        // Advisory, so a damaged one is reported and does not stop the server.
+        let initial_fixes = load_fix_cache(&axiom_dir.join("fix_cache.json")).unwrap_or_else(|e| {
+            eprintln!("Warning: patch memory is unavailable: {e}");
+            FixCache::new()
+        });
 
-        // Warm up worker instances in DaemonPool for detected repository languages
-        let detected = ast_index.detected_languages();
-        if !detected.is_empty() {
-            let lang_refs: Vec<&str> = detected.iter().map(|s| s.as_str()).collect();
-            axiom_vmm::daemon::DaemonPool::global().warmup(&lang_refs);
-        }
-
-        let fix_cache_file = axiom_dir.join("fix_cache.json");
-        let initial_fixes: HashMap<String, Vec<axiom_proto::VerifiedFixCandidate>> =
-            if fix_cache_file.exists() {
-                std::fs::read_to_string(&fix_cache_file)
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default()
-            } else {
-                HashMap::new()
-            };
-
-        Ok(Self {
+        let server = Self {
             verifications: Arc::new(RwLock::new(HashMap::new())),
             staged_mutations: Arc::new(RwLock::new(HashMap::new())),
             verified_fix_cache: Arc::new(RwLock::new(initial_fixes)),
-            ast_index,
+            ast_index: Arc::new(AstIndex::new()),
             wasi_engine,
             tree_crdt,
             axiom_dir,
-        })
+            replayed: Default::default(),
+            gone: Default::default(),
+        };
+        if index_path.is_none() {
+            // One that is there was not asked for. One written later is.
+            server.ast_index.disregard(&server.index_path());
+        }
+        // What cannot be read is refused by every request until it can be, and
+        // not here, since `axiom scan` builds a server too and is the repair.
+        let _ = server.read_workspace();
+        Ok(server)
+    }
+
+    /// Look for the toolchains of the languages in the index, so that the first
+    /// evaluation does not have to.
+    ///
+    /// On a thread of its own, and only for a server that will be there for that
+    /// evaluation. This used to be a part of building one, so every command and
+    /// the first answer of every session waited for each compiler in turn to
+    /// print its version: 7 to 16 s of a start that otherwise took 2.5, on a
+    /// tree of Java, Kotlin and Scala.
+    pub fn warm_up(&self) {
+        let languages = self.ast_index.detected_languages();
+        std::thread::spawn(move || {
+            let languages: Vec<&str> = languages.iter().map(String::as_str).collect();
+            axiom_vmm::daemon::DaemonPool::global().warmup(&languages);
+        });
     }
 
     /// Populate the workspace with the demo symbols the walkthrough uses.
@@ -1097,6 +1016,16 @@ impl AxiomMcpServer {
         }
     }
 
+    /// The answer to a ping, which needs nothing from the server but its being there.
+    pub fn pong(id: Value) -> JsonRpcResponse {
+        JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: Some(json!({})),
+            error: None,
+        }
+    }
+
     pub async fn handle_request(&self, req: JsonRpcRequest) -> JsonRpcResponse {
         let id = req.id.unwrap_or(Value::Null);
         match req.method.as_str() {
@@ -1116,13 +1045,13 @@ impl AxiomMcpServer {
                     },
                     // The loop these tools are for, in the field MCP provides so
                     // a client can put it in front of the model without the
-                    // agent having to discover the order by trial. The index is
-                    // a snapshot taken by `axiom scan`; a change on disk since
-                    // then is not reflected until the next scan.
+                    // agent having to discover the order by trial.
                     "instructions": INSTRUCTIONS
                 })),
                 error: None,
             },
+
+            "ping" => Self::pong(id),
 
             "resources/list" => JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
@@ -1235,14 +1164,15 @@ impl AxiomMcpServer {
                                 "type": "object",
                                 "properties": {
                                     "symbol_path": { "type": "string", "description": "Symbol path e.g. auth::service::validate_token" },
-                                    "token_budget": { "type": "integer", "description": "Optional token budget for adaptive context slicing (default 500)" }
+                                    "token_budget": { "type": "integer", "description": "Optional token budget for adaptive context slicing (default 500)" },
+                                    "with_attributes": { "type": "boolean", "description": "If true, source_text starts at the attributes, decorators and doc comment above the declaration, not at the declaration" }
                                 },
                                 "required": ["symbol_path"]
                             }
                         },
                         {
                             "name": "axiom_get_blast_radius",
-                            "description": "The tests that reach a symbol, so a change can be checked without running everything. impacted_tests holds what to run: direct dependents, and tests reaching the symbol through an accessor. tests_by_depth also lists tests that reach it through another class, at depth 2 and beyond, which are not in impacted_tests because including them costs more precision than it gains; widen max_depth to move them into the answer. causal_paths provides the propagation path from target symbol to each test. An empty result means none were found in the index, which is not the same as nothing being affected.",
+                            "description": "The tests that reach a symbol, so a change can be checked without running everything. impacted_tests holds what to run: direct dependents, and tests reaching the symbol through an accessor. tests_by_depth also lists tests that reach it through another class, at depth 2 and beyond, which are not in impacted_tests because including them costs more precision than it gains; widen max_depth to move them into the answer. causal_paths provides the propagation path from target symbol to each test. An empty result means none were found in the index, which is not the same as nothing being affected. It is what to run first, not proof that nothing else breaks: run the whole suite before the change is finished.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -1266,7 +1196,7 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_attest_commit",
-                            "description": "Record that a change to a symbol was checked, tying the prompt, the symbol and the check together. Only issued against a check that happened and passed. Signed when a signing key is configured.",
+                            "description": "Record that a change to a symbol was checked, tying the prompt, the symbol and the check together. Only issued against a check that happened and passed, and that was about this symbol when it named one. Signed when a signing key is configured.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -1282,14 +1212,16 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_apply_mutation",
-                            "description": "Apply a Tree-CRDT mutation to one symbol and persist it, or stage/commit/rollback speculative in-memory mutations. Only that symbol is written, so a concurrent agent sharing the workspace does not lose its work. With write_source, the symbol's source file is rewritten too: your change is merged with whatever other agents changed in that symbol since you read it, and refused as CONFLICT, file untouched, when both changed the same lines.",
+                            "description": "Apply a Tree-CRDT mutation to one symbol and persist it, or stage/commit/rollback speculative in-memory mutations. Only that symbol is written, so a concurrent agent sharing the workspace does not lose its work. With write_source, the symbol's source file is changed too, and edit says how: replace writes the symbol's new text, merged with whatever other agents changed in it since you read it; insert_after adds a new symbol below it; delete takes it out. Two changes to the same lines are refused as CONFLICT, and so is text that would change what the rest of the file declares, with the file untouched.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
                                     "node_id": { "type": "string", "description": "Tree-CRDT node identifier" },
                                     "symbol_path": { "type": "string", "description": "Symbol path being modified" },
-                                    "content": { "type": "string", "description": "New source content of the symbol" },
-                                    "write_source": { "type": "boolean", "description": "If true, write content into the symbol's source file, from its declaration line to the end of its body, merged with changes made there since base_content was read. Requires base_content." },
+                                    "content": { "type": "string", "description": "New source content of the symbol. With edit insert_after: the text to add, indented as it should be in the file." },
+                                    "write_source": { "type": "boolean", "description": "If true, make the change in the symbol's source file, as edit says." },
+                                    "edit": { "type": "string", "enum": SourceEdit::KINDS, "default": SourceEdit::KINDS[0], "description": "With write_source. replace: content is the symbol's new text, from its declaration line to the end of its body, and is merged with changes made there since base_content was read. insert_after: content is added below the symbol, which stays as it is; no base_content. delete: the symbol goes, with its attributes and doc comment; base_content is what you read with with_attributes set, and no content." },
+                                    "with_attributes": { "type": "boolean", "description": "With write_source and edit replace: base_content and content start at the attributes, decorators and doc comment above the declaration, as axiom_query_symbol returns them when with_attributes is set there too." },
                                     "base_content": { "type": "string", "description": "With write_source: the symbol's text as you read it, the source_text returned by axiom_query_symbol. On CONFLICT, resend with the current_content the refusal returned." },
                                     "agent_identity": { "type": "string", "description": "With write_source: who is writing, recorded in .axiom/source_writes.jsonl beside the outcome so axiom dashboard can show which agents collided. Omit to be recorded as unattributed." },
                                     "speculative": { "type": "boolean", "description": "If true, stage mutation in memory without persisting to disk or CRDT log" },
@@ -1301,7 +1233,7 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_record_verification",
-                            "description": "Record the outcome of a check run outside the sandbox, such as a project's own test suite, so a provenance record can rest on it. Axiom stores what you report and marks it as reported rather than as its own work.",
+                            "description": "Record the outcome of a check run outside the sandbox, such as a project's own test suite, so a provenance record can rest on it. Axiom stores what you report and marks it as reported rather than as its own work. A task_id axiom ran itself is refused.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -1332,13 +1264,13 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_run_tests",
-                            "description": "Run the project's own test command and record the outcome so a provenance record can rest on it. Unlike axiom_record_verification, axiom runs the command itself and observes the exit code, so the record says 'executed', not 'reported'. Build the command from the tests axiom_get_blast_radius named, so only the affected tests run: for example 'cargo test --test e2e_test search_modes', or 'pytest tests/test_gate.py::test_is_open'. The command runs in the workspace root with a confined environment, so it cannot read the signing key, and is killed with everything it started if it outruns AXIOM_TEST_TIMEOUT_SECS (default 600). A non-zero exit is recorded as a failed check; attesting against a failed check is refused.",
+                            "description": "Run the project's own test command and record the outcome so a provenance record can rest on it. Unlike axiom_record_verification, axiom runs the command itself and observes the exit code, so the record says 'executed', not 'reported'. Build the command from the tests axiom_get_blast_radius named, so only the affected tests run: for example 'cargo test --test e2e_test search_modes', or 'pytest tests/test_gate.py::test_is_open'. The command runs in the workspace root with a confined environment, so it cannot read the signing key, and is killed with everything it started if it outruns AXIOM_TEST_TIMEOUT_SECS (default 600). A non-zero exit is recorded as a failed check; attesting against a failed check is refused. tests_executed is the number of tests the output says ran, or null when it gives none; a command that succeeds having run zero answers NO_TESTS_RAN and records nothing.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
                                     "command": { "type": "string", "description": "The test command to run, e.g. 'cargo test --test e2e_test name' or 'pytest file::test'" },
                                     "task_id": { "type": "string", "description": "Identifier to attest against later; one is generated if omitted" },
-                                    "symbol_path": { "type": "string", "description": "The symbol the tests cover, recorded for context; optional" }
+                                    "symbol_path": { "type": "string", "description": "The symbol the tests are about. The check can then only be attested for that symbol, and only while its source is what it was when the tests ran. Omit it when one run covers several symbols; the record then says that none was named" }
                                 },
                                 "required": ["command"]
                             }
@@ -1403,6 +1335,15 @@ impl AxiomMcpServer {
     }
 
     fn handle_resource_read(&self, uri: &str) -> Result<Value, String> {
+        let stale = self.catch_up()?;
+        let mut answer = self.resource(uri)?;
+        if let (Some(stale), Some(answer)) = (stale, answer.as_object_mut()) {
+            answer.insert("index_stale".to_string(), stale);
+        }
+        Ok(answer)
+    }
+
+    fn resource(&self, uri: &str) -> Result<Value, String> {
         if uri == "axiom://symbols" {
             let symbols = self.ast_index.symbol_paths();
             return Ok(json!({
@@ -1411,42 +1352,9 @@ impl AxiomMcpServer {
             }));
         }
 
-        if let Some(symbol_raw) = uri.strip_prefix("axiom://symbols/") {
-            let (symbol, expected_hash) = match symbol_raw
-                .split_once('#')
-                .or_else(|| symbol_raw.split_once('@'))
-            {
-                Some((s, h)) if !h.is_empty() => (s, Some(h)),
-                _ => (symbol_raw, None),
-            };
-            let node_opt = if let Some(node) = self.ast_index.get_symbol(symbol) {
-                Some(node)
-            } else {
-                let candidates = self.ast_index.candidates_for(symbol);
-                if candidates.len() == 1 {
-                    self.ast_index.get_symbol(&candidates[0])
-                } else if candidates.len() > 1 {
-                    return Err(format!(
-                        "Symbol '{symbol}' is ambiguous; matches: {:?}",
-                        candidates
-                    ));
-                } else {
-                    None
-                }
-            };
-
-            if let Some(node) = node_opt {
-                if let Some(exp) = expected_hash {
-                    if node.hash != exp {
-                        return Err(format!(
-                            "CAS reference hash mismatch (stale pointer) for '{symbol}': expected {exp}, current is {}",
-                            node.hash
-                        ));
-                    }
-                }
-                return Ok(json!(node));
-            }
-            return Err(format!("Symbol '{symbol}' not found in AST index"));
+        if let Some(name) = uri.strip_prefix("axiom://symbols/") {
+            let node = self.resolve_symbol(name).map_err(|e| e.to_string())?;
+            return Ok(json!(node));
         }
 
         if uri == "axiom://ledger" {
@@ -1474,67 +1382,26 @@ impl AxiomMcpServer {
                 .find_map(|p| p.strip_prefix("depth="))
                 .and_then(|d| d.parse::<usize>().ok())
                 .unwrap_or(1);
-            let radius = self.ast_index.compute_blast_radius(symbol, depth);
-            match radius {
-                Some(r) => return Ok(json!(r)),
-                None => return Err(format!("Blast radius could not be computed for '{symbol}'")),
-            }
+            let node = self.resolve_symbol(symbol).map_err(|e| e.to_string())?;
+            return self
+                .ast_index
+                .compute_blast_radius(&node.symbol_path, depth)
+                .map(|radius| json!(radius))
+                .ok_or_else(|| format!("Blast radius could not be computed for '{symbol}'"));
         }
 
         if let Some(symbol_query) = uri.strip_prefix("axiom://slice/") {
-            let (symbol_and_hash, query) =
-                symbol_query.split_once('?').unwrap_or((symbol_query, ""));
-            let (symbol, expected_hash) = match symbol_and_hash
-                .split_once('#')
-                .or_else(|| symbol_and_hash.split_once('@'))
-            {
-                Some((s, h)) if !h.is_empty() => (s, Some(h)),
-                _ => (symbol_and_hash, None),
-            };
+            let (symbol, query) = symbol_query.split_once('?').unwrap_or((symbol_query, ""));
             let budget = query
                 .split('&')
                 .find_map(|p| p.strip_prefix("budget="))
                 .and_then(|b| b.parse::<usize>().ok());
-
-            let (resolved_sym, node) = if let Some(node) = self.ast_index.get_symbol(symbol) {
-                (node.symbol_path.clone(), node)
-            } else {
-                let candidates = self.ast_index.candidates_for(symbol);
-                if candidates.len() == 1 {
-                    if let Some(node) = self.ast_index.get_symbol(&candidates[0]) {
-                        (candidates[0].clone(), node)
-                    } else {
-                        return Err(format!(
-                            "Context slice could not be computed for '{symbol}'"
-                        ));
-                    }
-                } else if candidates.len() > 1 {
-                    return Err(format!(
-                        "Symbol '{symbol}' is ambiguous; matches: {:?}",
-                        candidates
-                    ));
-                } else {
-                    return Err(format!(
-                        "Context slice could not be computed for '{symbol}'"
-                    ));
-                }
-            };
-
-            if let Some(exp) = expected_hash {
-                if node.hash != exp {
-                    return Err(format!(
-                        "CAS reference hash mismatch (stale pointer) for '{symbol}': expected {exp}, current is {}",
-                        node.hash
-                    ));
-                }
-            }
-
-            if let Some(slice) = self.ast_index.get_symbol_slice(&resolved_sym, budget) {
-                return Ok(json!(slice));
-            }
-            return Err(format!(
-                "Context slice could not be computed for '{symbol}'"
-            ));
+            let node = self.resolve_symbol(symbol).map_err(|e| e.to_string())?;
+            return self
+                .ast_index
+                .get_symbol_slice(&node.symbol_path, budget)
+                .map(|slice| json!(slice))
+                .ok_or_else(|| format!("Context slice could not be computed for '{symbol}'"));
         }
 
         if uri == "axiom://fixes" {
@@ -1654,7 +1521,30 @@ impl AxiomMcpServer {
         }
     }
 
+    /// The symbol a prompt is about. One the index does not hold is passed
+    /// through, since a prompt may be about code not written yet; a name that
+    /// means several symbols, or a stale reference, is refused, because the
+    /// prompt would otherwise be rendered about whichever the reader assumes.
+    fn symbol_for_prompt(&self, name: &str) -> Result<String, String> {
+        match self.resolve_symbol(name) {
+            Ok(node) => Ok(node.symbol_path),
+            Err(Unresolved::Unknown { name }) => Ok(name),
+            Err(refused) => Err(refused.to_string()),
+        }
+    }
+
     fn handle_prompt_get(&self, name: &str, args: &Value) -> Result<Value, String> {
+        let stale = self.catch_up()?;
+        let mut prompt = self.prompt(name, args)?;
+        if let (Some(stale), Some(Value::String(text))) =
+            (stale, prompt.pointer_mut("/messages/0/content/text"))
+        {
+            text.push_str(&format!("\n\n### Index is stale:\n{stale}"));
+        }
+        Ok(prompt)
+    }
+
+    fn prompt(&self, name: &str, args: &Value) -> Result<Value, String> {
         Self::check_required_prompt_arguments(name, args)?;
 
         match name {
@@ -1663,9 +1553,7 @@ impl AxiomMcpServer {
                     .get("symbol_path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let resolved_sym = self
-                    .resolve_symbol_candidate(symbol_path)
-                    .unwrap_or_else(|| symbol_path.to_string());
+                let resolved_sym = self.symbol_for_prompt(symbol_path)?;
                 let mut prompt_text = format!(
                     "ACTION: REVIEW_PATCH | SYM: {} | VERIFY: AST_SIG,BLAST_RADIUS,SANDBOX",
                     resolved_sym
@@ -1716,9 +1604,7 @@ impl AxiomMcpServer {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or("");
-                let resolved_sym = self
-                    .resolve_symbol_candidate(target_symbol)
-                    .unwrap_or_else(|| target_symbol.to_string());
+                let resolved_sym = self.symbol_for_prompt(target_symbol)?;
                 let mut prompt_text = format!(
                     "ACTION: TARGETED_REFACTOR | TARGET: {} | GOAL: {}\nSTEPS: axiom_query_symbol -> axiom_get_blast_radius -> axiom_apply_mutation -> axiom_eval_patch/axiom_run_tests -> axiom_attest_commit",
                     resolved_sym, goal
@@ -1754,9 +1640,7 @@ impl AxiomMcpServer {
                     .get("symbol_path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let resolved_sym = self
-                    .resolve_symbol_candidate(symbol_path)
-                    .unwrap_or_else(|| symbol_path.to_string());
+                let resolved_sym = self.symbol_for_prompt(symbol_path)?;
                 let mut prompt_text = format!(
                     "ACTION: ATTEST_TASK | TASK: {} | SYM: {} | REQ: VERIFICATION_PASSED",
                     prompt, resolved_sym
@@ -1786,7 +1670,21 @@ impl AxiomMcpServer {
         }
     }
 
+    /// Run a tool on an index that is up to date, or with an answer that says how
+    /// it is not.
     async fn execute_tool(&self, tool_name: &str, args: Value) -> Result<Value> {
+        let stale = match self.catch_up() {
+            Ok(stale) => stale,
+            Err(damaged) => return Ok(json!({ "error": damaged })),
+        };
+        let mut answer = self.run_tool(tool_name, args).await?;
+        if let (Some(stale), Some(answer)) = (stale, answer.as_object_mut()) {
+            answer.insert("index_stale".to_string(), stale);
+        }
+        Ok(answer)
+    }
+
+    async fn run_tool(&self, tool_name: &str, args: Value) -> Result<Value> {
         match tool_name {
             "axiom_query_symbol" => {
                 let raw_symbol = match required_str(&args, "symbol_path") {
@@ -1801,72 +1699,47 @@ impl AxiomMcpServer {
                     },
                 };
 
-                let (symbol, expected_hash) = match raw_symbol
-                    .split_once('#')
-                    .or_else(|| raw_symbol.rsplit_once('@'))
-                {
-                    Some((s, h)) if !h.is_empty() => (s, Some(h)),
-                    _ => (raw_symbol, None),
+                let with_attributes = match optional_flag(&args, "with_attributes", false) {
+                    Ok(with) => with,
+                    Err(e) => return Ok(json!({ "error": e })),
                 };
 
-                let resolved_node = if let Some(node) = self.ast_index.get_symbol(symbol) {
-                    Some(node)
-                } else {
-                    let candidates = self.ast_index.candidates_for(symbol);
-                    if candidates.len() == 1 {
-                        self.ast_index.get_symbol(&candidates[0])
-                    } else if candidates.len() > 1 {
-                        return Ok(json!({
-                            "error": format!("{:?} matches {} symbols; name one of them", symbol, candidates.len()),
-                            "candidates": candidates.iter().take(10).collect::<Vec<_>>()
-                        }));
-                    } else {
-                        None
-                    }
-                };
-
-                if let Some(node) = resolved_node {
-                    if let Some(exp) = expected_hash {
-                        if node.hash != exp {
-                            return Ok(json!({
-                                "error": format!("CAS reference hash mismatch (stale pointer) for '{symbol}'"),
-                                "symbol": symbol,
-                                "expected_hash": exp,
-                                "current_hash": node.hash
-                            }));
+                let node = match self.resolve_symbol(raw_symbol) {
+                    Ok(node) => node,
+                    Err(refused) => {
+                        let mut answer = refused.answer();
+                        if matches!(refused, Unresolved::Unknown { .. }) {
+                            answer["total_symbols_in_index"] =
+                                json!(self.ast_index.total_symbols_count());
                         }
+                        return Ok(answer);
                     }
+                };
 
-                    let canonical = node.symbol_path.clone();
-                    let supertypes = self.ast_index.get_supertypes(&canonical);
-                    let implementors = self.ast_index.get_implementors(&canonical);
-                    let mut val = serde_json::to_value(&node)?;
-                    val["cas_ref"] = json!(node.cas_ref());
-                    val["cas_uri"] = json!(node.cas_slice_uri());
-                    if !supertypes.is_empty() {
-                        val["supertypes"] = json!(supertypes);
-                    }
-                    if !implementors.is_empty() {
-                        val["implementors"] = json!(implementors);
-                    }
-                    if let Some(slice) = self.ast_index.get_symbol_slice(&canonical, token_budget) {
-                        val["context_slice"] = json!(slice);
-                    }
-                    self.attach_source_text(&mut val, &canonical);
-                    return Ok(val);
+                let canonical = node.symbol_path.clone();
+                let supertypes = self.ast_index.get_supertypes(&canonical);
+                let implementors = self.ast_index.get_implementors(&canonical);
+                let mut val = serde_json::to_value(&node)?;
+                val["cas_ref"] = json!(node.cas_ref());
+                val["cas_uri"] = json!(node.cas_slice_uri());
+                if !supertypes.is_empty() {
+                    val["supertypes"] = json!(supertypes);
                 }
-
-                Ok(json!({
-                    "error": format!("Symbol '{}' not found in AST index. Use 'axiom scan' to index your workspace first.", symbol),
-                    "total_symbols_in_index": self.ast_index.total_symbols_count()
-                }))
+                if !implementors.is_empty() {
+                    val["implementors"] = json!(implementors);
+                }
+                if let Some(slice) = self.ast_index.get_symbol_slice(&canonical, token_budget) {
+                    val["context_slice"] = json!(slice);
+                }
+                self.attach_source_text(&mut val, &canonical, with_attributes);
+                Ok(val)
             }
 
             "axiom_get_blast_radius" => {
-                let symbol = args
-                    .get("symbol_path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let name = match required_str(&args, "symbol_path") {
+                    Ok(s) => s,
+                    Err(e) => return Ok(json!({ "error": e })),
+                };
                 // Named for whichever spelling the caller sent, so the refusal
                 // points at the key that is actually in their request.
                 let depth_key = if args.get("depth").is_some() {
@@ -1878,15 +1751,18 @@ impl AxiomMcpServer {
                     Ok(d) => d,
                     Err(e) => return Ok(json!({ "error": e })),
                 };
-                if let Some(res) = self.ast_index.compute_blast_radius(symbol, depth) {
-                    Ok(json!(res))
-                } else {
-                    Ok(json!({
-                        "error": format!("Symbol '{}' not found in AST index. Blast radius cannot be computed.", symbol),
-                        "impacted_tests": [],
-                        "total_tests_in_repo": self.ast_index.total_tests_count(),
-                        "pruned_test_percentage": 0.0
-                    }))
+                match self.resolve_symbol(name) {
+                    Ok(node) => Ok(json!(
+                        self.ast_index
+                            .compute_blast_radius(&node.symbol_path, depth)
+                    )),
+                    Err(refused) => {
+                        let mut answer = refused.answer();
+                        answer["impacted_tests"] = json!([]);
+                        answer["total_tests_in_repo"] = json!(self.ast_index.total_tests_count());
+                        answer["pruned_test_percentage"] = json!(0.0);
+                        Ok(answer)
+                    }
                 }
             }
 
@@ -1895,10 +1771,10 @@ impl AxiomMcpServer {
                     .get("symbol_path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("anonymous");
-                let snippet = args
-                    .get("code_snippet")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let snippet = match required_str(&args, "code_snippet") {
+                    Ok(s) => s,
+                    Err(e) => return Ok(json!({ "error": e })),
+                };
 
                 // The snippet is evaluated in the language of the file the
                 // symbol was indexed from. Handing a Java symbol to rustc came
@@ -1906,32 +1782,39 @@ impl AxiomMcpServer {
                 // naming the real limit, so the extension travels with the call
                 // and the engine picks the toolchain. A language with no
                 // toolchain still refuses rather than guessing.
-                let language = self.ast_index.language_of_symbol(symbol);
-
-                // An ambiguous name resolves to no language, and no language
-                // means Rust, which is how `isOpen` in a repository holding
-                // Java, Kotlin and JavaScript got compiled by rustc and came
-                // back as a syntax error. Say the name matches several things
-                // instead of picking a compiler on the caller's behalf.
-                if language.is_none() {
-                    let candidates = self.ast_index.candidates_for(symbol);
-                    if candidates.len() > 1 {
-                        return Ok(json!({
-                            "task_id": "eval_ambiguous_symbol",
+                //
+                // An ambiguous name used to resolve to no language, and no
+                // language means Rust, which is how `isOpen` in a repository
+                // holding Java, Kotlin and JavaScript got compiled by rustc and
+                // came back as a syntax error. Say the name matches several
+                // things instead of picking a compiler on the caller's behalf.
+                let indexed = match self.resolve_symbol(symbol) {
+                    Ok(node) => Some(node),
+                    Err(Unresolved::Unknown { .. }) => None,
+                    Err(refused) => {
+                        let ambiguous = matches!(refused, Unresolved::Ambiguous { .. });
+                        let mut answer = json!({
+                            "task_id": "eval_unresolved_symbol",
                             "status": "EVALUATOR_UNAVAILABLE",
                             "engine": "tier2_native",
                             "passed_checks_count": 0,
                             "failed_checks": [{
                                 "symbol": symbol,
-                                "error_type": "AmbiguousSymbol",
+                                "error_type": if ambiguous { "AmbiguousSymbol" } else { "StaleReference" },
                                 "expected": "one symbol, so its language is known",
-                                "actual": format!("{:?} matches {} symbols", symbol, candidates.len()),
-                                "hint": "Name one of the candidates. Which language the snippet is evaluated in follows from which symbol was meant."
-                            }],
-                            "candidates": candidates.iter().take(10).collect::<Vec<_>>()
-                        }));
+                                "actual": refused.to_string(),
+                                "hint": "Which language the snippet is evaluated in follows from which symbol was meant. Name that symbol by its full path."
+                            }]
+                        });
+                        if let Some(candidates) = refused.answer().get("candidates") {
+                            answer["candidates"] = candidates.clone();
+                        }
+                        return Ok(answer);
                     }
-                }
+                };
+                let language = indexed
+                    .as_ref()
+                    .and_then(|node| self.ast_index.language_of_symbol(&node.symbol_path));
 
                 let mut report = self
                     .wasi_engine
@@ -1939,11 +1822,7 @@ impl AxiomMcpServer {
                     .await?;
 
                 if !matches!(report.status, CtopStatus::Passed) {
-                    let ast_hash = self
-                        .ast_index
-                        .get_symbol(symbol)
-                        .map(|n| n.hash)
-                        .unwrap_or_default();
+                    let ast_hash = indexed.as_ref().map(|n| n.hash.clone()).unwrap_or_default();
                     let mut fixes = Vec::new();
                     for diag in &report.diagnostics {
                         fixes.extend(self.find_matching_fixes(&ast_hash, &diag.message));
@@ -1970,6 +1849,13 @@ impl AxiomMcpServer {
                         passed,
                         kind: "sandbox".to_string(),
                         detail: format!("axiom sandbox, engine {}", report.engine),
+                        symbol: indexed
+                            .map(|n| n.symbol_path)
+                            .or_else(|| (symbol != "anonymous").then(|| symbol.to_string())),
+                        // The snippet was run, not the file, so a change to the
+                        // file since does not make this check any less true.
+                        source: None,
+                        started: None,
                     },
                 );
 
@@ -1977,11 +1863,17 @@ impl AxiomMcpServer {
             }
 
             "axiom_attest_commit" => {
-                let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-                let symbol = args
-                    .get("symbol_path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let (prompt, symbol) = match (
+                    required_str(&args, "prompt"),
+                    required_line(&args, "symbol_path"),
+                ) {
+                    (Ok(prompt), Ok(symbol)) => (prompt, symbol),
+                    (Err(e), _) | (_, Err(e)) => return Ok(json!({ "error": e })),
+                };
+                let subject = match self.subject(symbol) {
+                    Ok(subject) => subject,
+                    Err(refused) => return Ok(refused.answer()),
+                };
                 let agent_identity = match agent_identity_of(&args) {
                     Ok(i) => i,
                     Err(e) => return Ok(json!({ "error": e })),
@@ -2016,6 +1908,23 @@ impl AxiomMcpServer {
                     }
                     Some(v) => v.clone(),
                 };
+                // The record holds the symbol's key and not the caller's shorter
+                // name for it, which another symbol may answer to tomorrow.
+                let symbol = subject.as_str();
+                if let Err(why) = self.check_covers(&verification, symbol) {
+                    return Ok(json!({
+                        "error": format!("verification {task_id:?} cannot be attested: {why}")
+                    }));
+                }
+                // With no file to look at, nothing was compared, and the record
+                // must not read as if it had been.
+                let mut detail = verification.detail.clone();
+                if verification.started.is_some() && self.ast_index.file_of_symbol(symbol).is_none()
+                {
+                    detail.push_str(
+                        "; the symbol is not in the index, so whether it changed since is unknown",
+                    );
+                }
 
                 let root = self.tree_crdt.compute_tree_merkle_root();
 
@@ -2030,7 +1939,10 @@ impl AxiomMcpServer {
                         return Ok(json!({ "error": format!("could not lock the ledger: {e}") }));
                     }
                 };
-                let existing = load_attestations_from(&ledger_path).unwrap_or_default();
+                let existing = match load_attestations_from(&ledger_path) {
+                    Ok(records) => records,
+                    Err(e) => return Ok(json!({ "error": e.to_string() })),
+                };
                 let previous_seal = existing.last().map(|a| a.seal.clone()).unwrap_or_default();
 
                 // Two real Merkle roots the engine maintains, not a constant and
@@ -2051,19 +1963,19 @@ impl AxiomMcpServer {
                     symbol_path: symbol,
                     ctop_task_id: task_id,
                     verified_by: &verification.kind,
-                    verification_detail: &verification.detail,
+                    verification_detail: &detail,
                     previous_seal: &previous_seal,
                 });
 
                 // Sign when a key is configured. An unsigned record is still
                 // worth writing; it just cannot say who issued it.
                 let mut attestation = attestation;
-                if let Some(key) = configured_signing_key() {
-                    if let Err(e) = attestation.sign_with(symbol, prompt, &key) {
-                        return Ok(json!({
-                            "error": format!("could not sign the record: {e}")
-                        }));
-                    }
+                if let Some(key) = configured_signing_key()
+                    && let Err(e) = attestation.sign_with(symbol, prompt, &key)
+                {
+                    return Ok(json!({
+                        "error": format!("could not sign the record: {e}")
+                    }));
                 }
 
                 // Persist it, or verification later has nothing to look up. An
@@ -2077,9 +1989,10 @@ impl AxiomMcpServer {
 
                 let error_signature = args.get("error_signature").and_then(|v| v.as_str());
                 let patch_content = args.get("patch_content").and_then(|v| v.as_str());
+                let mut answer = json!(attestation);
                 if let Some(err_sig) = error_signature {
                     let patch = patch_content.unwrap_or("");
-                    let _ = self.record_verified_fix(axiom_proto::VerifiedFixCandidate {
+                    let recorded = self.record_verified_fix(axiom_proto::VerifiedFixCandidate {
                         fingerprint: String::new(),
                         symbol_path: symbol.to_string(),
                         error_signature: err_sig.to_string(),
@@ -2090,9 +2003,12 @@ impl AxiomMcpServer {
                         verified_by: verification.kind.clone(),
                         timestamp: attestation.timestamp.clone(),
                     });
+                    if let Err(e) = recorded {
+                        answer["fix_not_recorded"] = json!(e.to_string());
+                    }
                 }
 
-                Ok(json!(attestation))
+                Ok(answer)
             }
 
             "axiom_apply_mutation" => {
@@ -2133,109 +2049,57 @@ impl AxiomMcpServer {
                             "error": "write_source writes the file now; it cannot be combined with speculative, commit_staged or rollback_staged"
                         }));
                     }
-                    let content = match args.get("content").and_then(|v| v.as_str()) {
-                        Some(c) => c,
-                        None => {
-                            return Ok(
-                                json!({ "error": "content is required with write_source: it is the symbol's new text" }),
-                            );
-                        }
-                    };
-                    let Some(base) = args.get("base_content").and_then(|v| v.as_str()) else {
-                        return Ok(json!({
-                            "error": "base_content is required with write_source: it is the symbol's text as you read it, the source_text axiom_query_symbol returns. Without it, a change another agent made since cannot be told apart from one you are making, and writing over it would lose it."
-                        }));
+                    let edit = match SourceEdit::from_args(&args) {
+                        Ok(edit) => edit,
+                        Err(e) => return Ok(json!({ "error": e })),
                     };
                     let node_id = args.get("node_id").and_then(|v| v.as_str());
                     let agent = match agent_identity_of(&args) {
                         Ok(a) => a,
                         Err(e) => return Ok(json!({ "error": e })),
                     };
-                    return Ok(self.write_symbol_source(symbol, base, content, node_id, &agent));
+                    return Ok(self.write_source(symbol, &edit, node_id, &agent));
+                }
+                for only in ["edit", "with_attributes"] {
+                    if args.get(only).is_some_and(|v| !v.is_null()) {
+                        return Ok(json!({
+                            "error": format!("{only} is about the symbol's source file, so it needs write_source set to true")
+                        }));
+                    }
                 }
 
+                // One key for the symbol whichever name was sent, or a mutation
+                // under a short name adds a second symbol beside the real one.
+                let symbol = match self.subject(symbol) {
+                    Ok(key) => key,
+                    Err(refused) => return Ok(refused.answer()),
+                };
+
                 if rollback_staged {
-                    let mut staged = self.staged_mutations.write().unwrap();
-                    if let Some(entry) = staged.remove(symbol) {
-                        if let Some(orig_sig) = entry.original_signature {
-                            if let Some(existing) = self.ast_index.get_symbol(symbol) {
-                                self.ast_index.index_node_at(
-                                    symbol,
-                                    &existing.kind,
-                                    &orig_sig,
-                                    "",
-                                    existing.dependencies,
-                                    Some(existing.source_range),
-                                );
-                            }
-                        }
-                        return Ok(json!({
-                            "status": "ROLLED_BACK",
-                            "symbol_path": symbol,
-                            "message": format!("Staged mutation for '{symbol}' was rolled back")
-                        }));
-                    } else {
+                    let Some(entry) = self.staged_mutations.write().unwrap().remove(&symbol) else {
                         return Ok(json!({
                             "error": format!("No staged mutation found to rollback for '{symbol}'")
                         }));
-                    }
+                    };
+                    self.ast_index.restore_symbol(&symbol, entry.original);
+                    return Ok(json!({
+                        "status": "ROLLED_BACK",
+                        "symbol_path": symbol,
+                        "message": format!("Staged mutation for '{symbol}' was rolled back")
+                    }));
                 }
 
                 if commit_staged {
-                    let staged_entry = {
-                        let mut staged = self.staged_mutations.write().unwrap();
-                        staged.remove(symbol)
-                    };
-                    let entry = match staged_entry {
-                        Some(e) => e,
-                        None => {
-                            return Ok(json!({
-                                "error": format!("No staged mutation found to commit for '{symbol}'")
-                            }));
-                        }
-                    };
-
-                    let (kind, deps, range, sig) =
-                        if let Some(existing) = self.ast_index.get_symbol(symbol) {
-                            (
-                                existing.kind,
-                                existing.dependencies,
-                                Some(existing.source_range),
-                                existing.signature.unwrap_or_default(),
-                            )
-                        } else {
-                            ("function".to_string(), vec![], None, String::new())
-                        };
-
-                    let op = self.tree_crdt.insert_node(
-                        "root",
-                        &entry.node_id,
-                        symbol,
-                        &kind,
-                        &entry.content,
-                    );
-
-                    if let Err(e) = append_crdt_op(&self.op_log_path(), &op) {
+                    let staged = self.staged_mutations.read().unwrap().get(&symbol).cloned();
+                    let Some(entry) = staged else {
                         return Ok(json!({
-                            "error": format!("could not record the mutation: {e}")
+                            "error": format!("No staged mutation found to commit for '{symbol}'")
                         }));
-                    }
-                    self.ast_index
-                        .index_node_at(symbol, &kind, &sig, &entry.content, deps, range);
-                    let root = self.tree_crdt.compute_tree_merkle_root();
-
-                    let index_path = self.index_path();
-                    if let Err(e) = self.ast_index.persist_symbol(&index_path, symbol) {
-                        eprintln!("Warning: Failed to save {}: {}", index_path.display(), e);
-                    }
-
-                    return Ok(json!({
-                        "status": "COMMITTED",
-                        "symbol_path": symbol,
-                        "crdt_op": op,
-                        "new_merkle_root": root,
-                        "active_ast_nodes": self.tree_crdt.active_nodes_count()
-                    }));
+                    };
+                    let answer =
+                        self.record_mutation(&symbol, &entry.node_id, &entry.content, "COMMITTED");
+                    self.unstage_if_recorded(&symbol, &answer);
+                    return Ok(answer);
                 }
 
                 let content = match args.get("content").and_then(|v| v.as_str()) {
@@ -2249,98 +2113,52 @@ impl AxiomMcpServer {
                 let node_id = args
                     .get("node_id")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("staged_node");
+                    .unwrap_or(&symbol);
 
                 if speculative {
-                    let original_sig = self.ast_index.get_symbol(symbol).and_then(|s| s.signature);
-                    let (kind, deps, range, sig) =
-                        if let Some(existing) = self.ast_index.get_symbol(symbol) {
-                            (
-                                existing.kind,
-                                existing.dependencies,
-                                Some(existing.source_range),
-                                existing.signature.unwrap_or_default(),
-                            )
-                        } else {
-                            ("function".to_string(), vec![], None, String::new())
-                        };
-                    self.ast_index
-                        .index_node_at(symbol, &kind, &sig, content, deps, range);
-
-                    let staged_mutation = StagedMutation {
-                        node_id: node_id.to_string(),
-                        symbol_path: symbol.to_string(),
-                        content: content.to_string(),
-                        original_signature: original_sig,
-                        timestamp: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs(),
+                    let mut staged = self.staged_mutations.write().unwrap();
+                    // Staging twice is still one thing to undo.
+                    let original = match staged.remove(&symbol) {
+                        Some(earlier) => earlier.original,
+                        None => self.ast_index.get_symbol(&symbol),
                     };
-                    self.staged_mutations
-                        .write()
-                        .unwrap()
-                        .insert(symbol.to_string(), staged_mutation);
-
+                    self.ast_index.set_content(&symbol, content);
+                    staged.insert(
+                        symbol.clone(),
+                        StagedMutation {
+                            node_id: node_id.to_string(),
+                            symbol_path: symbol.clone(),
+                            content: content.to_string(),
+                            original,
+                            timestamp: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs(),
+                        },
+                    );
                     return Ok(json!({
                         "status": "STAGED",
                         "symbol_path": symbol,
                         "node_id": node_id,
                         "speculative": true,
-                        "staged_count": self.staged_mutations.read().unwrap().len(),
+                        "staged_count": staged.len(),
                         "note": "Mutation staged in-memory. Call axiom_apply_mutation with commit_staged: true to persist or rollback_staged: true to discard."
                     }));
                 }
 
-                // Clear any existing staged mutation for this symbol
-                self.staged_mutations.write().unwrap().remove(symbol);
-
-                let (kind, deps, range, sig) =
-                    if let Some(existing) = self.ast_index.get_symbol(symbol) {
-                        (
-                            existing.kind,
-                            existing.dependencies,
-                            Some(existing.source_range),
-                            existing.signature.unwrap_or_default(),
-                        )
-                    } else {
-                        ("function".to_string(), vec![], None, String::new())
-                    };
-
-                let op = self
-                    .tree_crdt
-                    .insert_node("root", node_id, symbol, &kind, content);
-
-                // Record it where the next agent will see it.
-                if let Err(e) = append_crdt_op(&self.op_log_path(), &op) {
-                    return Ok(json!({
-                        "error": format!("could not record the mutation: {e}")
-                    }));
-                }
-                self.ast_index
-                    .index_node_at(symbol, &kind, &sig, content, deps, range);
-                let root = self.tree_crdt.compute_tree_merkle_root();
-
-                // Save updated index to disk
-                // Persist just this symbol. Writing the whole in-memory index
-                // here would also write back every other symbol as this process
-                // last saw it, discarding what another agent recorded meanwhile.
-                let index_path = self.index_path();
-                if let Err(e) = self.ast_index.persist_symbol(&index_path, symbol) {
-                    eprintln!("Warning: Failed to save {}: {}", index_path.display(), e);
-                }
-
-                Ok(json!({
-                    "status": "APPLIED",
-                    "crdt_op": op,
-                    "new_merkle_root": root,
-                    "active_ast_nodes": self.tree_crdt.active_nodes_count()
-                }))
+                let answer = self.record_mutation(&symbol, node_id, content, "APPLIED");
+                self.unstage_if_recorded(&symbol, &answer);
+                Ok(answer)
             }
 
             "axiom_record_verification" => {
-                let task_id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
-                let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                let (task_id, command) = match (
+                    required_line(&args, "task_id"),
+                    required_str(&args, "command"),
+                ) {
+                    (Ok(task_id), Ok(command)) => (task_id, command),
+                    (Err(e), _) | (_, Err(e)) => return Ok(json!({ "error": e })),
+                };
                 let passed = match args.get("passed").and_then(|v| v.as_bool()) {
                     Some(p) => p,
                     None => {
@@ -2349,20 +2167,31 @@ impl AxiomMcpServer {
                         }));
                     }
                 };
-                if task_id.is_empty() || command.is_empty() {
+                let mut verifications = self.verifications.write().unwrap();
+                // Reporting over an outcome axiom saw for itself would let a
+                // failed run be attested on an agent's word, under its own id.
+                if let Some(seen) = verifications.get(task_id)
+                    && seen.kind != "reported"
+                {
                     return Ok(json!({
-                        "error": "task_id and command are both required: a record that cannot say what was run is worth nothing"
+                        "error": format!(
+                            "axiom ran {task_id:?} itself and recorded that it {}. Report a different check under a task_id of its own",
+                            if seen.passed { "passed" } else { "did not pass" }
+                        )
                     }));
                 }
-
-                self.verifications.write().unwrap().insert(
+                verifications.insert(
                     task_id.to_string(),
                     Verification {
                         passed,
                         kind: "reported".to_string(),
-                        detail: command.to_string(),
+                        detail: on_one_line(command),
+                        symbol: None,
+                        source: None,
+                        started: None,
                     },
                 );
+                drop(verifications);
 
                 Ok(json!({
                     "task_id": task_id,
@@ -2414,12 +2243,58 @@ impl AxiomMcpServer {
                     Ok(c) => c.to_string(),
                     Err(e) => return Ok(json!({ "error": e })),
                 };
-                let task_id = args
-                    .get("task_id")
-                    .and_then(|v| v.as_str())
-                    .filter(|t| !t.is_empty())
-                    .map(|t| t.to_string())
-                    .unwrap_or_else(|| format!("test_run_{}", std::process::id()));
+                let task_id = match args.get("task_id") {
+                    None | Some(Value::Null) => axiom_vmm::native::next_task_id("test_run"),
+                    Some(_) => match required_line(&args, "task_id") {
+                        Ok(id) => id.to_string(),
+                        Err(e) => return Ok(json!({ "error": e })),
+                    },
+                };
+                let symbol = match args.get("symbol_path") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => {
+                        let name = match required_line(&args, "symbol_path") {
+                            Ok(name) => name,
+                            Err(e) => return Ok(json!({ "error": e })),
+                        };
+                        match self.subject(name) {
+                            Ok(subject) => Some(subject),
+                            Err(refused) => return Ok(refused.answer()),
+                        }
+                    }
+                };
+                // Read before the run: an edit that lands during it was not
+                // necessarily seen by the tests.
+                let source = symbol
+                    .as_deref()
+                    .and_then(|s| self.source_and_what_is_above(s).ok());
+
+                let started = std::time::SystemTime::now();
+
+                // Whatever this run establishes replaces what the id stood for.
+                // Until it does, and if it never does, the id stands for a run
+                // that did not pass, and not for one nobody has heard of.
+                let outcome = |passed: bool, detail: String| Verification {
+                    passed,
+                    kind: "executed".to_string(),
+                    detail,
+                    symbol: symbol.clone(),
+                    source: source.clone(),
+                    started: Some(started),
+                };
+                let record = |outcome: Verification| {
+                    self.verifications
+                        .write()
+                        .unwrap()
+                        .insert(task_id.clone(), outcome);
+                };
+                record(outcome(
+                    false,
+                    format!(
+                        "axiom ran: {}, which established nothing",
+                        on_one_line(&command)
+                    ),
+                ));
 
                 // Run in the workspace the index describes: the parent of the
                 // `.axiom` directory, so the project's own test runner sees its
@@ -2468,7 +2343,10 @@ impl AxiomMcpServer {
                     }));
                 }
 
-                let passed = done.succeeded();
+                let executed = axiom_vmm::test_count::tests_executed(&format!(
+                    "{}\n{}",
+                    done.stdout, done.stderr
+                ));
                 let tail = |s: &str| {
                     s.lines()
                         .rev()
@@ -2480,21 +2358,42 @@ impl AxiomMcpServer {
                         .join("\n")
                 };
 
+                if done.succeeded() && executed == Some(0) {
+                    return Ok(json!({
+                        "task_id": task_id,
+                        "status": "NO_TESTS_RAN",
+                        "passed": false,
+                        "tests_executed": 0,
+                        "command": command,
+                        "stdout": tail(&done.stdout),
+                        "stderr": tail(&done.stderr),
+                        "note": "The command succeeded and its output says that no test ran, so nothing was checked and nothing was recorded. A filter that matches no test does this; check the names against impacted_tests from axiom_get_blast_radius."
+                    }));
+                }
+
                 // Recorded as "executed": axiom ran it and saw the exit code, so
                 // it can vouch for the outcome, unlike a "reported" check.
-                self.verifications.write().unwrap().insert(
-                    task_id.clone(),
-                    Verification {
-                        passed,
-                        kind: "executed".to_string(),
-                        detail: format!("axiom ran: {command}"),
-                    },
-                );
+                let passed = done.succeeded();
+                let count = match executed {
+                    Some(1) => "1 test".to_string(),
+                    Some(n) => format!("{n} tests"),
+                    None => "no test count in its output".to_string(),
+                };
+                let about = match (&symbol, &source) {
+                    (None, _) => ", no symbol named",
+                    (Some(_), None) => ", source not found",
+                    _ => "",
+                };
+                record(outcome(
+                    passed,
+                    format!("axiom ran: {} ({count}{about})", on_one_line(&command)),
+                ));
 
                 Ok(json!({
                     "task_id": task_id,
                     "status": if passed { "PASSED" } else { "FAILED" },
                     "passed": passed,
+                    "tests_executed": executed,
                     "recorded_as": "executed",
                     "command": command,
                     "stdout": tail(&done.stdout),

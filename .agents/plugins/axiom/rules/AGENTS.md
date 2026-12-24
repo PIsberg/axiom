@@ -5,10 +5,12 @@ When interacting with a codebase equipped with the Axiom engine, ALWAYS follow t
 1. **Symbol Navigation (`axiom_query_symbol`)**:
    - Query exact AST symbol metadata, declarations, and dependency graphs before modifying code.
    - Use short names or fully-qualified paths.
+   - Answers follow edits, so there is no need to scan again after one. If an answer has an `index_stale` field, it is from before the files it names changed: do not rely on it for those.
 
 2. **Predictive Test Selection (`axiom_get_blast_radius`)**:
    - Before running test suites, query `axiom_get_blast_radius` on target symbols.
-   - Run ONLY the impacted test suites identified in `impacted_tests` (typically 80-99% pruned).
+   - While you work, run the tests in `impacted_tests` (typically 80-99% pruned).
+   - Before the change is finished, run the whole suite: a test that `impacted_tests` does not name can still fail.
 
 3. **Sub-Second Sandbox Validation (`axiom_eval_patch`)**:
    - Validate logic hypotheses and test snippets in the native multi-language sandbox.
@@ -19,6 +21,7 @@ When interacting with a codebase equipped with the Axiom engine, ALWAYS follow t
 
 5. **Atomic Multi-Agent Mutation (`axiom_apply_mutation`)**:
    - Apply Tree-CRDT atomic symbol updates to prevent textual diff conflicts in multi-agent swarms.
+   - Set `write_source` to change the file as well. `edit` replaces a symbol, adds one after it (`insert_after`) or deletes it. What other agents wrote there meanwhile is kept, or the answer is `CONFLICT` and the file is as it was.
 
 6. **Cryptographic Attestation (`axiom_attest_commit`)**:
    - Seal verified changes with prompt, symbol, and execution verification in the tamper-evident Merkle ledger.

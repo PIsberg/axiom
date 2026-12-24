@@ -3,7 +3,7 @@
 [![CI](https://github.com/PIsberg/axiom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/PIsberg/axiom/actions/workflows/ci.yml)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)](LICENSE)
 [![Commercial use: separate licence](https://img.shields.io/badge/commercial%20use-separate%20licence-orange)](https://deversity.se/pricing.html)
-[![Rust 2024 edition, MSRV 1.85](https://img.shields.io/badge/rust-2024%20edition%20%7C%20MSRV%201.85-b7410e)](Cargo.toml)
+[![Rust 2024 edition, MSRV 1.98](https://img.shields.io/badge/rust-2024%20edition%20%7C%20MSRV%201.98-b7410e)](Cargo.toml)
 [![Tested on Linux and Windows](https://img.shields.io/badge/tested-linux%20%7C%20windows-lightgrey)](.github/workflows/ci.yml)
 
 **Source-available.** Any noncommercial use is permitted; commercial use needs a
@@ -29,22 +29,26 @@ snippet in that symbol's own language, and gets an answer in milliseconds.
 
 ## Three Strengths
 
-### Run only the tests a change can reach
+### Run first the tests a change reaches
 
 The blast radius walks the reverse dependency graph from a changed symbol to the
-tests that can observe it, so an agent runs those tests and skips the rest. On a
-9,058-symbol Java tree with 3,429 tests, a change to one symbol selects a
-median of **8 tests** and prunes a median of **99.8%** of the suite (seeded
-sample of 60 symbols), and the selection itself takes 4.7 to 8.1 ms (measured
-2026-08-25). The answers are specific to the
+tests that use it, so an agent runs those while it works instead of the whole
+suite. On a 35,452-symbol Java tree with 10,312 tests, a change to one symbol selects a
+median of **14 tests** and prunes a median of **99.9%** of the suite (seeded
+sample of 60 symbols), and the selection itself takes a median of 0.33 to 0.45 s
+(measured 2026-12-24). A class that most of the suite goes through selects most
+of it, 5,930 tests at the most here. The answers are specific to the
 symbol: the mean pairwise Jaccard overlap between two symbols' selections is
 0.01, so two different changes get two different test sets rather than one
 generic subset. The saving grows with the suite, which makes large, slow test
 suites exactly where the feature earns the most.
 
-Ground truth backs the graph. `axiom cache-validate` breaks symbols on purpose,
-runs the project's own suite, and confirms that every test that really failed
-was one the blast radius selected.
+It is a first pass and not a replacement for the suite, and that too is measured.
+`axiom cache-validate` breaks symbols on purpose and runs the project's own suite.
+On this repository on 2026-12-24 ten such changes made 240 tests fail, and the
+blast radius at depth 2 had picked 84 of them. Most of the others, 137, belong to
+two functions that nearly every request goes through. So run the whole suite once
+before a change is finished.
 
 ### Coordinate many agents on one codebase
 
@@ -56,14 +60,17 @@ order their work lands in, with no locks and no merge conflicts. Measured on
 every replica. The end-to-end suite pins the same property at larger scale:
 50 agents, 2,000 operations, replicas converged.
 
-### Near-instant code search
+### Code search that follows the code
 
-The server keeps an in-memory trigram index over the scanned tree. Warm, a
-symbol query answers in **0.08 to 0.13 ms** and a text search in **0.27 to
-0.36 ms**, against 80 ms for `grep -rn` over the same 898-file source tree
-(measured 2026-08-25). The index is prepaid rather than free: a 3.3 s scan on
-that tree, persisted to disk, plus 1 to 2 s of server startup per session, and
-an agent that searches throughout a session repays it many times over.
+The server keeps an in-memory trigram index over the scanned tree. On 3,314
+source files a text search answers in a median of **0.12 s**, against 0.96 s for
+`git grep` and 1.27 s for `ripgrep` over the 3,229 of them that are Java, the
+three asked in turn for the same eight words. On this repository's 115 files it takes **8 ms**
+(measured 2026-12-24). Nearly all of that is spent looking whether a file has
+changed, because an answer about code that is no longer there costs an agent more
+than the wait. The index is prepaid rather than free: on the Java tree a scan of
+3.7 to 6.3 s, persisted to disk, and 2.6 to 5.1 s for a server's first answer. The
+two together are repaid after 7 to 14 searches.
 
 ---
 
@@ -97,8 +104,8 @@ measurements; the figures to quote are in
   instead of guessing, so an agent can trust a `PASSED` completely.
 * **Concurrent agents on one workspace.** A shared, commutative operation log
   keeps separate processes convergent on one tree.
-* **Trigram text search.** Sub-millisecond literal and regex search once the
-  index is warm.
+* **Trigram text search.** Literal and regex search from memory, over the code
+  as it is when you ask.
 * **Recorded provenance.** Every attested change ties a prompt, a symbol, the
   check that verified it, and the Merkle roots either side into a sealed,
   chained, optionally Ed25519-signed record, issued only after the check it
@@ -108,41 +115,42 @@ measurements; the figures to quote are in
 
 ## Measured Latencies
 
-Every figure in this section was measured, not projected. Tree A figures are
-from 2026-08-25, Tree B figures from 2026-08-31 and the `axiom bench` row from
-2026-09-01, on one Windows machine,
-release build. Re-run the commands in
+Every figure in this section was measured, not projected, on one Windows
+machine with a release build. Figures without a date are from 2026-12-24, when
+other programs kept that machine about two thirds busy. The `axiom bench` row is
+from 2026-09-01 and the swarm row from 2026-08-25; repeated on the busy machine
+they gave 1,084 and 159 ms, and 24 to 39 ms. Re-run the commands in
 [the speed report](docs/axiom_speed_comparison_report.md) to reproduce them on
 your own tree and machine.
 
-**Tree A**, `async-test-lib`: 898 Java source files, 9,058 indexed symbols, of
-which 3,429 are tests.
+**Tree A**, `async-test-lib`: 3,314 source files, 35,452 indexed symbols, of
+which 10,312 are tests.
 
 | Operation | Measured | Notes |
 |---|---|---|
-| `axiom scan` | 3.3 s warm, 4.1 s cold | Produces a 61 MB index. Paid once, then again whenever the tree changes. |
-| Server startup | 1.1 to 2.1 s | Loads that index and rebuilds the trigram index. Once per session. |
-| `axiom_query_symbol`, warm | 0.08 to 0.13 ms median | In a running server, over MCP. Range across three runs. |
-| `axiom_search_regex`, warm | 0.27 to 0.36 ms median | `grep -rn` over the same source tree: 80 ms. |
-| `axiom_get_blast_radius`, warm | 4.7 to 8.1 ms median | Selecting 12 of 3,429 tests for one method, 99.65% pruned. |
+| `axiom scan` | 3.7 to 6.3 s | Produces a 214 MB index. Paid once: a running server follows later edits by itself. |
+| A server's first answer | 2.6 to 5.1 s | Loads that index and rebuilds the trigram index. Once per session. |
+| `axiom_search_regex`, warm | 127 to 166 ms median | Range across three runs, over MCP. Nearly all of it looks for edited files, which every call does first. `git grep` over the same tree: 0.96 s median. |
+| `axiom_query_symbol`, warm | 165 to 203 ms median | The same, and it reads the symbol's file. |
+| `axiom_get_blast_radius`, warm | 331 to 452 ms median | One in ten takes 2.6 to 3.3 s or more. |
 | `axiom bench` (Rust snippet) | 220 ms median with the compile cache off, 125 ms with it on | `rustc` dominates; a cache hit skips it and still runs the binary. 20 iterations. |
 | `axiom swarm --agents 10 --ops 50` | 9.5 ms for 1,000 operations | Zero merge conflicts, replicas converged. |
 
-**Tree B**, this repository: 88 source files, 908 indexed symbols, of which 351
-are tests, as of 2026-09-26. On 2026-08-31 `axiom scan` took 169 ms warm, and
-the same swarm run completed 1,000 operations in 9.1 ms with zero conflicts.
+**Tree B**, this repository: 115 source files, 1,274 indexed symbols, of which
+484 are tests. `axiom scan` took 77 to 236 ms, and a warm call takes a median of
+8 to 10 ms.
 
-The blast-radius figures for both trees come from
+The blast-radius figures and the latencies of both trees come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
-which asks the shipped CLI about each non-test symbol in turn. Its output on
-this repository on 2026-09-26, at depth 1:
+which asks a running server about each non-test symbol in turn. Its output on
+this repository, at depth 1:
 
 ```text
-suite             351 tests
-non-test symbols  557
-reach >= 1 test   314 of 557 asked
-tests selected    mean 14.5, median 8, max 40
-pruned            mean 95.9%, median 97.9%
+suite             484 tests
+non-test symbols  790
+reach >= 1 test   428 of 790 asked
+tests selected    mean 37.5, median 7, max 235
+pruned            mean 92.3%, median 98.6%
 mean Jaccard      0.03
 ```
 
@@ -152,8 +160,8 @@ test when its own name began with `test_`, so 210 of this repository's own
 tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
-The two trees together show how the value scales: a median of 97.9% pruned on a
-351-test suite, 99.8% on a 3,429-test one, and the wall-clock saving grows with
+The two trees together show how the value scales: a median of 98.6% pruned on a
+484-test suite, 99.9% on a 10,312-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -161,8 +169,8 @@ the answer, which is the honest result for a helper nothing exercises directly.
 
 ## Prerequisites and System Requirements
 
-* **Rust**: `1.85` or newer. The workspace is on the 2024 edition, which was
-  stabilised in 1.85.
+* **Rust**: `1.98` or newer, which is what wasmtime 52 needs. `rustup update
+  stable` is enough.
 * **Optional, per language you want `axiom_eval_patch` to run**: `python3` or
   `python`, `node`, `deno` or `tsc`, `go`, a JDK for `javac` and `java`,
   `kotlinc`, `scala`. Each is looked for on `PATH` when it is first needed, and
@@ -226,7 +234,21 @@ axiom scan --path .
 ```
 
 This parses all source files into the Merkle AST store and writes the persistent
-index to `.axiom/index.json`.
+index to `.axiom/index.json`. Files your `.gitignore` names are left out, along
+with hidden directories, `target`, `node_modules` and the like. To index something
+git ignores, generated source for example, put it back with a `!` line in a
+`.ignore` file. A link that leads out of the folder is not followed, and the
+summary names it.
+
+**Scan once.** From then on every answer is about the code as it is: before each
+call the server looks for files that were edited, added or removed, and reads the
+tree again when there are any. That look costs 14 to 26 ms on a tree of 669
+files and 130 to 170 ms on one of 3,314, and the first call after an edit 0.2 to
+0.5 s and 2.9 to 6.5 s (measured 2026-12-24). It happens in memory and leaves
+`.axiom/index.json` as it was; scan again to save it. An answer that cannot be
+brought up to date, because the index came from SCIP for example, says so in an
+`index_stale` field that names the changed files. `AXIOM_AUTO_REFRESH=off` makes
+every answer do that instead of reading the tree again.
 
 **The server finds that index by walking up from its own working directory.** It
 inherits the working directory of the agent that started it, which is your
@@ -255,7 +277,9 @@ axiom scan --scip index.scip --path .
 `--path` names the project root the index's relative paths resolve against. The
 index is written to `.axiom/index.json` exactly as a normal scan, so every MCP
 tool and CLI command works against it unchanged; `axiom_get_blast_radius` gains
-the most, since its edges are now the compiler's.
+the most, since its edges are now the compiler's. Only the indexer can make that
+index again, so after an edit the answers keep coming from it and say in
+`index_stale` which files have changed since.
 
 Other languages produce a SCIP index the same way, and axiom ingests any of them
 (the format is language-independent):
@@ -315,8 +339,8 @@ For Claude Code, Cursor and custom agents:
 | `axiom_query_symbol` | Symbol metadata: kind, signature, docstring, hash, line range, direct dependencies, and `source_text`, the symbol as its file reads now. On a miss it also returns `total_symbols_in_index`, which tells a real index from an empty one |
 | `axiom_get_blast_radius` | The tests that can reach a symbol, with deeper layers surveyed and reported separately |
 | `axiom_eval_patch` | Compiles and runs a snippet in the symbol's own language and reports the real outcome |
-| `axiom_apply_mutation` | Records a mutation to the shared, commutative operation log. With `write_source` it also writes the symbol's file, merging with other agents' edits to that symbol and refusing as `CONFLICT` when both changed the same lines |
-| `axiom_run_tests` | Runs the project's own test command and records the exit code as an `executed` verification |
+| `axiom_apply_mutation` | Records a mutation to the shared, commutative operation log. With `write_source` it also changes the symbol's file: `edit` replaces a symbol, adds one after it or deletes it. Other agents' edits are kept, and two changes to the same lines are refused as `CONFLICT` |
+| `axiom_run_tests` | Runs the project's own test command and records the outcome as an `executed` verification, or `NO_TESTS_RAN` when it ran none |
 | `axiom_record_verification` | Records a check an agent ran elsewhere, as a `reported` verification |
 | `axiom_attest_commit` | Writes a sealed, chained provenance record against a check that passed |
 | `axiom_search_regex` | Literal and regex text search over the scanned tree |
@@ -341,7 +365,7 @@ for the other.
 | `axiom eval --symbol <SYM> -c <CODE>` | Compiles and runs a snippet in the symbol's own language and reports the real outcome |
 | `axiom blast-radius --symbol <SYM> [--depth N] [--format text\|json\|dot]` | The tests that can reach a symbol, and the percentage pruned. `json` is the whole answer with its causal paths; `dot` draws those paths for Graphviz, `\| dot -Tsvg > radius.svg` |
 | `axiom symbol --path <SYM>` | AST node metadata, signature and direct dependencies |
-| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and checks the blast radius selected every test that really failed |
+| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select |
 | `axiom cache-audit --path <DIR>` | Measures what a verdict cache would decide against what the blast radius selects, without caching anything or skipping any test. See [docs/verdict_cache_audit.md](docs/verdict_cache_audit.md) |
 | `axiom bench --iterations <N>` | Measures how long one Rust evaluation takes on this machine: min, median, max, mean |
 | `axiom demo` | Runs an end-to-end demonstration against a seeded fixture workspace |
@@ -359,9 +383,9 @@ for the other.
 
 ## Running Tests
 
-The suite is 363 test functions across 71 integration test files. 43 of those
+The suite is 481 test functions across 81 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 360 of the 363: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+Windows runs 478 of the 481: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
 `execve` race that has no Windows equivalent, so it compiles to nothing there.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is
 the same on every machine:
@@ -409,8 +433,9 @@ Three properties hold for every evaluation, in every language:
   content-addressed, so a mutation produces a new root rather than overwriting
   the old one.
 
-WebAssembly snippets additionally run inside wasmtime with a fuel limit and no
-host access. The other languages run their real compiler or interpreter as an
+WebAssembly snippets additionally run inside wasmtime with a fuel limit, a memory
+limit (`AXIOM_SANDBOX_MEMORY_LIMIT_MB`, 256 when unset), and no files, network
+or environment to reach. What a module prints comes back in its report. The other languages run their real compiler or interpreter as an
 ordinary child process with the axiom process's own privileges, which is what
 makes their verdicts authentic runs of the code; reserve those tiers for code
 you trust, or set `AXIOM_EVAL_NATIVE=off` to run WebAssembly only.
@@ -421,8 +446,10 @@ you trust, or set `AXIOM_EVAL_NATIVE=off` to run WebAssembly only.
 things together: the prompt that asked for the change, the symbol it touched,
 the check that verified it, two real Merkle roots (the CRDT tree and the AST
 index of the code being attested), and when it happened. Every one of those is
-covered by the record's seal, so editing any of them after the fact breaks
-verification. A record is only issued against a check that happened and passed.
+covered by the record's seal, so editing any of them after the fact shows, to
+anyone holding the ledger: the seal is over a digest of the prompt, which is in
+the record, and not over the prompt, which is not. A record is only issued against a check that happened, passed, and
+was about that symbol if it named one.
 
 **There are three kinds of check, and the record says which it rests on.**
 
@@ -437,7 +464,9 @@ which applies, so a reader always knows exactly how much a record establishes.
 
 `axiom_run_tests` runs under the same confined environment and process-tree
 deadline every evaluation gets, bounded by `AXIOM_TEST_TIMEOUT_SECS` (default
-600, separate from the evaluator's).
+600, separate from the evaluator's). A command that exits zero having run no
+test, which is what a misspelt filter does in most runners, is `NO_TESTS_RAN`
+and cannot be attested.
 
 ### Who issued it
 
@@ -468,9 +497,9 @@ axiom keygen --out ~/.config/axiom/agent.key
 export AXIOM_SIGNING_KEY_FILE=~/.config/axiom/agent.key
 ```
 
-Records issued after that carry an Ed25519 signature over the record's contents
-together with the symbol and prompt, so a signature cannot be moved onto a
-different record, and editing a stored one breaks it. A reader holding only the
+Records issued after that carry an Ed25519 signature over the whole record, its
+symbol and the digest of its prompt included, so a signature cannot be moved
+onto a different record, and editing or removing a stored one shows. A reader holding only the
 public key can check who issued a record, from anywhere:
 
 ```bash
@@ -497,7 +526,21 @@ blake3_seal_0147bb.... A record has been removed or reordered.
 ```
 
 `verify` reports the chain alongside the record, and when `--trusted-key` was
-given it only calls a record trusted on an intact ledger.
+given it only calls a record trusted on an intact ledger. To check a whole
+ledger without any prompt, in a commit hook or in CI:
+
+```bash
+axiom git-hook --verify --strict --trusted-key ~/.config/axiom/agent.pub
+```
+
+That checks every record's seal, link and signature. Before 2026-12-24 it
+compared the key a record names with the one given and did not check the
+signature, so a ledger that only this command vouched for is worth checking
+again. Records written before that date have seals over the prompt itself. They
+still verify with `axiom verify --prompt`. This command cannot check them, so
+with `--strict` or `--trusted-key` it fails on them, and otherwise counts them as
+not checked and leaves them out of `--slsa`. Check each with its prompt, then
+move the ledger aside to start a new one.
 
 ---
 
