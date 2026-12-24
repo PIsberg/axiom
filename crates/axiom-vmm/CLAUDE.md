@@ -2,7 +2,8 @@
 
 The evaluator. `src/native.rs` (1,776 lines) holds the toolchain recipes, `src/lib.rs` the tier
 selection, `src/wasm.rs` the WebAssembly host, `src/artifact_cache.rs` the compiled-output cache, `src/daemon.rs` the pool and its
-telemetry, `src/sandbox.rs` the kernel-level containment.
+telemetry, `src/sandbox.rs` the kernel-level containment, `src/unrun.rs` the checks a snippet declares and never
+calls, `src/test_count.rs` how many tests a runner says it ran.
 
 Read this before touching a recipe, a timeout, the cache, or anything that decides a verdict.
 
@@ -19,6 +20,18 @@ code that never executed, which is the worst available failure for a tool an age
 `test_e2e_truth_preserving_assertions` and `axiom-cli/tests/multi_language_eval.rs` guard it, and
 `tests/unearned_verdicts.rs` pins the WAT cases: a module that traps and a module without a `run`
 export are both refused rather than passed.
+
+**A zero exit is not one either when the check was only defined.** `def test_a(): assert False` is a
+program that defines a function and exits zero, and every language here has its form of it.
+`src/unrun.rs` blanks comments and strings, works out which functions the code would reach, and
+answers `EvaluatorUnavailable` with `CheckNotRun` when one that holds an assertion, and takes no
+arguments or is named as a test, is not among them. It reads layout, not a syntax tree: a wrong refusal
+costs the caller one added call. Rust's `#[test]` functions are compiled with `--test` and counted by
+`src/test_count.rs`, since a plain build leaves them out and passes, and `main` is then not run.
+`a_check_that_nothing_calls_is_not_passed` holds the snippets that used to pass; a new language goes in
+that list. `test_count.rs` also reads `axiom_run_tests` output:
+its cases are captured from the runners, so add one by running it, not from memory. The `ctest` here
+printed a line that differs from the documented one.
 
 **A non-zero exit is not a verdict.** `scala` and the JVM launchers fetch their compiler on first
 use, and when that fetch fails they exit non-zero having executed nothing the caller wrote. That
@@ -167,7 +180,10 @@ strips, so it would read as a broken toolchain rather than a missing one. `cc`, 
 need nothing outside the existing allowlist: verified 2026-09-11 by compiling and running with only
 PATH, PATHEXT, SYSTEMROOT, TEMP and TMP set.
 
-**A Rust snippet without `fn main` is wrapped in one**, with a `validate_token` helper injected.
+**A Rust snippet without `fn main` becomes the body of one** (`rust_program`), and every function it
+declares without parameters is called at the end, because one that only defines `fn check()` would
+otherwise pass having run nothing. Nothing else is added. A `validate_token` helper used to be, which
+made a snippet calling it pass in a codebase with no such function.
 
 **A TypeScript snippet cannot assume Node's type declarations.** A `node:assert` import runs under
 deno and is TS2591 under `tsc`, which has no Node type package, so the same snippet passes on one

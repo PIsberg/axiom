@@ -80,7 +80,11 @@ pub fn rustc_fingerprint() -> String {
 pub fn rustc_key(source: &str) -> String {
     key_of(&[
         "rustc",
-        "-o <bin> --crate-type bin",
+        if crate::declares_tests(source) {
+            "-o <bin> --crate-type bin --test"
+        } else {
+            "-o <bin> --crate-type bin"
+        },
         &rustc_fingerprint(),
         std::env::consts::OS,
         std::env::consts::ARCH,

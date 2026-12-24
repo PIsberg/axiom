@@ -206,7 +206,7 @@ These figures move with the graph. Re-run the script rather than quoting them.
 
 Compile and run a snippet.
 
-* **Request**: `{"symbol_path": "auth::service::validate_token", "code_snippet": "assert!(validate_token(\"\"));"}`
+* **Request**: `{"symbol_path": "auth::service::validate_token", "code_snippet": "fn validate_token(t: &str) -> bool { t.len() > 10 }\nassert!(validate_token(\"\"));"}`
 * **Response (failure)**:
   ```json
   {
@@ -224,6 +224,11 @@ Compile and run a snippet.
     }]
   }
   ```
+
+The snippet has to bring everything it uses: the symbol names the language and
+is not linked in, so a snippet about a function carries that function's source,
+which is the `source_text` of a query. A Rust snippet with no `main` becomes the
+body of one, and each function it declares without parameters is called.
 
 The snippet is written out and run by the toolchain of the language the symbol
 was indexed from, so expect a few hundred milliseconds rather than microseconds,
@@ -287,8 +292,11 @@ Three answers mean nothing ran, and none of them is ever `PASSED`:
   network error is not a verdict on your code.
 * `EVALUATOR_UNAVAILABLE` with `AmbiguousSymbol` and a `candidates` list: the
   name matches several symbols, so which language to use is unknown. Name one.
+* `EVALUATOR_UNAVAILABLE` with `CheckNotRun`: the snippet defines a check such as
+  `def test_open():` and never calls it, which every toolchain here exits zero for.
+  Call it at the end of the snippet. In Rust, `#[test]` functions are run for you.
 
-In all three, run the project's own tests. Prefer `axiom_run_tests`, which runs
+Otherwise, run the project's own tests. Prefer `axiom_run_tests`, which runs
 them and sees the exit code itself; fall back to `axiom_record_verification` when
 you ran them some other way. `axiom_get_blast_radius` will name the tests.
 

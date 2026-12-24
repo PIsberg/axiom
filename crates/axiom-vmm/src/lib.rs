@@ -9,6 +9,8 @@ pub mod artifact_cache;
 pub mod daemon;
 pub mod native;
 pub mod sandbox;
+pub mod test_count;
+mod unrun;
 mod wasm;
 
 pub use native::parse_compiler_diagnostics;
@@ -330,59 +332,15 @@ impl SandboxEngine for WasiEngine {
         });
 
         // Format code into runnable harness
-        let source_code = if code_snippet.contains("fn main") {
-            code_snippet.to_string()
-        } else {
-            let mut calls = Vec::new();
-            for line in code_snippet.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("fn ")
-                    || trimmed.starts_with("pub fn ")
-                    || trimmed.starts_with("async fn ")
-                {
-                    let after_fn = trimmed.split("fn ").last().unwrap_or("");
-                    if let Some(name) = after_fn.split('(').next() {
-                        let name = name.trim();
-                        if after_fn.contains("()") && !name.is_empty() && name != "main" {
-                            calls.push(format!("    {}();", name));
-                        }
-                    }
-                }
-            }
-
-            if calls.is_empty() {
-                format!(
-                    r#"
-#![allow(unused_variables, unused_mut, dead_code, unused_imports)]
-fn validate_token(token: &str) -> bool {{
-    token.len() > 10
-}}
-
-fn main() {{
-    {}
-}}
-"#,
-                    code_snippet
-                )
-            } else {
-                format!(
-                    r#"
-#![allow(unused_variables, unused_mut, dead_code, unused_imports)]
-fn validate_token(token: &str) -> bool {{
-    token.len() > 10
-}}
-
-{}
-
-fn main() {{
-{}
-}}
-"#,
-                    code_snippet,
-                    calls.join("\n")
-                )
-            }
-        };
+        let source_code = rust_program(code_snippet);
+        let runs_tests = declares_tests(&source_code);
+        if let Some(check) =
+            unrun::unrun_check(&source_code, "rs", &["assert", "panic!("], runs_tests)
+        {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let nothing_ran = unavailable_rustc(task_id, symbol_path, ms, String::new());
+            return Ok(unrun::refusal(nothing_ran, unrun::uncalled(&check)));
+        }
 
         if let Err(e) = std::fs::write(&src_file, &source_code) {
             return Ok(unavailable_rustc(
@@ -425,6 +383,9 @@ fn main() {{
                 .arg(&bin_file)
                 .arg("--crate-type")
                 .arg("bin");
+            if runs_tests {
+                rustc.arg("--test");
+            }
             let c_out = match native::run_with_timeout(rustc, timeout) {
                 Ok(c) => c,
                 Err(e) => {
@@ -511,6 +472,14 @@ fn main() {{
             report.compile_cache = compile_cache;
             return Ok(report);
         }
+        let executed = runs_tests.then(|| test_count::tests_executed(&r_out.stdout).unwrap_or(0));
+        if r_out.succeeded() && executed == Some(0) {
+            let mut report = unavailable_rustc(task_id, symbol_path, dur, String::new());
+            report = unrun::refusal(report, unrun::NO_TEST_RAN.to_string());
+            report.stdout = r_out.stdout;
+            report.compile_cache = compile_cache;
+            return Ok(report);
+        }
         if r_out.succeeded() {
             let mut report = CtopReport::pass(
                 task_id,
@@ -519,6 +488,10 @@ fn main() {{
                 code_snippet.matches("assert").count(),
                 String::new(),
             );
+            if let Some(tests) = executed {
+                report.passed_checks_count = tests as usize;
+                report.passed_checks_basis = "tests the harness reported as run".to_string();
+            }
             report.stdout = r_out.stdout;
             report.stderr = r_out.stderr;
             report.memory_allocated_bytes = r_out.peak_memory_bytes;
@@ -526,6 +499,8 @@ fn main() {{
             return Ok(report);
         }
         let stderr = r_out.stderr.clone();
+        // The test harness reports a failure on stdout.
+        let said = if runs_tests { &r_out.stdout } else { &stderr };
         let mut report = CtopReport::fail(
             task_id,
             RUSTC_ENGINE.to_string(),
@@ -534,13 +509,15 @@ fn main() {{
                 symbol: symbol_path.to_string(),
                 error_type: "Panic/AssertionFailure".to_string(),
                 expected: Some("the snippet to run to completion".to_string()),
-                actual: Some(if stderr.is_empty() {
+                actual: Some(if said.is_empty() {
                     "Process exited with non-zero status".to_string()
                 } else {
-                    stderr.clone()
+                    said.clone()
                 }),
                 stack_trace_ast_nodes: vec![symbol_path.to_string()],
-                hint: Some("The snippet ran under rustc's output and failed; the output above is the program's own".to_string()),
+                hint: Some(
+                    "The snippet compiled, ran and failed; the output is its own".to_string(),
+                ),
                 diagnostics: Vec::new(),
             }],
             r_out.stdout,
@@ -550,6 +527,61 @@ fn main() {{
         report.compile_cache = compile_cache;
         Ok(report)
     }
+}
+
+/// Whether `source` marks its checks with `#[test]`, which only the test
+/// harness runs. A plain build leaves them out, and a `#[cfg(test)]` module with
+/// them, so a failing test in one was a program with nothing in it and passed.
+pub(crate) fn declares_tests(source: &str) -> bool {
+    source.lines().map(str::trim_start).any(|line| {
+        line.starts_with("#[test]") || (line.starts_with("#[cfg(") && line.contains("test"))
+    })
+}
+
+/// The program a Rust snippet is compiled as.
+///
+/// A snippet with no `main` becomes the body of one, so statements and the
+/// functions they use can stand side by side. Each function it declares without
+/// parameters is then called: a snippet that only defines `fn check()` would
+/// otherwise compile, run nothing and pass. Methods are left alone, which is
+/// what the indentation is for.
+fn rust_program(snippet: &str) -> String {
+    if snippet.contains("fn main") {
+        return snippet.to_string();
+    }
+    if declares_tests(snippet) {
+        return format!(
+            "#![allow(unused_variables, unused_mut, dead_code, unused_imports)]\n{snippet}\n"
+        );
+    }
+    let indent_of = |line: &str| line.len() - line.trim_start().len();
+    let outermost = snippet
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(indent_of)
+        .min()
+        .unwrap_or(0);
+    let calls: String = snippet
+        .lines()
+        .filter(|line| indent_of(line) == outermost)
+        .filter_map(|line| {
+            let line = line.trim_start();
+            let declared = line.strip_prefix("pub ").unwrap_or(line);
+            let declared = declared.strip_prefix("async ").unwrap_or(declared);
+            let (name, parameters) = declared.strip_prefix("fn ")?.split_once('(')?;
+            let callable = parameters.trim_start().starts_with(')');
+            callable.then(|| format!("    {}();\n", name.trim()))
+        })
+        .collect();
+    // The statement before the calls may have ended without its semicolon.
+    let calls = if calls.is_empty() {
+        calls
+    } else {
+        format!(";\n{calls}")
+    };
+    format!(
+        "#![allow(unused_variables, unused_mut, dead_code, unused_imports)]\nfn main() {{\n{snippet}\n{calls}}}\n"
+    )
 }
 
 /// A rustc-tier command ran past the deadline. `what` names it.

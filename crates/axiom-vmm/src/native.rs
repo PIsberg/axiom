@@ -1281,7 +1281,7 @@ pub(crate) fn prime(language: &NativeLanguage) {
 /// counter and not a clock reading. The Rust and WASI paths used to derive
 /// theirs from `start.elapsed()` sampled one statement after `Instant::now()`;
 /// twelve consecutive evaluations produced two distinct ids.
-pub(crate) fn next_task_id(prefix: &str) -> String {
+pub fn next_task_id(prefix: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     format!(
         "{prefix}_{}_{}",
@@ -1660,6 +1660,26 @@ pub fn evaluate(
         );
     }
 
+    let not_run = |task_id: String, why: String| {
+        let nothing_ran = unavailable(
+            task_id,
+            language.engine,
+            symbol_path,
+            ms(&start),
+            String::new(),
+            String::new(),
+        );
+        crate::unrun::refusal(nothing_ran, why)
+    };
+    if let Some(check) = crate::unrun::unrun_check(
+        snippet,
+        language.extension,
+        language.assertion_tokens,
+        false,
+    ) {
+        return not_run(task_id, crate::unrun::uncalled(&check));
+    }
+
     let recipe = match pick_recipe(language) {
         Some(r) => r,
         None => {
@@ -1851,6 +1871,15 @@ pub fn evaluate(
             timeout,
             done.peak_memory_bytes,
         );
+        report.compile_cache = compile_cache;
+        return report;
+    }
+
+    let output = format!("{}\n{}", done.stdout, done.stderr);
+    if done.succeeded() && crate::test_count::tests_executed(&output) == Some(0) {
+        let mut report = not_run(task_id, crate::unrun::NO_TEST_RAN.to_string());
+        report.stdout = done.stdout;
+        report.stderr = done.stderr;
         report.compile_cache = compile_cache;
         return report;
     }

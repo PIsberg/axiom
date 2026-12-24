@@ -682,6 +682,8 @@ async fn main() -> Result<()> {
             // it there deliberately rather than relying on a server that seeds
             // itself behind every user's back.
             server.seed_demo_workspace();
+            // A snippet is compiled with nothing it did not bring.
+            let demo_source = "fn validate_token(token: &str) -> bool { token.len() > 10 }";
 
             println!(
                 "================================================================================"
@@ -765,7 +767,7 @@ async fn main() -> Result<()> {
                     "name": "axiom_eval_patch",
                     "arguments": {
                         "symbol_path": "auth::service::validate_token",
-                        "code_snippet": "assert!(validate_token(\"\")); // BUG: empty token"
+                        "code_snippet": format!("{demo_source}\nassert!(validate_token(\"\")); // BUG: empty token")
                     }
                 })),
             };
@@ -796,7 +798,7 @@ async fn main() -> Result<()> {
                     "name": "axiom_eval_patch",
                     "arguments": {
                         "symbol_path": "auth::service::validate_token",
-                        "code_snippet": "assert!(validate_token(\"secret_bearer_token_998\")); // FIXED"
+                        "code_snippet": format!("{demo_source}\nassert!(validate_token(\"secret_bearer_token_998\")); // FIXED")
                     }
                 })),
             };

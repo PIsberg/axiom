@@ -349,7 +349,7 @@ fn test_token_validation() {
             "name": "axiom_eval_patch",
             "arguments": {
                 "symbol_path": "auth::service::validate_token",
-                "code_snippet": "assert!(validate_token(\"\")); // BUGGY: empty token"
+                "code_snippet": "fn validate_token(token: &str) -> bool { token.len() > 10 }\nassert!(validate_token(\"\")); // BUGGY: empty token"
             }
         })),
     };
@@ -369,7 +369,7 @@ fn test_token_validation() {
             "name": "axiom_eval_patch",
             "arguments": {
                 "symbol_path": "auth::service::validate_token",
-                "code_snippet": "assert!(validate_token(\"secret_token_12345\")); // FIXED"
+                "code_snippet": "fn validate_token(token: &str) -> bool { token.len() > 10 }\nassert!(validate_token(\"secret_token_12345\")); // FIXED"
             }
         })),
     };
