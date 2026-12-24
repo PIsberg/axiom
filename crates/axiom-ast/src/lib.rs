@@ -24,6 +24,7 @@ thread_local! {
 
 /// Ingesting a precise SCIP index in place of the heuristic parsers.
 pub mod scip_ingest;
+mod strip;
 
 /// Hold an exclusive lock beside the index while it is read and rewritten.
 ///
@@ -1047,7 +1048,7 @@ impl AstIndex {
             }
         };
 
-        let clean = Self::strip_comments_and_strings(content, Self::single_quotes_are_strings(ext));
+        let clean = Self::strip_comments_and_strings(content, ext);
         let structure: Vec<&str> = clean.lines().collect();
         let mut end = Self::source_span(&structure, start, ext == "py").ok_or_else(|| {
             format!(
@@ -1168,11 +1169,12 @@ impl AstIndex {
         None
     }
 
-    /// Whether an apostrophe opens a string in this language, as opposed to a
-    /// character literal or a Rust lifetime, which is what
-    /// `strip_comments_and_strings` has to be told.
-    fn single_quotes_are_strings(ext: &str) -> bool {
-        matches!(ext, "py" | "js" | "ts" | "jsx" | "tsx" | "mjs" | "cjs")
+    /// The extension that says which language a file is in.
+    fn extension_of(file_path: &str) -> &str {
+        Path::new(file_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
     }
 
     /// Join a stored, root-relative file path back onto the scan root, giving an
@@ -2146,7 +2148,7 @@ impl AstIndex {
             return;
         }
 
-        let clean = Self::strip_comments_and_strings(content, Self::single_quotes_are_strings(ext));
+        let clean = Self::strip_comments_and_strings(content, ext);
         let mut refs: Vec<(usize, String)> = Vec::new();
 
         for (line_no, line) in clean.lines().enumerate() {
@@ -2294,125 +2296,10 @@ impl AstIndex {
         )
     }
 
-    pub fn strip_comments_and_strings(content: &str, single_quotes_are_strings: bool) -> String {
-        let mut result = String::with_capacity(content.len());
-        let chars: Vec<char> = content.chars().collect();
-        let mut i = 0;
-
-        while i < chars.len() {
-            if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '/' {
-                // Line comment: skip until newline
-                i += 2;
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-                if i < chars.len() {
-                    result.push('\n');
-                    i += 1;
-                }
-            } else if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
-                // Block comment: skip until */
-                i += 2;
-                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                    if chars[i] == '\n' {
-                        result.push('\n');
-                    } else {
-                        result.push(' ');
-                    }
-                    i += 1;
-                }
-                if i + 1 < chars.len() {
-                    i += 2; // skip */
-                }
-            } else if chars[i] == '"' {
-                // String literal: skip until closing quote (accounting for escapes)
-                result.push(' ');
-                i += 1;
-                while i < chars.len() && chars[i] != '"' {
-                    if chars[i] == '\\' && i + 1 < chars.len() {
-                        // A line continuation escapes the newline, and a
-                        // newline dropped here moves every line below it.
-                        if chars[i + 1] == '\n' {
-                            result.push('\n');
-                        }
-                        i += 2;
-                    } else {
-                        if chars[i] == '\n' {
-                            result.push('\n');
-                        } else {
-                            result.push(' ');
-                        }
-                        i += 1;
-                    }
-                }
-                if i < chars.len() {
-                    i += 1; // skip closing quote
-                }
-                result.push(' ');
-            } else if let Some(len) = Self::quoted_run_len(&chars, i, single_quotes_are_strings) {
-                // Only a quote that closes is skipped past; a lifetime is
-                // left to the branch below. See `quoted_run_len`.
-                result.push(' ');
-                i += len;
-                result.push(' ');
-            } else {
-                result.push(chars[i]);
-                i += 1;
-            }
-        }
-
-        result
-    }
-
-    /// How many characters the apostrophe at `i` consumes, when it opens
-    /// something that closes.
-    ///
-    /// Rust and the JVM languages write a character as `'a'` or `'\n'`, and a
-    /// Rust lifetime opens with the same character and never closes. Scanning
-    /// to the next apostrophe in the file therefore ran from `Holder<'a>` to
-    /// wherever the next one happened to be, dropping the newlines in between:
-    /// every line number after the first lifetime in a file was short by one,
-    /// and `record_references` charged each call to the function declared above
-    /// the one it sits in. Returning `None` for a lifetime leaves the
-    /// apostrophe as ordinary punctuation, which is what it is.
-    ///
-    /// Python, JavaScript and TypeScript spell a string this way instead. Those
-    /// hold anything, but they end on the line they start, so an unclosed one
-    /// is a syntax error rather than something to skip past.
-    fn quoted_run_len(chars: &[char], i: usize, single_quotes_are_strings: bool) -> Option<usize> {
-        if chars.get(i) != Some(&'\'') {
-            return None;
-        }
-
-        if single_quotes_are_strings {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j] != '\n' {
-                match chars[j] {
-                    '\\' => j += 2,
-                    '\'' => return Some(j - i + 1),
-                    _ => j += 1,
-                }
-            }
-            return None;
-        }
-
-        if chars.get(i + 1) == Some(&'\\') {
-            // An escape, up to the longest form there is: '\u{10FFFF}'.
-            let limit = (i + 12).min(chars.len());
-            for (j, c) in chars.iter().enumerate().take(limit).skip(i + 2) {
-                match c {
-                    '\'' => return Some(j - i + 1),
-                    '\n' => return None,
-                    _ => {}
-                }
-            }
-            return None;
-        }
-
-        match (chars.get(i + 1), chars.get(i + 2)) {
-            (Some(c), Some('\'')) if *c != '\'' && *c != '\n' => Some(3),
-            _ => None,
-        }
+    /// `content` with comments and string literals blanked, line for line, read
+    /// as the language files with the extension `ext` are written in.
+    pub fn strip_comments_and_strings(content: &str, ext: &str) -> String {
+        strip::strip(content, ext)
     }
 
     fn extract_di_field_type(line: &str) -> Option<String> {
@@ -2514,7 +2401,7 @@ impl AstIndex {
         }
 
         // Strip comments and string literals to eliminate false edges from prose/javadoc
-        let clean_code = Self::strip_comments_and_strings(content, false);
+        let clean_code = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
 
         // Scan stripped code for referenced type identifiers (same-package, imported, FQN, and .class literals)
         let mut referenced_types: HashSet<String> = HashSet::new();
@@ -2550,8 +2437,7 @@ impl AstIndex {
             .insert(file_path.to_string(), Self::extract_call_names(&clean_code));
 
         let lines: Vec<&str> = content.lines().collect();
-        let structure_text = Self::strip_comments_and_strings(content, true);
-        let structure: Vec<&str> = structure_text.lines().collect();
+        let structure: Vec<&str> = clean_code.lines().collect();
         let mut i = 0;
         let mut pending_di_annotation = false;
 
@@ -2919,7 +2805,7 @@ impl AstIndex {
             }
 
             // Count braces on the current line (or the last line of a multiline signature)
-            let curr_line = lines[i];
+            let curr_line = structure.get(i).copied().unwrap_or("");
             let open_count = curr_line.chars().filter(|&c| c == '{').count();
             let close_count = curr_line.chars().filter(|&c| c == '}').count();
 
@@ -3000,7 +2886,7 @@ impl AstIndex {
         // Braces are counted on comment- and string-stripped text: a brace in a
         // format string would otherwise open a block that never closes, and
         // every function below it would be filed under the wrong type.
-        let clean = Self::strip_comments_and_strings(content, false);
+        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
         let counted: Vec<&str> = clean.lines().collect();
         let raw: Vec<&str> = content.lines().collect();
         let mut owner_stack: Vec<(String, usize)> = Vec::new();
@@ -3293,15 +3179,18 @@ impl AstIndex {
         let mut current_class = String::new();
         let raw: Vec<&str> = content.lines().collect();
 
-        for (line_no, line) in content.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with('#')
-                || trimmed.starts_with("\"\"\"")
-                || trimmed.starts_with("'''")
-            {
+        // Read from the stripped text like the rest. This parser matched the raw
+        // line after the others had stopped, so the example in a docstring was a
+        // declaration, and a line of it at the margin ended the body around it.
+        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
+        let stripped: Vec<&str> = clean.lines().collect();
+
+        for (line_no, line) in stripped.iter().enumerate() {
+            if line.trim().is_empty() {
                 continue;
             }
+            // Stored, and split into names, as it was written.
+            let trimmed = raw.get(line_no).copied().unwrap_or("").trim();
 
             let is_indented = line.starts_with(' ') || line.starts_with('\t');
             if !is_indented && !trimmed.starts_with("class ") {
@@ -3350,7 +3239,7 @@ impl AstIndex {
                         &symbol,
                         kind,
                         trimmed,
-                        &Self::body_of(&raw, &raw, line_no),
+                        &Self::body_of(&raw, &stripped, line_no),
                         imports.clone(),
                         Some((line_no, line_no)),
                     );
@@ -3379,7 +3268,7 @@ impl AstIndex {
                         &symbol,
                         kind,
                         trimmed,
-                        &Self::body_of(&raw, &raw, line_no),
+                        &Self::body_of(&raw, &stripped, line_no),
                         imports.clone(),
                         Some((line_no, line_no)),
                     );
@@ -3398,7 +3287,7 @@ impl AstIndex {
         // ambiguous. The other parsers already avoided this; TypeScript was the
         // one that did not. The raw line is still what gets stored, so a
         // signature keeps any string the declaration genuinely contains.
-        let clean = Self::strip_comments_and_strings(content, true);
+        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
         let stripped: Vec<&str> = clean.lines().collect();
         let raw: Vec<&str> = content.lines().collect();
 
@@ -3694,7 +3583,7 @@ impl AstIndex {
         // Declarations are read from the stripped text for the same reason as
         // every other parser: source written inside a string is not a
         // declaration.
-        let clean = Self::strip_comments_and_strings(content, false);
+        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
         let stripped: Vec<&str> = clean.lines().collect();
         let raw: Vec<&str> = content.lines().collect();
 
@@ -3798,7 +3687,7 @@ impl AstIndex {
     }
 
     fn parse_c_cpp_content(&self, file_path: &str, content: &str, nodes_count: &mut usize) {
-        let clean = Self::strip_comments_and_strings(content, false);
+        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
         let stripped: Vec<&str> = clean.lines().collect();
         let raw: Vec<&str> = content.lines().collect();
 
@@ -5144,41 +5033,61 @@ mod stripping {
     /// for the rest of the file.
     #[test]
     fn stripping_preserves_every_line() {
-        let cases: [(&str, bool, &str); 5] = [
+        let cases: [(&str, &str, &str); 7] = [
             (
                 "let e = format!(\n    \"one \\n     two\"\n);\nfn after() {}\n",
-                false,
+                "rs",
                 "a string continued with a backslash escapes the newline",
             ),
             (
                 "struct Holder<'a> {\n    inner: &'a str,\n}\nfn after() {}\n",
-                false,
+                "rs",
                 "a lifetime opens a quote that never closes",
             ),
             (
                 "/* block\n   comment */\nfn after() {}\n",
-                false,
+                "rs",
                 "a block comment spans lines",
             ),
             (
                 "let s = \"a\nb\";\nfn after() {}\n",
-                false,
+                "rs",
                 "a string holding a real newline",
             ),
             (
                 "x = 'it is a string here'\ndef after():\n    pass\n",
-                true,
+                "py",
                 "an apostrophe delimits a string in Python",
+            ),
+            (
+                "x = f'''\n{\n    y}\n'''\ndef after():\n    pass\n",
+                "py",
+                "a hole in a string spans lines",
+            ),
+            (
+                "const x = `a ${\n  y} \\\n b`;\nfunction after() {}\n",
+                "ts",
+                "a template literal spans lines",
             ),
         ];
 
-        for (src, single_quotes_are_strings, why) in cases {
-            let clean = AstIndex::strip_comments_and_strings(src, single_quotes_are_strings);
+        for (src, ext, why) in cases {
+            let clean = AstIndex::strip_comments_and_strings(src, ext);
             assert_eq!(
                 clean.split('\n').count(),
                 src.split('\n').count(),
                 "{why}: stripping moved a line in {src:?} -> {clean:?}"
             );
+        }
+    }
+
+    /// Each hole is read by a call inside the last one's, and a file can hold as
+    /// many as it likes.
+    #[test]
+    fn strings_nested_without_end_do_not_end_the_process() {
+        for (ext, open) in [("ts", "`${"), ("py", "f'''{"), ("kt", "\"${")] {
+            let src = open.repeat(100_000);
+            assert!(AstIndex::strip_comments_and_strings(&src, ext).len() <= src.len());
         }
     }
 
@@ -5188,7 +5097,7 @@ mod stripping {
     #[test]
     fn stripping_preserves_every_line_of_this_file() {
         let src = include_str!("lib.rs");
-        let clean = AstIndex::strip_comments_and_strings(src, false);
+        let clean = AstIndex::strip_comments_and_strings(src, "rs");
         assert_eq!(
             clean.split('\n').count(),
             src.split('\n').count(),

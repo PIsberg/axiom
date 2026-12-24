@@ -32,23 +32,31 @@ fingerprint and have no parser.
 A repository whose subject is parsing writes source inside string literals constantly, and
 matching the raw line indexed those fixtures: `blast_radius.rs::looks_like_a_pattern` existed as a
 symbol because a test writes a Rust fixture as a string, which made the real function ambiguous
-and got a lookup by that name refused. Python, Go and Java already read stripped text; Rust and
-TypeScript did not.
+and got a lookup by that name refused.
 
 `strip_comments_and_strings` preserves the line count, which is what makes indexing the stripped
 lines alongside the raw ones safe, and `stripping_preserves_every_line` pins that. The raw line is
 still what is stored, so a signature keeps a string the declaration genuinely contains, and
 `a_declaration_containing_a_string_keeps_it_in_the_signature` pins that half.
 
-The stripper must not move a line, and twice it did. A Rust lifetime opens with an apostrophe and
-never closes one, so skipping to the next apostrophe in the file swallowed the newlines between
-them; one lifetime-parameterised struct put everything below it out by one. A backslash line
-continuation inside a string lost a newline the same way, five times in `lib.rs` alone. Both are
-pinned by `stripping_preserves_every_line`, which runs the stripper over this crate's own source,
-because that is where the continuation was found and not in any fixture. The apostrophe means a
-string rather than a character in Python, JavaScript and TypeScript, so the caller says which
-language is being read: a closing apostrophe is required for a char literal and optional for a
-string that ends its line. Without that, a single-quoted sentence mentioning a call was a call.
+The stripper must not move a line, and twice it did: a Rust lifetime opens with an apostrophe and
+never closes one, and a backslash continuation inside a string escapes a newline.
+`stripping_preserves_every_line` pins both, and runs over this crate's own source.
+
+**`src/strip.rs` reads each language by its own rules**, chosen by the file's extension. One reader
+served them all until 2026-12-24, with `//`, `/* */` and the double quote as the only marks it knew,
+and a quote it misread turned the rest of the file inside out: one `/"/g` in JavaScript, one raw
+string in Rust or Go, or one template literal hid every declaration below it. A 700-file TypeScript
+tree was missing symbols from 23 of its files, eight tests among them. Two rules follow for anyone
+adding a language or a literal:
+
+- A quote that has to close on its line and does not opens nothing. That bounds what a shape nobody
+  thought of can cost to one line.
+- Code inside a string is code: `${helper()}` in a template or a Kotlin string and `{helper()}` in an
+  f-string are calls, and a test that makes them has to be selected.
+
+`tests/strings_are_not_code.rs` holds a file per shape, and Python's own half: that parser matched the
+raw line after the others had stopped, so an example in a docstring was a declaration.
 
 ### The Java parser reads three languages, and the extras are gated on the extension
 
