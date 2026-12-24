@@ -1849,6 +1849,25 @@ fn run_cache_validate(
         .cloned()
         .collect();
 
+    // The suite as it is, before anything is broken. A test that is red already
+    // fails under every mutation too, and would be reported each time as one the
+    // graph missed.
+    println!(" Running the suite once without a change...");
+    let unchanged = run_test_command(test_command, root)?;
+    if did_not_compile(&unchanged) {
+        anyhow::bail!(
+            "the project does not compile with `{test_command}` before anything is changed, so breaking a symbol would show nothing"
+        );
+    }
+    let red_already = failing_test_names(&unchanged);
+    if !red_already.is_empty() {
+        println!(
+            " {} test(s) fail without a change and are left out: {}",
+            red_already.len(),
+            red_already.join(", ")
+        );
+    }
+
     let mut produced_failure = 0usize;
     let mut equivalent = 0usize;
     let mut skipped = 0usize;
@@ -1860,7 +1879,15 @@ fn run_cache_validate(
         print!(" [{}/{}] {symbol} ... ", n + 1, chosen.len());
         let _ = std::io::stdout().flush();
 
-        match mutate_and_run(&index, symbol, test_command, root, depth, &closures)? {
+        match mutate_and_run(
+            &index,
+            symbol,
+            test_command,
+            root,
+            depth,
+            &closures,
+            &red_already,
+        )? {
             None => {
                 skipped += 1;
                 println!("no mutable line in range, skipped");
@@ -1948,6 +1975,7 @@ fn mutate_and_run(
     root: &std::path::Path,
     depth: usize,
     closures: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+    red_already: &[String],
 ) -> anyhow::Result<Option<Outcome>> {
     let Some(node) = index.get_symbol(symbol) else {
         return Ok(None);
@@ -1963,11 +1991,12 @@ fn mutate_and_run(
     guard.restore()?;
     let output = output?;
 
-    if output.contains("error[E") || output.contains("could not compile") {
+    if did_not_compile(&output) {
         return Ok(Some(Outcome::DidNotCompile));
     }
 
-    let failed = failing_test_names(&output);
+    let mut failed = failing_test_names(&output);
+    failed.retain(|test| !red_already.contains(test));
     if failed.is_empty() {
         return Ok(Some(Outcome::NothingFailed));
     }
@@ -2036,6 +2065,10 @@ fn run_test_command(test_command: &str, root: &std::path::Path) -> anyhow::Resul
     let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
     combined.push_str(&String::from_utf8_lossy(&out.stderr));
     Ok(combined)
+}
+
+fn did_not_compile(output: &str) -> bool {
+    output.contains("error[E") || output.contains("could not compile")
 }
 
 /// Test names a run reported as failing, in cargo's shape:

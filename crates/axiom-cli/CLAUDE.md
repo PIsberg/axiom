@@ -12,12 +12,17 @@ the parsers never recorded: both walks are blind to it together.
 that really failed was selected by the blast radius and had its key move. It edits files in place
 and restores them from `Drop`, so a panic between writing and restoring still puts the tree back.
 
-Two rules keep it honest: a mutation that does not compile is thrown away, since it fails every
-test for one reason and says nothing about dependencies, and a run where nothing failed is
-reported as establishing nothing rather than as a pass. Its first run here found a real hole on
-its second mutation (#32); after that fix, `cache-validate --samples 10 --depth 2` produced six
-real failures and no test that the blast radius missed or whose key stayed still. Four of the ten
-mutations broke nothing, which establishes nothing about those four rather than passing them.
+Three rules keep it honest. A mutation that does not compile is thrown away, since it fails every
+test for one reason and says nothing about dependencies. A run where nothing failed is reported as
+establishing nothing rather than as a pass. And the suite runs once without a change first: a test that
+is red already is left out, and a project that does not compile is refused.
+`tests/cache_validate_blames_only_what_it_broke.rs` pins the last one, because two red tests were
+reported as 20 holes in the graph.
+
+What it says about this repository is not flattering, and the README says so too. On 2026-12-24,
+`--samples 10 --depth 2` broke 240 tests with nine of its ten mutations and the blast radius had picked
+84 of them. An earlier run found none missing, on six mutations of a tree with 54 tests.
+`docs/verdict_cache_audit.md` has the table.
 
 ## Behind the selector, the cache's saving and its unsafety are one number
 
