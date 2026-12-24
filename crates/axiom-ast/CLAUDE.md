@@ -87,11 +87,13 @@ so a test the parser did not recognise could never be selected, and a change wou
 small, confident impacted set with the tests that actually cover it missing. That is a recall
 failure, and the fifth idea in the root CLAUDE.md is explicit about which direction is unsafe.
 
-`rust_test_attribute_above` walks up from the declaration over attributes, doc comments and blank
-lines, and stops at the first line that is none of those, so a plain function does not inherit the
-annotation of whatever sits above it. It reads the stripped text, like every other decision here,
-because a fixture in this repository writes `#[test]` inside a string literal often enough to
-matter. The Java parser has read `@Test` this way all along; this is the same rule.
+`rust_test_attribute_above` reads the attributes `above_start` finds: whole ones, however many lines
+each takes, and nothing past the item before, so a plain function does not inherit the annotation of
+whatever sits above it. An attribute makes a test when the last part of its path is `bench`,
+`quickcheck` or has `test` in it. The list used to be three spellings with their closing bracket, so
+`#[tokio::test(flavor = "multi_thread")]` and `#[rstest]` made ordinary functions. It reads the
+stripped text, like every other decision here, because a fixture in this repository writes `#[test]`
+inside a string literal often enough to matter.
 
 `tests/rust_tests_are_recognised.rs` pins both directions, including the string-literal case and
 that a function following a test is not one.

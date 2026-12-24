@@ -2962,24 +2962,20 @@ impl AstIndex {
     /// The JVM parser has read its `@Test` this way all along; this is the same
     /// rule for Rust.
     fn rust_test_attribute_above(lines: &[&str], line_no: usize) -> bool {
-        const ATTRIBUTES: [&str; 4] = ["#[test]", "#[tokio::test]", "#[bench]", "#[actix"];
-
-        let mut idx = line_no;
-        while idx > 0 {
-            idx -= 1;
-            let prev = lines.get(idx).copied().unwrap_or("").trim();
-            if prev.is_empty() || prev.starts_with("///") || prev.starts_with("//") {
-                continue;
-            }
-            if prev.starts_with("#[") || prev.starts_with("#![") {
-                if ATTRIBUTES.iter().any(|a| prev.starts_with(a)) {
-                    return true;
-                }
-                continue;
-            }
-            break;
-        }
-        false
+        let above = lines[Self::above_start(lines, line_no)..line_no].join(" ");
+        above.split('#').any(|attribute| {
+            // The path of the attribute: `tokio::test` in `[tokio::test(...)]`.
+            let path: String = attribute
+                .trim_start()
+                .trim_start_matches('[')
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | ':'))
+                .collect();
+            let name = path.rsplit("::").next().unwrap_or("");
+            // `test`, and the ones named after it: rstest, test_case,
+            // wasm_bindgen_test, proptest.
+            matches!(name, "bench" | "quickcheck") || name.contains("test")
+        })
     }
 
     fn parse_rust_content(&self, file_path: &str, content: &str, nodes_count: &mut usize) {
