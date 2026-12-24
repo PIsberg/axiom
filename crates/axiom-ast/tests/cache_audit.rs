@@ -571,6 +571,69 @@ fn editing_a_body_moves_the_hash_even_when_the_declaration_does_not_change() {
     );
 }
 
+/// The body was looked for on the lines after the declaration's first one, so a
+/// parameter list wrapped by a formatter ended it before it began, and of two
+/// declarations under one key only the last was covered.
+#[test]
+fn editing_a_body_moves_the_hash_however_the_declaration_is_written() {
+    let cases = [
+        (
+            "wrapped.rs",
+            "pub fn target(\n    first: u32,\n) -> u32 {\n    1\n}\n",
+        ),
+        (
+            "where.rs",
+            "pub fn target<T>(first: T) -> u32\nwhere\n    T: Copy,\n{\n    1\n}\n",
+        ),
+        ("wrapped.py", "def target(\n    first,\n):\n    return 1\n"),
+        (
+            "wrapped.ts",
+            "export function target(\n  first: number,\n): number {\n  return 1;\n}\n",
+        ),
+        (
+            "wrapped.go",
+            "package p\n\nfunc target(\n\tfirst int,\n) int {\n\treturn 1\n}\n",
+        ),
+        (
+            "Wrapped.java",
+            "class Wrapped {\n    public int target(\n        int first\n    ) {\n        return 1;\n    }\n}\n",
+        ),
+        (
+            "Allman.java",
+            "class Allman {\n    @Deprecated\n    public int target(\n        int first)\n    {\n        return 1;\n    }\n}\n",
+        ),
+        (
+            "Overload.java",
+            "class Overload {\n    public int target() {\n        return 1;\n    }\n\n    public int target(int first) {\n        return 2;\n    }\n}\n",
+        ),
+        (
+            "arrow.ts",
+            "export const target = ({ first }) =>\n  first + 1;\n",
+        ),
+        (
+            "union.ts",
+            "export type target = { kind: 2 }\n  | { kind: 1 };\n",
+        ),
+        (
+            "twins.rs",
+            "#[cfg(unix)]\npub fn target() -> u32 {\n    1\n}\n\n#[cfg(windows)]\npub fn target() -> u32 {\n    2\n}\n",
+        ),
+    ];
+    for (name, source) in cases {
+        let dir = TempDir::new("layout");
+        let hash = |source: &str| {
+            dir.write(name, source);
+            let node = scan(&dir).get_symbol("target");
+            node.unwrap_or_else(|| panic!("{name}: target is not indexed"))
+                .hash
+        };
+        let edited = source.replacen('1', "3", 1);
+        assert_ne!(source, edited);
+        assert_ne!(hash(source), hash(&edited), "{name}:\n{source}");
+        assert_eq!(hash(source), hash(source), "{name}");
+    }
+}
+
 /// Two functions declared alike with different bodies are different content.
 ///
 /// The same property from the other side, and the shape that found it: two

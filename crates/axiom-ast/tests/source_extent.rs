@@ -188,3 +188,11 @@ fn what_is_written_above_a_symbol_ends_at_the_item_before_it() {
         assert_eq!(above(name, &src), expected, "{name}");
     }
 }
+
+/// The braces of a destructured parameter are not the body.
+#[test]
+fn an_arrow_function_keeps_the_body_below_its_parameters() {
+    let src = "export const target = ({ a, b }) =>\n  a +\n  b;\n\nexport const after = 1;\n";
+    let got = located("a.ts", src, "target", src).unwrap();
+    assert_eq!(got, "export const target = ({ a, b }) =>\n  a +\n  b;");
+}

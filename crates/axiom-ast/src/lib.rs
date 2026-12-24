@@ -628,9 +628,20 @@ impl AstIndex {
         (start + 1, end)
     }
 
-    /// The raw text of a symbol's body, for hashing.
+    /// The raw text of a symbol's body, for hashing: what follows the line its
+    /// declaration starts on. A wrapped declaration is part of it.
     fn body_of(raw: &[&str], structure: &[&str], start: usize) -> String {
+        Self::body_in(raw, structure, start, false)
+    }
+
+    /// As `body_of`, for a language whose blocks are indented when `indented`.
+    fn body_in(raw: &[&str], structure: &[&str], start: usize, indented: bool) -> String {
+        // The longer of the two, and the rest of the file for a body whose end
+        // cannot be found: a hash that covers a line too many moves when it need
+        // not, and one that misses a line does not when it has to.
         let (from, to) = Self::body_span(structure, start);
+        let end = Self::source_span(structure, start, indented);
+        let to = to.max(end.unwrap_or(structure.len()));
         if from >= to || from >= raw.len() {
             return String::new();
         }
@@ -656,6 +667,35 @@ impl AstIndex {
             hasher.update(dep.as_bytes());
         }
         hasher.finalize().to_hex().to_string()
+    }
+
+    /// One node for two declarations of one key. It is placed at the later one,
+    /// and depends on, changes with, and is a test when either is.
+    fn joined(earlier: AstNode, later: AstNode) -> AstNode {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(earlier.hash.as_bytes());
+        hasher.update(later.hash.as_bytes());
+        let hash = hasher.finalize().to_hex().to_string();
+
+        let mut dependencies = earlier.dependencies;
+        let listed: HashSet<String> = dependencies.iter().cloned().collect();
+        dependencies.extend(
+            later
+                .dependencies
+                .into_iter()
+                .filter(|dep| !listed.contains(dep)),
+        );
+        AstNode {
+            id: format!("node_{}", &hash[..12]),
+            hash,
+            kind: if earlier.kind == "test" {
+                earlier.kind
+            } else {
+                later.kind
+            },
+            dependencies,
+            ..later
+        }
     }
 
     /// Give a symbol new content, and leave where it is declared, its kind and
@@ -729,6 +769,13 @@ impl AstIndex {
         }
 
         let mut nodes = self.nodes.write().unwrap();
+        // A file is parsed into an index of its own, so what is already here is
+        // another declaration in it: an overload, or the other half of a `cfg`.
+        let parsing = PARSING_FILE.with(|f| f.borrow().is_some());
+        let node = match nodes.remove(symbol) {
+            Some(earlier) if parsing => Self::joined(earlier, node),
+            _ => node,
+        };
         nodes.insert(symbol.to_string(), node.clone());
         drop(nodes);
 
@@ -1224,8 +1271,10 @@ impl AstIndex {
                 match c {
                     '(' | '[' => nesting += 1,
                     ')' | ']' => nesting -= 1,
-                    '{' if indented => nesting += 1,
-                    '}' if indented => nesting -= 1,
+                    // Inside brackets a brace is part of the header: a
+                    // destructured parameter, or an object in a call.
+                    '{' if indented || nesting > 0 => nesting += 1,
+                    '}' if indented || nesting > 0 => nesting -= 1,
                     '{' => {
                         braces += 1;
                         opened = true;
@@ -1257,7 +1306,9 @@ impl AstIndex {
             }
             if opened {
                 if braces == 0 {
-                    return Some(i + 1);
+                    // A type that goes on below its first object does so deeper.
+                    let ended = !assigned || trimmed.ends_with(';');
+                    return Some(if ended { i + 1 } else { deeper_until(i + 1) });
                 }
                 continue;
             }
@@ -1845,19 +1896,27 @@ impl AstIndex {
             }
         }
 
-        // Parse in parallel. Every symbol carries its file in its key, and the
-        // current-file attribution is a thread-local, so two files parsed at
-        // once do not cross. Each file counts its own nodes; the counts are
-        // summed. Everything a parser writes goes through an RwLock, and the
-        // reference resolution that needs the whole tree runs afterwards.
-        let nodes_extracted: usize = files
+        // Parse in parallel, each file into an index of its own, and add those
+        // up in the order of the files' names. Several files can declare one
+        // key, and when they were parsed straight into this index the key stood
+        // for whichever thread was done last. The reference resolution that
+        // needs the whole tree runs afterwards.
+        files.sort();
+        let parts: Vec<(AstIndex, usize)> = files
             .par_iter()
             .map(|(rel, ext, content)| {
+                let part = AstIndex::new();
                 let mut n = 0;
-                self.parse_file_content(rel, ext, content, &mut n);
-                n
+                part.parse_file_content(rel, ext, content, &mut n);
+                (part, n)
             })
-            .sum();
+            .collect();
+        let mut nodes_extracted = 0;
+        let mut declared = HashSet::new();
+        for ((rel, _, _), (part, n)) in files.iter().zip(parts) {
+            nodes_extracted += n;
+            self.absorb(rel, part, &mut declared);
+        }
 
         // A scan is a statement about what the tree contains now, so anything
         // recorded from a file that has since disappeared has to go. Without
@@ -1877,6 +1936,55 @@ impl AstIndex {
             nodes_indexed: nodes_extracted,
             total_symbols: self.nodes.read().unwrap().len(),
         })
+    }
+
+    /// Add what parsing one file found. `declared` holds the keys this scan has
+    /// already met: those stand for each of their declarations, and any other
+    /// that is here already is left over from an earlier scan and is replaced.
+    fn absorb(&self, file: &str, part: AstIndex, declared: &mut HashSet<String>) {
+        fn taken<T>(lock: RwLock<T>) -> T {
+            lock.into_inner().unwrap()
+        }
+        fn append<K: Eq + std::hash::Hash, V: PartialEq>(
+            into: &RwLock<HashMap<K, Vec<V>>>,
+            from: RwLock<HashMap<K, Vec<V>>>,
+        ) {
+            let mut into = into.write().unwrap();
+            for (key, values) in taken(from) {
+                let list = into.entry(key).or_default();
+                for value in values {
+                    if !list.contains(&value) {
+                        list.push(value);
+                    }
+                }
+            }
+        }
+
+        {
+            let mut nodes = self.nodes.write().unwrap();
+            let mut owner = self.symbol_to_file.write().unwrap();
+            for (symbol, node) in taken(part.nodes) {
+                let node = match nodes.remove(&symbol) {
+                    Some(earlier) if declared.contains(&symbol) => Self::joined(earlier, node),
+                    _ => node,
+                };
+                declared.insert(symbol.clone());
+                owner.insert(symbol.clone(), file.to_string());
+                nodes.insert(symbol, node);
+            }
+        }
+        append(&self.symbol_lines, part.symbol_lines);
+        append(&self.file_to_symbols, part.file_to_symbols);
+        append(&self.type_hierarchy, part.type_hierarchy);
+        append(&self.interface_implementors, part.interface_implementors);
+        append(&self.di_consumers, part.di_consumers);
+        append(&self.di_providers, part.di_providers);
+        let mut returns = self.method_return_types.write().unwrap();
+        returns.extend(taken(part.method_return_types));
+        let mut calls = self.file_call_names.write().unwrap();
+        calls.extend(taken(part.file_call_names));
+        let mut mentions = self.pending_refs.write().unwrap();
+        mentions.extend(taken(part.pending_refs));
     }
 
     /// A file's key: its path below the walk root, with forward slashes and no
@@ -2532,6 +2640,11 @@ impl AstIndex {
             }
         }
 
+        // Sorted, because a node's hash covers its dependencies in the order they
+        // are listed, and a hash set gives a new order every time.
+        let mut referenced_types: Vec<String> = referenced_types.into_iter().collect();
+        referenced_types.sort();
+
         // Record which methods this file calls, for accessor resolution.
         self.file_call_names
             .write()
@@ -2865,6 +2978,15 @@ impl AstIndex {
                         }
                     }
 
+                    // Where the declaration itself starts, below annotations.
+                    let declared = (decl_start..i)
+                        .find(|&l| {
+                            structure
+                                .get(l)
+                                .is_some_and(|s| !Self::is_only_attributes(s))
+                        })
+                        .unwrap_or(i);
+
                     let is_constructor = method_name == enclosing_class;
                     if (full_sig.contains("@Autowired")
                         || full_sig.contains("@Inject")
@@ -2889,10 +3011,7 @@ impl AstIndex {
                         &full_symbol,
                         kind,
                         signature_clean,
-                        // From the last line of the signature: a wrapped
-                        // parameter list means the body starts after `i`, not
-                        // after the line the declaration opened on.
-                        &Self::body_of(&lines, &structure, i),
+                        &Self::body_of(&lines, &structure, declared),
                         node_deps,
                         Some((decl_start, i)),
                     );
@@ -3337,7 +3456,7 @@ impl AstIndex {
                         &symbol,
                         kind,
                         trimmed,
-                        &Self::body_of(&raw, &stripped, line_no),
+                        &Self::body_in(&raw, &stripped, line_no, true),
                         imports.clone(),
                         Some((line_no, line_no)),
                     );
@@ -3366,7 +3485,7 @@ impl AstIndex {
                         &symbol,
                         kind,
                         trimmed,
-                        &Self::body_of(&raw, &stripped, line_no),
+                        &Self::body_in(&raw, &stripped, line_no, true),
                         imports.clone(),
                         Some((line_no, line_no)),
                     );

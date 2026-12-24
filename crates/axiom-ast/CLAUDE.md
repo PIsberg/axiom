@@ -166,12 +166,27 @@ nothing, which defeated the verdict cache at its foundation: `closure_hash` is a
 hashes, so a changed body left the key where it was and a cache would report a pass for code that
 changed, past every guard because the closure still looked complete.
 
-`body_span` bounds a body by brace balance, or by indentation where the declaration opens no
-brace, and `index_node_at` takes it as a separate argument so `signature` and `source_range` keep
-meaning the declaration. The test guarding the property could not see it break: its fixture was a
+`source_span` bounds a body, wrapped declaration included, with `body_span` for what it cannot
+close, and `index_node_at` takes it as a separate argument so `signature` and `source_range` keep
+meaning the declaration. Until 2026-12-24 it was `body_span` alone, which follows indentation when the
+declaration's first line opens no brace: a parameter list wrapped by rustfmt or black ended the body
+before it began. The test guarding the property could not see it break: its fixture was a
 one-line function whose body sat on the declaration, so the hash moved for the wrong reason. It is
 multi-line now. Any cache-audit or cache-validate figure taken before this rests on hashes that
 did not cover the code and is not comparable with one taken after.
+
+### One key can stand for several declarations, and the same tree gives the same index
+
+An overload, the two halves of a `cfg`, and a Java class that several modules declare each share one
+key. `joined` makes one node of them: it depends on what any of them depends on, is a test when any is,
+and its hash moves when any changes. Keeping only the last one lost the edges of the others.
+
+"The last one" was also not the same one twice. Files are parsed in parallel, and each is parsed into
+an `AstIndex` of its own so that `absorb` can add them up in the order of their names; parsing straight
+into the shared index left a key to whichever thread finished last. `node_hash` covers the
+dependencies in the order they are listed, so nothing that builds that list may iterate a hash set:
+the Java parser did, and gave every Java symbol a new hash on every scan.
+`tests/scan_is_deterministic.rs` pins both.
 
 ### `source_range` is a line range and `signature` is the declaration
 
@@ -191,11 +206,7 @@ the file as it was scanned. Anything mutating a symbol has to find it in the fil
 `locate_source` is the one that decides which lines of somebody's file a source write replaces. It
 parses the current text again with the same parser, so the symbol is recognised by its index key
 rather than by a first name match, and refuses a symbol that is gone, declared twice under one
-key, or whose end its brackets do not show. It does not reuse `body_span`: that follows
-indentation when the declaration line opens no brace, which is right for Python and stops a
-rustfmt-wrapped signature at its parameters, leaving the body out. For a hash that only loses a
-little coverage; for a write it leaves the old body under the new one. `tests/source_extent.rs`
-pins the shapes, including that one.
+key, or whose end its brackets do not show. `tests/source_extent.rs` pins the shapes.
 
 ## Dependency edges
 
