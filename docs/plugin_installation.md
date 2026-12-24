@@ -123,10 +123,10 @@ Once connected, your agent receives the following 8 tools:
 | Tool | Purpose | Primary Inputs |
 | :--- | :--- | :--- |
 | `axiom_query_symbol` | Query exact AST symbol metadata, declarations & dependencies | `symbol_path` |
-| `axiom_get_blast_radius` | The tests that can reach a symbol. How much it prunes depends on the suite: measured medians are 99.8% on a 3,429-test Java tree and 92.5% on a 53-test Rust one | `symbol_path`, `max_depth` |
+| `axiom_get_blast_radius` | The tests that can reach a symbol. How much it prunes depends on the suite: measured medians are 99.9% on a 10,312-test Java tree and 98.5% on a 481-test Rust one | `symbol_path`, `max_depth` |
 | `axiom_eval_patch` | Compile and run a snippet in the symbol's own language (Rust, Java, Python, Go, TS/JS, Kotlin, Scala, WebAssembly), or refuse. Sandboxed only for WebAssembly; every other language runs on the host | `symbol_path`, `code_snippet` |
 | `axiom_run_tests` | Run targeted test suites and record execution verifications | `command`, `task_id`, `symbol_path` |
 | `axiom_record_verification` | Record external check outcomes for provenance | `task_id`, `passed`, `command` |
-| `axiom_apply_mutation` | Tree-CRDT atomic symbol patch preventing textual merge conflicts | `node_id`, `symbol_path`, `content` |
+| `axiom_apply_mutation` | Tree-CRDT change to one symbol. With `write_source` it replaces, adds or deletes the symbol in its file and keeps what other agents wrote there | `symbol_path`, `content`, `write_source`, `edit`, `base_content` |
 | `axiom_attest_commit` | Seal cryptographically signed Ed25519 provenance attestations | `prompt`, `symbol_path`, `ctop_task_id`, `agent_identity` |
 | `axiom_search_regex` | Zoekt-style trigram literal and regex full-text search | `query`, `mode`, `max_results` |

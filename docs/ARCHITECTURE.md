@@ -82,7 +82,7 @@ flowchart TB
 
 ### 2.1 The symbol index
 
-`crates/axiom-ast/src/lib.rs` is the bulk of the system, around 4,200 lines, and
+`crates/axiom-ast/src/lib.rs` is the bulk of the system, around 5,400 lines, and
 holds several maps that must stay in agreement: `nodes` (symbol to `AstNode`),
 `reverse_deps` (symbol to dependents), `symbol_to_file`, and the
 `method_return_types` and `clean_file_texts` maps behind accessor inference.
@@ -175,9 +175,9 @@ than be silently over- or under-served.
 
 **What it prunes is measured, not asserted.** Run
 `.github/scripts/blast_radius_stats.py` against a scanned tree; the README quotes
-its output for two trees. The short version: on a 3,429-test Java suite a symbol
-selects a median of 8 tests, and on this 53-test repository it selects a median
-of 4. The saving scales with the suite, and no fixed percentage holds across
+its output for two trees. The short version: on a 10,312-test Java suite a symbol
+selects a median of 14 tests, and on this 481-test repository it selects a median
+of 7. The saving scales with the suite, and no fixed percentage holds across
 repositories.
 
 **Ground truth comes from `axiom cache-validate`, not from the graph's opinion of
@@ -191,9 +191,10 @@ so a call the parsers never recorded is invisible to both walks at once; see
 
 An in-memory trigram index, from each three bytes to the files that hold them,
 built at server startup alongside the AST graph, answering literal and regex queries without
-touching disk. Warm, a query returns in about 0.3 ms on a 9,058-symbol tree. It
-is faster than `grep` only once warm: the scan and the startup that get it there
-cost four to six seconds, which takes roughly 50 queries to repay. Figures in
+reading the files again. The search itself takes about a millisecond; what a caller
+waits for is the look for edited files in front of it, 130 to 170 ms on a tree of
+3,314 files, where `git grep` takes about a second. The scan and the startup
+before the first search cost six to eleven seconds there. Figures in
 [axiom_speed_comparison_report.md](axiom_speed_comparison_report.md).
 
 ### 2.6 Evaluation, in two tiers
@@ -316,7 +317,7 @@ them with the tree before each request. When something changed it scans again, i
 memory: only `axiom scan` and mutations write `index.json`. When it cannot, as
 with an index that came from SCIP, the answer carries `index_stale` with the
 reason and the files. Listing the tree is most of what that comparison costs,
-and it is paid by every request: about 150 ms on 3,314 files, against 14 to 26 ms
+and it is paid by every request: 130 to 170 ms on 3,314 files, against 14 to 26 ms
 on 669. Watching the file system instead would be faster and would have to be
 trusted not to miss an event.
 
@@ -333,11 +334,11 @@ never measured against anything.
 | Tree-sitter parsing into normalised syntax nodes | Line-based heuristics per language. No Tree-sitter dependency. SCIP ingestion is the precise path instead. |
 | Tier 2 MicroVM snapshot engine: KVM/Firecracker, `<3MB vmlinux`, `userfaultfd` paging, `virtio-fs` DAX, `micro-init` over `AF_VSOCK` port 5200 | Not built. Those languages run as ordinary child processes on the host. |
 | Zero-syscall memory cycling via `MADV_DONTNEED` | Not built. There is no guest RAM to cycle. |
-| `<0.1ms` and `<15ms` sandbox latencies | A snippet is compiled and run. Rust median 271 ms on the development machine, `rustc` dominating. Measure with `axiom bench`. |
-| Global CAS reuse of pre-compiled bytecode for `0ms` compilation | Not built. The content-addressed store has the functions for it and nothing calls them; running the same snippet twice compiles it twice. |
-| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 8 of 3,429 on a Java tree, 4 of 53 here. Some symbols reach no test at all. |
+| `<0.1ms` and `<15ms` sandbox latencies | A snippet is compiled and run. Rust median 220 ms on the development machine, or 125 ms when the compiled artifact is reused; `rustc` dominates. Measure with `axiom bench`. |
+| Global CAS reuse of pre-compiled bytecode for `0ms` compilation | Built differently. The compiled artifact of a snippet is kept on disk and reused for the same source under the same toolchain (`crates/axiom-vmm/src/artifact_cache.rs`). It still runs, and nothing takes 0 ms. |
+| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 14 of 10,312 on a Java tree, 7 of 481 here. Some symbols reach no test at all. |
 | Optimistic staging pipeline re-evaluating merged CRDT deltas | Not built. The CRDT converges; nothing type-checks the merged result. |
-| Synthetic dependency edges for `@Inject` and `@Provides` | Not built. |
+| Synthetic dependency edges for `@Inject` and `@Provides` | Built for Java's annotations, read from the source like everything else (`crates/axiom-ast/tests/synthetic_di_blast_radius.rs`). |
 | SLSA Level 4+ attestation | A provenance record tying a prompt, a symbol and a check together. Not SLSA at any level. |
 | Zero-trust intercepting proxy | Not built. See [axiom_security_framework.md](axiom_security_framework.md). |
 

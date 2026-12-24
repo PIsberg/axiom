@@ -1,6 +1,6 @@
 # axiom-core
 
-The MCP server. `src/mcp.rs` (1,973 lines) declares and dispatches every surface the agent sees:
+The MCP server. `src/mcp.rs` (2,408 lines) declares and dispatches every surface the agent sees:
 8 tools, 3 prompts, 3 resources. The CLI is not a separate code path; every subcommand constructs
 an `AxiomMcpServer` and calls these same functions, so a bug reproduced through
 `axiom blast-radius` is the bug an agent sees through `axiom_get_blast_radius`.

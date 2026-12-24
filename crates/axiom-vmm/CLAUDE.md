@@ -1,6 +1,6 @@
 # axiom-vmm
 
-The evaluator. `src/native.rs` (1,776 lines) holds the toolchain recipes, `src/lib.rs` the tier
+The evaluator. `src/native.rs` (2,051 lines) holds the toolchain recipes, `src/lib.rs` the tier
 selection, `src/wasm.rs` the WebAssembly host, `src/artifact_cache.rs` the compiled-output cache, `src/daemon.rs` the pool and its
 telemetry, `src/sandbox.rs` the kernel-level containment, `src/unrun.rs` the checks a snippet declares and never
 calls, `src/test_count.rs` how many tests a runner says it ran.

@@ -3,21 +3,21 @@
 Every number here was measured, not projected. Where a measurement contradicts a
 claim made elsewhere in this repository, the measurement is what to believe.
 
-**When and where.** Measured 2026-08-25 on one Windows machine, release build,
-warm filesystem cache. An earlier version of this document reported the same
-operations against a smaller version of the same Java tree; those figures are
-superseded, not merely restated, and the two sets are not comparable because the
-tree roughly doubled in between.
+**When and where.** Measured 2026-12-24 on one Windows machine, release build,
+warm filesystem cache, with other programs keeping the machine about two thirds
+busy. Two rows are older and say when they were taken. The figures of
+2026-08-25 that stood here came from the same Java tree at a quarter of its size
+and from a server that did not look whether its answers still held; they are
+superseded, and the two sets are not comparable.
 
 **What was measured against.**
 
-* **Tree A**, `async-test-lib`: 898 Java source files, 9,058 indexed symbols, of
-  which 3,429 are tests.
-* **Tree B**, this repository: 76 source files, 757 indexed symbols, of which 94
-  are tests. Re-measured 2026-09-11; the 2026-08-25 figures were 55 files, 543
-  symbols and 53 tests, and the blast-radius column below moved with them.
+* **Tree A**, `async-test-lib`: 3,314 source files, 35,452 indexed symbols, of
+  which 10,312 are tests.
+* **Tree B**, this repository: 114 source files, 1,259 indexed symbols, of which
+  481 are tests.
 
-![Nine measured axiom operations on a log scale, from a 0.11 ms symbol query to a 3.3 s index scan, with the unbuilt microVM tier called out](images/axiom_speed_comparison.svg)
+![Nine measured axiom operations on a log scale, from 9.5 ms for a thousand CRDT operations to a 5 s index scan, with the unbuilt microVM tier called out](images/axiom_speed_comparison.svg)
 
 The figure charts the table below and nothing else. It is an SVG rather than a
 PNG so that it is its own source: the numbers in it are diffable, and a figure
@@ -37,75 +37,76 @@ Tree A unless noted.
 
 | Operation | Measured | Notes |
 |---|---|---|
-| Index the tree (`axiom scan`) | 3.3 s warm, 4.1 s cold | Produces a 61 MB index. Paid once, then again whenever the tree changes. Tree B: 220 ms. |
-| Server startup | 1.1 s, 1.4 s, 2.1 s | Loading that index and rebuilding the trigram index, measured as the time to answer `initialize`. Once per session. Three runs, same machine, same tree; the spread is real. |
-| `axiom_query_symbol`, warm | 0.08 to 0.13 ms median | Per query, in a running server, over MCP. Range of the warm median across three runs. |
-| `axiom_search_regex`, warm | 0.27 to 0.36 ms median | Per query. First query after startup: 0.34 to 0.46 ms. |
-| `axiom_get_blast_radius`, warm | 4.7 to 8.1 ms median | Per query. First: 5.7 to 13.3 ms. |
-| `grep -rn` over the same source tree | 80 ms | For comparison with search. |
-| One blast radius, `TelemetryEventBuffer::publish` | 12 of 3,429 tests, 99.65% pruned | Depth 1. |
-| Evaluate a Rust snippet (`axiom bench`, 20 iterations) | min 204 ms, median 271 ms, mean 373 ms, max 1,485 ms | `rustc` dominates. Taken before the compile cache existed. Re-measured 2026-09-01 on the same machine: median 220 ms with `AXIOM_EVAL_CACHE=off`, 125 ms with the cache on, where every iteration after the first reuses the compiled binary and still runs it. |
-| `axiom swarm --agents 10 --ops 50` | 9.5 ms for 1,000 operations | Zero merge conflicts, replicas converged. |
+| Index the tree (`axiom scan`) | 3.7 s, 4.9 s, 6.3 s | Produces a 214 MB index. Paid once: a running server follows later edits by itself. Tree B: 77 to 236 ms. |
+| A server's first answer | 2.6 s, 2.8 s, 5.1 s | Loading that index and rebuilding the trigram index. Once per session. Three runs, same machine, same tree; the spread is real. Tree B: 40 ms. |
+| `axiom_search_regex`, warm | 127 to 166 ms median | Per call, in a running server, over MCP. Range of the median across three runs. Tree B: 7 ms. |
+| `axiom_query_symbol`, warm | 165 to 203 ms median | Per call. It also reads the symbol's file. Tree B: 10 ms. |
+| `axiom_get_blast_radius`, warm | 331 to 452 ms median | Per call. One in ten takes 2.6 to 3.3 s or more. Tree B: 8 ms. |
+| The first call after an edit | 2.9 to 6.5 s | The changed file is read again and the graph worked out anew. On a TypeScript tree of 669 files: 0.2 to 0.5 s. |
+| `git grep --no-index -n` over the same tree | 0.96 s median | For comparison with search. Eight words, three times each, taken in turn with axiom (0.12 s) and `ripgrep` 1.27 s. GNU `grep -rn` from Git for Windows takes 3.0 to 4.7 s, 2.5 s of it in system calls. |
+| Evaluate a Rust snippet (`axiom bench`, 20 iterations) | median 220 ms, 125 ms with the artifact cache | Taken 2026-09-01; 1,084 and 159 ms on the busy machine of 2026-12-24. `rustc` dominates. With the cache on, every iteration after the first reuses the compiled binary and still runs it. |
+| `axiom swarm --agents 10 --ops 50` | 9.5 ms for 1,000 operations | Taken 2026-08-25; 24 to 39 ms on the busy machine of 2026-12-24. Zero merge conflicts, replicas converged. |
 
 Blast-radius selection across many symbols, from
 `.github/scripts/blast_radius_stats.py` at depth 1:
 
-| | Tree A (sample of 60) | Tree B (all 663) |
+| | Tree A (sample of 60) | Tree B (all 778) |
 |---|---|---|
-| Suite | 3,429 tests | 94 tests |
-| Reach at least one test | 53 of 60 asked | 171 of 663 |
-| Tests selected | mean 16.4, median 8, max 40 | mean 12.7, median 6, max 40 |
-| Pruned | mean 99.5%, median 99.8% | mean 86.5%, median 93.6% |
-| Mean pairwise Jaccard | 0.01 | 0.08 |
+| Suite | 10,312 tests | 481 tests |
+| Reach at least one test | 55 of 60 asked | 419 of 778 |
+| Tests selected | mean 309.6, median 14, max 5,930 | mean 35.6, median 7, max 224 |
+| Pruned | mean 97.0%, median 99.9% | mean 92.6%, median 98.5% |
+| Mean pairwise Jaccard | 0.01 | 0.03 |
 
-Tree A was measured 2026-08-25 and Tree B 2026-09-11, on the same machine. Tree
-A's column is not re-derived here because that tree is not in this repository;
-Tree B's is, and the population it rests on is pinned by
-`crates/axiom-cli/tests/docs_quote_the_real_numbers.rs`.
-
-Tree A is sampled because one subprocess per symbol, each loading a 61 MB index,
-makes the full 5,629-symbol sweep take about ninety minutes. The sample is seeded
-(`--seed 1`) so it repeats.
+The sample is seeded (`--seed 1`) so it repeats. The population of Tree B is
+pinned by `crates/axiom-cli/tests/docs_quote_the_real_numbers.rs`.
 
 ## What that means, stage by stage
 
-**Search is faster warm and slower cold.** A warm query costs about 0.3 ms
-against 80 ms for `grep`, which is roughly 250x. But a session first pays 1 to
-2 s of startup on top of a 3.3 s scan, so break-even against simply running
-`grep` is somewhere near 50 queries. An agent making a handful of searches is better off
-with `grep`; one working a codebase for an hour is not. An earlier claim of
-3,125x compared a warm axiom query against a slow `grep` and omitted both fixed
-costs.
+**A warm call is mostly a look at the file system.** The search itself takes about
+a millisecond. In front of it the server lists the tree and compares sizes and
+times with what it last read, so that an answer is never about code that has been
+changed since. The version before that check took a median of 0.7 ms for a search and
+2.7 ms for a query on the same tree. The check was added because an agent acts on
+an answer without verifying it.
+
+**Search is about 8 times faster than `git grep` once it is warm.** A session
+first pays 2.6 to 5.1 s for the first answer, on top of a scan of 3.7 to 6.3 s that
+later sessions reuse. Against `git grep` that is repaid after 3 to 6 searches with
+an index at hand and after 7 to 14 without one. On a tree where `grep` takes a few
+milliseconds it never is. An earlier claim of 3,125x compared a warm axiom query
+against a slow `grep` and omitted both fixed costs. The slow `grep` is easy to
+repeat: the one that comes with Git for Windows would have made this 25 times.
 
 **Test selection is where the saving is, and its size depends on your suite.**
-The few milliseconds it takes to compute a blast radius are beside the point. The point is running 8
-tests instead of 3,429. How much wall-clock that saves depends entirely on how
-long those tests take, so no multiplier is offered here, and none should be
+The fraction of a second it takes to compute a blast radius is beside the point.
+The point is running 14 tests instead of 10,312. How much wall-clock that saves
+depends entirely on how long those tests take, so no multiplier is offered here, and none should be
 quoted from this repository. Measure your own.
 
-Read Tree B against Tree A before deciding the feature is for you. On a
-53-test suite the same mechanism prunes a median of 92.5% and saves seconds. **The
-value of selection scales with the suite it is applied to.**
+Read the mean beside the median. A class that most of the suite goes through
+selects most of the suite, 5,930 tests at the most here, and that is the right
+answer for it. **The value of selection scales with the suite it is applied to**,
+and with how the code is divided.
 
 **The Jaccard number is the one that says selection is real.** A selector that
 returned the same tests for every symbol would report the same pruning
 percentage and predict nothing. At 0.01 on Tree A, two symbols' answers are
 almost disjoint.
 
-**Symbols that reach no test are not a defect and not a pass.** 387 of Tree B's
-490 reach nothing at depth 1. For a private helper nothing exercises directly
+**Symbols that reach no test are not a defect and not a pass.** 359 of Tree B's
+778 reach nothing at depth 1. For a private helper nothing exercises directly
 that is the honest answer. It is not a statement that changing it is safe.
 
 **Zero-clone setup is not free, it is prepaid.** Querying a running server does
-avoid a clone. It does not avoid reading the tree: `axiom scan` walks 898 files
-in 3.3 s and writes 61 MB, and the server spends another 1 to 2 s loading that
-back. Calling this 0 ms measured the query and ignored everything that had to
+avoid a clone. It does not avoid reading the tree: `axiom scan` reads 3,314 files
+in 3.7 to 6.3 s and writes 214 MB, and a server spends another 2.6 to 5.1 s loading
+that back. Calling this 0 ms measured the query and ignored everything that had to
 happen first.
 
-**There is no compiled-artifact reuse.** The claim was that an identical AST hash
-reuses pre-compiled bytecode for a 0 ms compile. The content-addressed store has
-the functions for it and nothing calls them. Running the same snippet twice
-compiles it twice.
+**A compiled artifact is reused, and still runs.** The same snippet under the same
+toolchain skips `rustc`, which brings the median from 220 to 125 ms. The 0 ms once
+claimed for this was never measured.
 
 **Conflict-free concurrency is real; the baseline it was compared against was
 not.** Sixteen agents attesting at once produced 16 records with no forked or
@@ -124,8 +125,8 @@ rather than the download.
 
 ## One correction from taking these measurements
 
-The first pass at the search figure gave 0.07 ms, four times faster than what is
-in the table. It was wrong: the harness sent `{"pattern": ...}` and
+The first pass at the search figure in August gave 0.07 ms, four times faster than
+what the table then said. It was wrong: the harness sent `{"pattern": ...}` and
 `axiom_search_regex` takes `query`, so every one of those calls was timing an
 error response rather than a search. The tool behaved correctly, the measurement
 did not, and a plausible-looking number came out the other end.
@@ -134,6 +135,12 @@ It is recorded here because it is the same failure this repository refuses
 everywhere else, arriving from the direction nobody was watching: a number
 produced by something that is not a run of the thing being measured. Anything
 timing a tool over MCP should assert on the response body before timing it.
+
+It nearly happened again on 2026-12-24. Two repeats gave 1 ms for a search, a
+hundred times less than the run before, because the index in the tree had just
+been written by an older axiom and the server could not compare it with anything.
+Its answers said so in `index_stale`, and nothing looked.
+`blast_radius_stats.py` now stops on an error and on that field.
 
 ## What is not built
 
@@ -168,15 +175,13 @@ python .github/scripts/blast_radius_stats.py --binary target/release/axiom \
        --path <your tree> --sample 60
 ```
 
-The warm in-server latencies need a running server rather than the CLI, because
-the CLI pays the index load on every invocation: a single `axiom blast-radius`
-against Tree A takes 1.1 s wall, almost all of it loading 61 MB. Drive
-`axiom serve` over stdio and time the responses to reproduce the sub-millisecond
-figures.
+The script asks a running server and times it, because the CLI loads the index on
+every invocation: a single `axiom blast-radius` against Tree A takes 3.3 to 5.2 s,
+of which about 3 s is loading 214 MB.
 
-The honest summary is narrower than a table of multipliers and more useful: on a
-codebase of this size, axiom answers a symbol query in about a tenth of a
-millisecond and a search in about a third of one once it is warm, costs four to
-six seconds to get there, runs a snippet in a few hundred milliseconds in eight
-languages and refuses in the rest, and earns its place by cutting a 3,429-test
-suite to single digits for a one-method change.
+The honest summary is narrower than a table of multipliers and more useful. On a
+codebase of this size axiom answers a question about the code as it is now in a
+fraction of a second once it is warm, takes three to five seconds to get there,
+runs a snippet in a few hundred milliseconds in eight languages and refuses in the
+rest, and earns its place by cutting a 10,312-test suite to 14 tests for the median
+change.

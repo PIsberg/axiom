@@ -1,7 +1,7 @@
 # axiom-ast
 
 The indexer: parsers, the symbol graph, blast radius, Zoekt search, disk I/O, SCIP ingestion.
-`src/lib.rs` is 4,916 lines as of 2026-09-11 and holds several indexes that must stay in
+`src/lib.rs` is 5,388 lines as of 2026-12-24 and holds several indexes that must stay in
 agreement: `nodes` (symbol to `AstNode`), `reverse_deps` (symbol to dependents), and the
 supporting `method_return_types` and `clean_file_texts` maps behind accessor inference. Anything
 that inserts into one usually has to update the others.

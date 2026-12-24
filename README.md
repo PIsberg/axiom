@@ -33,10 +33,11 @@ snippet in that symbol's own language, and gets an answer in milliseconds.
 
 The blast radius walks the reverse dependency graph from a changed symbol to the
 tests that can observe it, so an agent runs those tests and skips the rest. On a
-9,058-symbol Java tree with 3,429 tests, a change to one symbol selects a
-median of **8 tests** and prunes a median of **99.8%** of the suite (seeded
-sample of 60 symbols), and the selection itself takes 4.7 to 8.1 ms (measured
-2026-08-25). The answers are specific to the
+35,452-symbol Java tree with 10,312 tests, a change to one symbol selects a
+median of **14 tests** and prunes a median of **99.9%** of the suite (seeded
+sample of 60 symbols), and the selection itself takes a median of 0.33 to 0.45 s
+(measured 2026-12-24). A class that most of the suite goes through selects most
+of it, 5,930 tests at the most here. The answers are specific to the
 symbol: the mean pairwise Jaccard overlap between two symbols' selections is
 0.01, so two different changes get two different test sets rather than one
 generic subset. The saving grows with the suite, which makes large, slow test
@@ -56,14 +57,17 @@ order their work lands in, with no locks and no merge conflicts. Measured on
 every replica. The end-to-end suite pins the same property at larger scale:
 50 agents, 2,000 operations, replicas converged.
 
-### Near-instant code search
+### Code search that follows the code
 
-The server keeps an in-memory trigram index over the scanned tree. Warm, a
-symbol query answers in **0.08 to 0.13 ms** and a text search in **0.27 to
-0.36 ms**, against 80 ms for `grep -rn` over the same 898-file source tree
-(measured 2026-08-25). The index is prepaid rather than free: a 3.3 s scan on
-that tree, persisted to disk, plus 1 to 2 s of server startup per session, and
-an agent that searches throughout a session repays it many times over.
+The server keeps an in-memory trigram index over the scanned tree. On 3,314
+source files a text search answers in a median of **0.12 s**, against 0.96 s for
+`git grep` and 1.27 s for `ripgrep` over the 3,229 of them that are Java, the
+three asked in turn for the same eight words. On this repository's 114 files it takes **7 ms**
+(measured 2026-12-24). Nearly all of that is spent looking whether a file has
+changed, because an answer about code that is no longer there costs an agent more
+than the wait. The index is prepaid rather than free: on the Java tree a scan of
+3.7 to 6.3 s, persisted to disk, and 2.6 to 5.1 s for a server's first answer. The
+two together are repaid after 7 to 14 searches.
 
 ---
 
@@ -97,8 +101,8 @@ measurements; the figures to quote are in
   instead of guessing, so an agent can trust a `PASSED` completely.
 * **Concurrent agents on one workspace.** A shared, commutative operation log
   keeps separate processes convergent on one tree.
-* **Trigram text search.** Sub-millisecond literal and regex search once the
-  index is warm.
+* **Trigram text search.** Literal and regex search from memory, over the code
+  as it is when you ask.
 * **Recorded provenance.** Every attested change ties a prompt, a symbol, the
   check that verified it, and the Merkle roots either side into a sealed,
   chained, optionally Ed25519-signed record, issued only after the check it
@@ -108,41 +112,42 @@ measurements; the figures to quote are in
 
 ## Measured Latencies
 
-Every figure in this section was measured, not projected. Tree A figures are
-from 2026-08-25, Tree B figures from 2026-08-31 and the `axiom bench` row from
-2026-09-01, on one Windows machine,
-release build. Re-run the commands in
+Every figure in this section was measured, not projected, on one Windows
+machine with a release build. Figures without a date are from 2026-12-24, when
+other programs kept that machine about two thirds busy. The `axiom bench` row is
+from 2026-09-01 and the swarm row from 2026-08-25; repeated on the busy machine
+they gave 1,084 and 159 ms, and 24 to 39 ms. Re-run the commands in
 [the speed report](docs/axiom_speed_comparison_report.md) to reproduce them on
 your own tree and machine.
 
-**Tree A**, `async-test-lib`: 898 Java source files, 9,058 indexed symbols, of
-which 3,429 are tests.
+**Tree A**, `async-test-lib`: 3,314 source files, 35,452 indexed symbols, of
+which 10,312 are tests.
 
 | Operation | Measured | Notes |
 |---|---|---|
-| `axiom scan` | 3.3 s warm, 4.1 s cold | Produces a 61 MB index. Paid once, then again whenever the tree changes. |
-| Server startup | 1.1 to 2.1 s | Loads that index and rebuilds the trigram index. Once per session. |
-| `axiom_query_symbol`, warm | 0.08 to 0.13 ms median | In a running server, over MCP. Range across three runs. |
-| `axiom_search_regex`, warm | 0.27 to 0.36 ms median | `grep -rn` over the same source tree: 80 ms. |
-| `axiom_get_blast_radius`, warm | 4.7 to 8.1 ms median | Selecting 12 of 3,429 tests for one method, 99.65% pruned. |
+| `axiom scan` | 3.7 to 6.3 s | Produces a 214 MB index. Paid once: a running server follows later edits by itself. |
+| A server's first answer | 2.6 to 5.1 s | Loads that index and rebuilds the trigram index. Once per session. |
+| `axiom_search_regex`, warm | 127 to 166 ms median | Range across three runs, over MCP. Nearly all of it looks for edited files, which every call does first. `git grep` over the same tree: 0.96 s median. |
+| `axiom_query_symbol`, warm | 165 to 203 ms median | The same, and it reads the symbol's file. |
+| `axiom_get_blast_radius`, warm | 331 to 452 ms median | One in ten takes 2.6 to 3.3 s or more. |
 | `axiom bench` (Rust snippet) | 220 ms median with the compile cache off, 125 ms with it on | `rustc` dominates; a cache hit skips it and still runs the binary. 20 iterations. |
 | `axiom swarm --agents 10 --ops 50` | 9.5 ms for 1,000 operations | Zero merge conflicts, replicas converged. |
 
-**Tree B**, this repository: 88 source files, 908 indexed symbols, of which 351
-are tests, as of 2026-09-26. On 2026-08-31 `axiom scan` took 169 ms warm, and
-the same swarm run completed 1,000 operations in 9.1 ms with zero conflicts.
+**Tree B**, this repository: 114 source files, 1,259 indexed symbols, of which
+481 are tests. `axiom scan` took 77 to 236 ms, and a warm call takes a median of
+7 to 10 ms.
 
-The blast-radius figures for both trees come from
+The blast-radius figures and the latencies of both trees come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
-which asks the shipped CLI about each non-test symbol in turn. Its output on
-this repository on 2026-09-26, at depth 1:
+which asks a running server about each non-test symbol in turn. Its output on
+this repository, at depth 1:
 
 ```text
-suite             351 tests
-non-test symbols  557
-reach >= 1 test   314 of 557 asked
-tests selected    mean 14.5, median 8, max 40
-pruned            mean 95.9%, median 97.9%
+suite             481 tests
+non-test symbols  778
+reach >= 1 test   419 of 778 asked
+tests selected    mean 35.6, median 7, max 224
+pruned            mean 92.6%, median 98.5%
 mean Jaccard      0.03
 ```
 
@@ -152,8 +157,8 @@ test when its own name began with `test_`, so 210 of this repository's own
 tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
-The two trees together show how the value scales: a median of 97.9% pruned on a
-351-test suite, 99.8% on a 3,429-test one, and the wall-clock saving grows with
+The two trees together show how the value scales: a median of 98.5% pruned on a
+481-test suite, 99.9% on a 10,312-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -235,7 +240,7 @@ summary names it.
 **Scan once.** From then on every answer is about the code as it is: before each
 call the server looks for files that were edited, added or removed, and reads the
 tree again when there are any. That look costs 14 to 26 ms on a tree of 669
-files and about 150 ms on one of 3,314, and the first call after an edit 0.2 to
+files and 130 to 170 ms on one of 3,314, and the first call after an edit 0.2 to
 0.5 s and 2.9 to 6.5 s (measured 2026-12-24). It happens in memory and leaves
 `.axiom/index.json` as it was; scan again to save it. An answer that cannot be
 brought up to date, because the index came from SCIP for example, says so in an
@@ -375,9 +380,9 @@ for the other.
 
 ## Running Tests
 
-The suite is 363 test functions across 71 integration test files. 43 of those
+The suite is 478 test functions across 80 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 360 of the 363: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+Windows runs 475 of the 478: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
 `execve` race that has no Windows equivalent, so it compiles to nothing there.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is
 the same on every machine:
