@@ -243,3 +243,38 @@ async fn nothing_a_caller_sends_can_add_a_line_to_a_record() {
     let report = json!({ "task_id": "t\nx", "passed": true, "command": "mvn test" });
     refusal(&call(&server, "axiom_record_verification", report).await);
 }
+
+/// `locate_source` starts at the declaration, and an attribute above it decides
+/// whether the code is compiled at all.
+#[tokio::test]
+async fn an_attribute_added_above_a_symbol_is_a_change_to_it() {
+    let (dir, server) = workspace();
+    let passing = printing(&dir, "test result: ok. 3 passed; 0 failed; 0 ignored\n");
+    let run = json!({"command": passing, "symbol_path": "other"});
+    let run = call(&server, "axiom_run_tests", run).await;
+
+    let source = dir.join("src/lib.rs");
+    let text = std::fs::read_to_string(&source).expect("read");
+    let gated = text.replace("pub fn other", "#[cfg(any())]\npub fn other");
+    std::fs::write(&source, gated).expect("edit");
+    let why = attest(&server, "other", &run["task_id"]).await;
+    assert!(refusal(&why).contains("changed since"), "{why}");
+
+    std::fs::write(&source, text).expect("undo");
+    let record = attest(&server, "other", &run["task_id"]).await;
+    assert!(record["seal"].is_string(), "{record}");
+}
+
+/// There is no file to compare, so the record cannot read as if there had been.
+#[tokio::test]
+async fn a_record_of_a_symbol_not_in_the_index_says_nothing_was_compared() {
+    let (dir, server) = workspace();
+    let passing = printing(&dir, "test result: ok. 3 passed; 0 failed; 0 ignored\n");
+    let run = call(&server, "axiom_run_tests", json!({"command": passing})).await;
+
+    let known = attest(&server, "helper", &run["task_id"]).await;
+    let unknown = attest(&server, "written::just_now", &run["task_id"]).await;
+    let detail = |record: &Value| record["verification_detail"].as_str().unwrap().to_string();
+    assert!(!detail(&known).contains("not in the index"), "{known}");
+    assert!(detail(&unknown).contains("not in the index"), "{unknown}");
+}

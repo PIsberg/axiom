@@ -522,9 +522,10 @@ pub struct Verification {
     pub detail: String,
     /// The symbol the check was about, when it named one.
     pub symbol: Option<String>,
-    /// That symbol's source when axiom ran the check on it, so a record issued
-    /// later can tell whether the code is still the code that was checked.
-    pub source: Option<String>,
+    /// That symbol's source when axiom ran the check on it, after the lines
+    /// directly above it, so a record issued later can tell whether the code is
+    /// still the code that was checked.
+    pub source: Option<(String, String)>,
     /// When the project's tests started, for the code they were run on.
     pub started: Option<std::time::SystemTime>,
 }
@@ -691,16 +692,28 @@ impl AxiomMcpServer {
 
     /// A symbol's source, as its file reads now.
     fn source_now(&self, symbol: &str) -> Result<String, String> {
-        self.ast_index
+        let (_, source) = self.source_and_what_is_above(symbol)?;
+        Ok(source)
+    }
+
+    /// The unbroken lines above a symbol's declaration, and its source. The
+    /// first hold its attributes, annotations and decorators, which decide
+    /// whether and how the second is compiled.
+    fn source_and_what_is_above(&self, symbol: &str) -> Result<(String, String), String> {
+        let file = self
+            .ast_index
             .file_of_symbol(symbol)
-            .ok_or_else(|| format!("{symbol} was not indexed from a file"))
-            .and_then(|file| {
-                let text = std::fs::read_to_string(&file)
-                    .map_err(|e| format!("could not read {file}: {e}"))?
-                    .replace("\r\n", "\n");
-                let (start, end) = self.ast_index.locate_source(symbol, &text)?;
-                Ok(text.lines().collect::<Vec<_>>()[start..end].join("\n"))
-            })
+            .ok_or_else(|| format!("{symbol} was not indexed from a file"))?;
+        let text = std::fs::read_to_string(&file)
+            .map_err(|e| format!("could not read {file}: {e}"))?
+            .replace("\r\n", "\n");
+        let (start, end) = self.ast_index.locate_source(symbol, &text)?;
+        let lines: Vec<&str> = text.lines().collect();
+        let above = lines[..start]
+            .iter()
+            .rposition(|line| line.trim().is_empty())
+            .map_or(0, |blank| blank + 1);
+        Ok((lines[above..start].join("\n"), lines[start..end].join("\n")))
     }
 
     /// What a check and the record resting on it are compared by: the symbol's
@@ -726,7 +739,7 @@ impl AxiomMcpServer {
         // agent's edit elsewhere in the file does not matter. Otherwise by the
         // file, which is all there is to go on.
         let changed = match (&check.source, check.started) {
-            (Some(then), _) => self.source_now(symbol).as_ref() != Ok(then),
+            (Some(then), _) => self.source_and_what_is_above(symbol).as_ref() != Ok(then),
             (None, Some(started)) => self
                 .ast_index
                 .file_of_symbol(symbol)
@@ -2024,6 +2037,15 @@ impl AxiomMcpServer {
                         "error": format!("verification {task_id:?} cannot be attested: {why}")
                     }));
                 }
+                // With no file to look at, nothing was compared, and the record
+                // must not read as if it had been.
+                let mut detail = verification.detail.clone();
+                if verification.started.is_some() && self.ast_index.file_of_symbol(symbol).is_none()
+                {
+                    detail.push_str(
+                        "; the symbol is not in the index, so whether it changed since is unknown",
+                    );
+                }
 
                 let root = self.tree_crdt.compute_tree_merkle_root();
 
@@ -2062,7 +2084,7 @@ impl AxiomMcpServer {
                     symbol_path: symbol,
                     ctop_task_id: task_id,
                     verified_by: &verification.kind,
-                    verification_detail: &verification.detail,
+                    verification_detail: &detail,
                     previous_seal: &previous_seal,
                 });
 
@@ -2366,7 +2388,9 @@ impl AxiomMcpServer {
                 };
                 // Read before the run: an edit that lands during it was not
                 // necessarily seen by the tests.
-                let source = symbol.as_deref().and_then(|s| self.source_now(s).ok());
+                let source = symbol
+                    .as_deref()
+                    .and_then(|s| self.source_and_what_is_above(s).ok());
 
                 let started = std::time::SystemTime::now();
 

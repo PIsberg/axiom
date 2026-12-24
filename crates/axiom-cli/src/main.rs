@@ -1033,17 +1033,17 @@ async fn main() -> Result<()> {
             }
 
             // A record holds the symbol's full key. Take the shorter name an
-            // agent would use for it, when it can only mean one of them.
+            // agent would use for it, when it can only mean one symbol, whether
+            // that one has a record or is only in the index.
             let symbol = if ledger.iter().any(|a| a.symbol_path == symbol) {
                 symbol
             } else {
+                let indexed = server.ast_index.list_symbols();
                 let mut named: Vec<&str> = ledger
                     .iter()
                     .map(|a| a.symbol_path.as_str())
-                    .filter(|key| {
-                        axiom_ast::AstIndex::is_suffix_match(key, &symbol)
-                            && !key.starts_with(&symbol)
-                    })
+                    .chain(indexed.iter().map(|node| node.symbol_path.as_str()))
+                    .filter(|key| axiom_ast::AstIndex::ends_in_name(key, &symbol))
                     .collect();
                 named.sort();
                 named.dedup();
@@ -1051,7 +1051,7 @@ async fn main() -> Result<()> {
                     [] => symbol,
                     [one] => one.to_string(),
                     several => {
-                        println!("❌ AMBIGUOUS: '{symbol}' matches records for several symbols.");
+                        println!("❌ AMBIGUOUS: '{symbol}' could mean several symbols.");
                         for key in several {
                             println!("   {key}");
                         }

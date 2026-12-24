@@ -839,10 +839,14 @@ impl AstIndex {
         if key == symbol_path || key.starts_with(&format!("{symbol_path}::")) {
             return true;
         }
-        match key.strip_suffix(symbol_path) {
-            Some(before) => before.ends_with(['.', '/', ':', '#']),
-            None => false,
-        }
+        Self::ends_in_name(key, symbol_path)
+    }
+
+    /// Whether `name` is the last part of a longer key: `alpha` of
+    /// `pkg.Class::alpha`, and not `Class`, which is the type it belongs to.
+    pub fn ends_in_name(key: &str, name: &str) -> bool {
+        key.strip_suffix(name)
+            .is_some_and(|before| before.ends_with(['.', '/', ':', '#']))
     }
 
     /// List all symbols currently indexed

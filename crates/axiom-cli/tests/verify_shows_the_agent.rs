@@ -207,3 +207,25 @@ fn verify_finds_a_record_by_a_shorter_name() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!ok, "part of a word is not a name:\n{stdout}");
 }
+
+/// The ledger alone cannot say what a short name means: the symbol without a
+/// record is the one the reader needs to hear about.
+#[test]
+fn a_short_name_the_index_also_gives_another_symbol_is_refused() {
+    let dir = temp_dir("elsewhere");
+    ledger_with("agent", &dir);
+    std::fs::create_dir_all(dir.join("src")).expect("src");
+    std::fs::write(dir.join("src/new.rs"), "pub fn validate_token() {}\n").expect("source");
+    let (_, scanned) = verify_in(&dir, &["scan", "--path", "."]);
+    assert!(scanned);
+
+    let args = ["verify", "--prompt", "Tighten the guard", "--symbol"];
+    let (stdout, ok) = verify_in(&dir, &[&args[..], &["validate_token"]].concat());
+    assert!(!ok, "one of the two was never attested:\n{stdout}");
+    assert!(stdout.contains("src/new.rs::validate_token"), "{stdout}");
+
+    let full = "auth::service::validate_token";
+    let (stdout, ok) = verify_in(&dir, &[&args[..], &[full]].concat());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ok, "the full key means one symbol:\n{stdout}");
+}

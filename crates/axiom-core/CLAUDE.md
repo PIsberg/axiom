@@ -154,8 +154,10 @@ not support it. Four rules came out of them:
   `axiom_record_verification` refuses an id axiom ran itself.
 - **A check that named a symbol attests that symbol** (`check_covers`), and a test run only while the
   symbol's source is what it was when the run started. That is compared per symbol, so another agent's
-  edit elsewhere in the file does not void it. Where the run held no text to compare, an edit to the
-  file since it started is enough. The record holds the resolved key, never the caller's short name.
+  edit elsewhere in the file does not void it, and with the unbroken lines above the declaration, where
+  a `#[cfg]` or `#[ignore]` goes. Where the run held no text to compare, an edit to the file since it
+  started is enough, and for a symbol with no file the record says nothing was compared. The record
+  holds the resolved key, never the caller's short name.
 - **What a caller sends is one line in a record.** `required_line` refuses control characters in names
   and ids; `on_one_line` escapes them in a command, since a command of several lines is valid.
 
