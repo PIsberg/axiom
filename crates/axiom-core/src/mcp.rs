@@ -143,24 +143,23 @@ pub fn load_attestations() -> Result<Vec<ProvenanceAttestation>> {
 /// As above, from an explicit ledger. Kept separate so a caller that must not
 /// touch the working directory, a test above all, can point somewhere else.
 pub fn load_attestations_from(path: &std::path::Path) -> Result<Vec<ProvenanceAttestation>> {
-    // A missing or empty ledger is an empty one. A file with content that yields
-    // no records is corruption, and `load_records` returns None for it, so this
-    // reports an error rather than reading a damaged ledger as nothing attested.
-    if !path.exists() {
-        return Ok(Vec::new());
+    read_log(path)
+}
+
+/// Every record in a log another process may be appending to. A missing or blank
+/// file is an empty log. One with content that yields no record is damaged, and
+/// is an error rather than an empty log, because the callers go on to write.
+fn read_log<T: DeserializeOwned>(path: &std::path::Path) -> Result<Vec<T>> {
+    if let Some(records) = load_records(path) {
+        return Ok(records);
     }
-    match load_records(path) {
-        Some(records) => Ok(records),
-        None => {
-            if std::fs::read_to_string(path)
-                .map(|r| r.trim().is_empty())
-                .unwrap_or(true)
-            {
-                Ok(Vec::new())
-            } else {
-                anyhow::bail!("{path:?} exists but no attestation records could be read from it")
-            }
-        }
+    match std::fs::read_to_string(path) {
+        Ok(raw) if raw.trim().is_empty() => Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Ok(_) => anyhow::bail!(
+            "{path:?} exists but no records could be read from it. Restore it, or move it aside to start a new one."
+        ),
+        Err(e) => anyhow::bail!("{path:?} could not be read: {e}"),
     }
 }
 
@@ -231,7 +230,8 @@ fn is_array_format(path: &std::path::Path) -> bool {
 /// The append is not a rename-over-whole-file, so it does not rewrite every
 /// record on every write, which was O(n) per append and O(n^2) over a session.
 /// The cost is that a crash mid-append can leave a torn final line, which the
-/// loaders skip. Callers hold the index lock across the read-check-append, so
+/// loaders skip, and which is closed off here first: appended to, it would take
+/// this record with it. Callers hold the index lock across the read-check-append, so
 /// two agents do not interleave.
 fn append_record<T: Serialize + DeserializeOwned>(
     path: &std::path::Path,
@@ -241,7 +241,7 @@ fn append_record<T: Serialize + DeserializeOwned>(
         std::fs::create_dir_all(parent)?;
     }
     if path.exists() && is_array_format(path) {
-        let existing: Vec<T> = load_records(path).unwrap_or_default();
+        let existing: Vec<T> = read_log(path).map_err(std::io::Error::other)?;
         let mut buf = String::new();
         for r in &existing {
             buf.push_str(&serde_json::to_string(r).map_err(std::io::Error::other)?);
@@ -251,11 +251,20 @@ fn append_record<T: Serialize + DeserializeOwned>(
     }
     let mut line = serde_json::to_string(record).map_err(std::io::Error::other)?;
     line.push('\n');
-    use std::io::Write;
+    use std::io::{Read, Seek, SeekFrom, Write};
     let mut file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)?;
+    if file.metadata()?.len() > 0 {
+        let mut last = [0u8];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            line.insert(0, '\n');
+        }
+    }
     file.write_all(line.as_bytes())?;
     file.flush()?;
     Ok(())
@@ -293,7 +302,7 @@ pub fn append_attestation_to(
     // cover the link check too: a tail read before the lock can be stale by the
     // time the write happens.
     let _lock = axiom_ast::IndexLock::acquire(path)?;
-    let all = load_attestations_from(path).unwrap_or_default();
+    let all = load_attestations_from(path)?;
 
     let tail = all.last().map(|a| a.seal.as_str()).unwrap_or("");
     if attestation.previous_seal != tail {
@@ -440,88 +449,31 @@ pub fn crdt_op_log_path() -> PathBuf {
     find_axiom_dir().join("crdt_ops.json")
 }
 
-/// Where the binary Tree-CRDT operation log lives, beside the index it describes.
-pub fn crdt_op_log_binary_path() -> PathBuf {
-    find_axiom_dir().join("crdt_ops.bin")
+/// Every operation recorded so far.
+pub fn load_crdt_ops(path: &std::path::Path) -> Result<Vec<axiom_crdt::TreeOp>> {
+    read_log(path)
 }
 
-/// Load binary operations from length-prefixed stream.
-pub fn load_crdt_ops_binary(path: &std::path::Path) -> Vec<axiom_crdt::TreeOp> {
-    if !path.exists() {
-        return Vec::new();
-    }
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(_) => return Vec::new(),
-    };
-    let mut offset = 0;
-    let mut ops = Vec::new();
-    while offset + 4 <= bytes.len() {
-        let len = u32::from_le_bytes([
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ]) as usize;
-        offset += 4;
-        if offset + len > bytes.len() {
-            break;
-        }
-        if let Ok(op) = axiom_crdt::TreeOp::decode_binary(&bytes[offset..offset + len]) {
-            ops.push(op);
-        }
-        offset += len;
-    }
-    ops
-}
-
-/// Every operation recorded so far. Checks binary op log first, falling back to JSON.
-pub fn load_crdt_ops(path: &std::path::Path) -> Vec<axiom_crdt::TreeOp> {
-    let bin_path = path.with_extension("bin");
-    if bin_path.exists() {
-        let bin_ops = load_crdt_ops_binary(&bin_path);
-        if !bin_ops.is_empty() {
-            return bin_ops;
-        }
-    }
-    load_records(path).unwrap_or_default()
-}
-
-fn append_crdt_op_binary_unlocked(path: &std::path::Path, op: &axiom_crdt::TreeOp) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    let bin = op.encode_binary();
-    file.write_all(&(bin.len() as u32).to_le_bytes())?;
-    file.write_all(&bin)?;
-    file.flush()?;
-    Ok(())
-}
-
-/// Append one operation to the binary op log.
-pub fn append_crdt_op_binary(path: &std::path::Path, op: &axiom_crdt::TreeOp) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let _lock = axiom_ast::IndexLock::acquire(path)?;
-    append_crdt_op_binary_unlocked(path, op)
-}
-
-/// Append one operation. Writes both JSON and high-speed binary wire logs.
+/// Append one operation.
 pub fn append_crdt_op(path: &std::path::Path, op: &axiom_crdt::TreeOp) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let _lock = axiom_ast::IndexLock::acquire(path)?;
     append_record(path, op)?;
-    let bin_path = path.with_extension("bin");
-    let _ = append_crdt_op_binary_unlocked(&bin_path, op);
     Ok(())
+}
+
+/// Every fix recorded in a workspace's patch memory, by fingerprint.
+type FixCache = HashMap<String, Vec<axiom_proto::VerifiedFixCandidate>>;
+
+fn load_fix_cache(path: &std::path::Path) -> Result<FixCache> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map_err(|e| anyhow::anyhow!("{path:?} exists but does not parse: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FixCache::new()),
+        Err(e) => Err(anyhow::anyhow!("{path:?} could not be read: {e}")),
+    }
 }
 
 /// A check that was performed before a provenance record was issued.
@@ -583,7 +535,7 @@ pub struct AxiomMcpServer {
     /// In-memory speculative mutation overlay.
     pub staged_mutations: Arc<RwLock<HashMap<String, StagedMutation>>>,
     /// Historical patch memory linking diagnostic fingerprints to verified fixes.
-    pub verified_fix_cache: Arc<RwLock<HashMap<String, Vec<axiom_proto::VerifiedFixCandidate>>>>,
+    pub verified_fix_cache: Arc<RwLock<FixCache>>,
     pub ast_index: Arc<AstIndex>,
     pub wasi_engine: Arc<WasiEngine>,
     pub tree_crdt: Arc<TreeCrdt>,
@@ -597,6 +549,12 @@ pub struct AxiomMcpServer {
     /// the next read would not look. Recording the directory here and deriving
     /// every path from it keeps the two together.
     axiom_dir: PathBuf,
+    /// Why the workspace's own files cannot be read, when they cannot.
+    ///
+    /// Building the server still succeeds, since `axiom scan` builds one and is
+    /// how a damaged index is repaired. Answering from it does not: it would be
+    /// an empty index saying that nothing exists.
+    damaged: Option<String>,
 }
 
 impl AxiomMcpServer {
@@ -773,6 +731,16 @@ impl AxiomMcpServer {
         }
         let merged_since_read = base != current;
 
+        // Catch up with what other agents recorded, so this operation's Lamport
+        // stamp is later than theirs and last-writer-wins agrees with the file.
+        // Before the write, because a log that cannot be read is a reason not to.
+        match load_crdt_ops(&self.op_log_path()) {
+            Ok(ops) => ops.into_iter().for_each(|op| {
+                self.tree_crdt.apply_op(op);
+            }),
+            Err(e) => return json!({ "error": format!("{file} was not written: {e}") }),
+        }
+
         if merged != current {
             let mut out: Vec<&str> = lines[..start].to_vec();
             out.extend(merged.lines());
@@ -791,11 +759,6 @@ impl AxiomMcpServer {
             }
         }
 
-        // Catch up with what other agents recorded, so this operation's Lamport
-        // stamp is later than theirs and last-writer-wins agrees with the file.
-        for op in load_crdt_ops(&self.op_log_path()) {
-            self.tree_crdt.apply_op(op);
-        }
         let op = self.tree_crdt.insert_node(
             "root",
             node_id.unwrap_or(&canonical),
@@ -888,21 +851,14 @@ impl AxiomMcpServer {
         if fix.timestamp.is_empty() {
             fix.timestamp = chrono::Utc::now().to_rfc3339();
         }
-        let fp = fix.fingerprint.clone();
-        {
-            let mut cache = self.verified_fix_cache.write().unwrap();
-            cache.entry(fp).or_default().push(fix.clone());
-        }
-
-        // Persist to fix_cache.json
-        let cache_path = self.fix_cache_path();
-        if let Some(parent) = cache_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let cache_data = self.verified_fix_cache.read().unwrap();
-        if let Ok(json) = serde_json::to_string_pretty(&*cache_data) {
-            let _ = std::fs::write(&cache_path, json);
-        }
+        // Read, add and write under one lock. Each server used to write the
+        // whole file from its own memory, which erased what others had added.
+        let path = self.fix_cache_path();
+        let _lock = axiom_ast::IndexLock::acquire(&path)?;
+        let mut fixes = load_fix_cache(&path)?;
+        fixes.entry(fix.fingerprint.clone()).or_default().push(fix);
+        axiom_ast::write_atomically(&path, serde_json::to_string_pretty(&fixes)?.as_bytes())?;
+        *self.verified_fix_cache.write().unwrap() = fixes;
         Ok(())
     }
 
@@ -962,13 +918,19 @@ impl AxiomMcpServer {
     /// not depend on what happens to be above it. A test that constructs a
     /// server through `new` is really testing this machine's directory tree.
     pub fn with_index(index_path: Option<&std::path::Path>) -> Result<Self> {
-        let ast_index = match index_path {
-            Some(path) => match AstIndex::load_from_disk(path) {
-                Ok(idx) => Arc::new(idx),
-                Err(_) => Arc::new(AstIndex::new()),
-            },
-            None => Arc::new(AstIndex::new()),
+        let mut damaged = None;
+        let ast_index = match index_path.map(|path| (path, AstIndex::load_from_disk(path))) {
+            Some((_, Ok(index))) => index,
+            Some((path, Err(e))) if e.kind() != std::io::ErrorKind::NotFound => {
+                damaged = Some(format!(
+                    "{} exists but could not be read, so nothing can be answered from it: {e}. Run 'axiom scan' in the workspace to rebuild it.",
+                    path.display()
+                ));
+                AstIndex::new()
+            }
+            _ => AstIndex::new(),
         };
+        let ast_index = Arc::new(ast_index);
 
         // Reads and writes share one directory. When an index was discovered,
         // it is that index's own `.axiom`; otherwise it is `<cwd>/.axiom`, so a
@@ -989,9 +951,11 @@ impl AxiomMcpServer {
         // Replay what other agents have recorded, so this server starts from the
         // shared state rather than an empty tree of its own.
         {
-            let ops = load_crdt_ops(&axiom_dir.join("crdt_ops.json"));
-            for op in ops {
-                tree_crdt.apply_op(op);
+            match load_crdt_ops(&axiom_dir.join("crdt_ops.json")) {
+                Ok(ops) => ops.into_iter().for_each(|op| {
+                    tree_crdt.apply_op(op);
+                }),
+                Err(e) => damaged = damaged.or(Some(e.to_string())),
             }
         }
 
@@ -1002,16 +966,11 @@ impl AxiomMcpServer {
             axiom_vmm::daemon::DaemonPool::global().warmup(&lang_refs);
         }
 
-        let fix_cache_file = axiom_dir.join("fix_cache.json");
-        let initial_fixes: HashMap<String, Vec<axiom_proto::VerifiedFixCandidate>> =
-            if fix_cache_file.exists() {
-                std::fs::read_to_string(&fix_cache_file)
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default()
-            } else {
-                HashMap::new()
-            };
+        // Advisory, so a damaged one is reported and does not stop the server.
+        let initial_fixes = load_fix_cache(&axiom_dir.join("fix_cache.json")).unwrap_or_else(|e| {
+            eprintln!("Warning: patch memory is unavailable: {e}");
+            FixCache::new()
+        });
 
         Ok(Self {
             verifications: Arc::new(RwLock::new(HashMap::new())),
@@ -1021,6 +980,7 @@ impl AxiomMcpServer {
             wasi_engine,
             tree_crdt,
             axiom_dir,
+            damaged,
         })
     }
 
@@ -1372,6 +1332,7 @@ impl AxiomMcpServer {
     }
 
     fn handle_resource_read(&self, uri: &str) -> Result<Value, String> {
+        self.check_workspace()?;
         if uri == "axiom://symbols" {
             let symbols = self.ast_index.symbol_paths();
             return Ok(json!({
@@ -1562,6 +1523,7 @@ impl AxiomMcpServer {
     }
 
     fn handle_prompt_get(&self, name: &str, args: &Value) -> Result<Value, String> {
+        self.check_workspace()?;
         Self::check_required_prompt_arguments(name, args)?;
 
         match name {
@@ -1687,7 +1649,15 @@ impl AxiomMcpServer {
         }
     }
 
+    /// Refuse to answer from a workspace whose own files could not be read.
+    fn check_workspace(&self) -> Result<(), String> {
+        self.damaged.clone().map_or(Ok(()), Err)
+    }
+
     async fn execute_tool(&self, tool_name: &str, args: Value) -> Result<Value> {
+        if let Err(damaged) = self.check_workspace() {
+            return Ok(json!({ "error": damaged }));
+        }
         match tool_name {
             "axiom_query_symbol" => {
                 let raw_symbol = match required_str(&args, "symbol_path") {
@@ -1907,7 +1877,10 @@ impl AxiomMcpServer {
                         return Ok(json!({ "error": format!("could not lock the ledger: {e}") }));
                     }
                 };
-                let existing = load_attestations_from(&ledger_path).unwrap_or_default();
+                let existing = match load_attestations_from(&ledger_path) {
+                    Ok(records) => records,
+                    Err(e) => return Ok(json!({ "error": e.to_string() })),
+                };
                 let previous_seal = existing.last().map(|a| a.seal.clone()).unwrap_or_default();
 
                 // Two real Merkle roots the engine maintains, not a constant and
@@ -1954,9 +1927,10 @@ impl AxiomMcpServer {
 
                 let error_signature = args.get("error_signature").and_then(|v| v.as_str());
                 let patch_content = args.get("patch_content").and_then(|v| v.as_str());
+                let mut answer = json!(attestation);
                 if let Some(err_sig) = error_signature {
                     let patch = patch_content.unwrap_or("");
-                    let _ = self.record_verified_fix(axiom_proto::VerifiedFixCandidate {
+                    let recorded = self.record_verified_fix(axiom_proto::VerifiedFixCandidate {
                         fingerprint: String::new(),
                         symbol_path: symbol.to_string(),
                         error_signature: err_sig.to_string(),
@@ -1967,9 +1941,12 @@ impl AxiomMcpServer {
                         verified_by: verification.kind.clone(),
                         timestamp: attestation.timestamp.clone(),
                     });
+                    if let Err(e) = recorded {
+                        answer["fix_not_recorded"] = json!(e.to_string());
+                    }
                 }
 
-                Ok(json!(attestation))
+                Ok(answer)
             }
 
             "axiom_apply_mutation" => {

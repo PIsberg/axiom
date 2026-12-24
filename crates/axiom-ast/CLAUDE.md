@@ -300,6 +300,11 @@ and the server then served an empty index. `test_e2e_disk_persistence_cross_inst
 one instance and reads in another, which is the only shape that catches it: an in-process
 scan-then-query test passes with persistence completely broken.
 
+**A file that is there and cannot be read is not an empty one.** `payload_to_update` starts from
+nothing only when the file is missing. A damaged index used to load as an empty one, answer "0
+symbols", and then be overwritten by the next one-symbol write. `persist_symbol` refuses now, and
+`save_to_disk` replaces a file that does not parse, because a scan is how one is repaired.
+
 **The Merkle root that `scan` prints comes from the CRDT tree, not the AST index.** Keep the two
 apart when reading output. `test_e2e_dynamic_merkle_root_uniqueness` pins that the root varies
 with scanned content.

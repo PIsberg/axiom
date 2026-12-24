@@ -310,7 +310,7 @@ const INDEX_FORMAT_VERSION: u32 = 2;
 /// resolves accessor calls through `method_return_types` and `file_call_names`,
 /// so an index that persists only nodes silently loses that resolution the
 /// moment it crosses a process boundary.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct PersistedIndex {
     #[serde(default)]
     format_version: u32,
@@ -4002,7 +4002,8 @@ impl AstIndex {
             Err(struct_err) => {
                 let nodes: HashMap<String, AstNode> =
                     serde_json::from_str(&content).map_err(|bare_err| {
-                        std::io::Error::other(
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
                             format!(
                                 "{path:?} parses as neither the current index format ({struct_err}) nor a legacy bare node map ({bare_err})"
                             ),
@@ -4011,15 +4012,19 @@ impl AstIndex {
                 Ok(PersistedIndex {
                     format_version: 1,
                     nodes,
-                    method_return_types: HashMap::new(),
-                    file_call_names: HashMap::new(),
-                    file_to_symbols: HashMap::new(),
-                    type_hierarchy: HashMap::new(),
-                    interface_implementors: HashMap::new(),
-                    di_consumers: HashMap::new(),
-                    di_providers: HashMap::new(),
+                    ..Default::default()
                 })
             }
+        }
+    }
+
+    /// The index to write over: the one on disk, or an empty one when there is
+    /// none yet. One that is there and cannot be read is an error, because what
+    /// is written next would replace it.
+    fn payload_to_update(path: &Path) -> std::io::Result<PersistedIndex> {
+        match Self::load_payload(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PersistedIndex::default()),
+            read => read,
         }
     }
 
@@ -4050,20 +4055,7 @@ impl AstIndex {
 
         let _lock = IndexLock::acquire(&abs_path).map_err(|e| explain_denied(&abs_path, e))?;
 
-        let mut payload = match Self::load_payload(&abs_path) {
-            Ok(p) => p,
-            Err(_) => PersistedIndex {
-                format_version: INDEX_FORMAT_VERSION,
-                nodes: HashMap::new(),
-                method_return_types: HashMap::new(),
-                file_call_names: HashMap::new(),
-                file_to_symbols: HashMap::new(),
-                type_hierarchy: HashMap::new(),
-                interface_implementors: HashMap::new(),
-                di_consumers: HashMap::new(),
-                di_providers: HashMap::new(),
-            },
-        };
+        let mut payload = Self::payload_to_update(&abs_path)?;
 
         payload.format_version = INDEX_FORMAT_VERSION;
         payload.nodes.insert(symbol.to_string(), node);
@@ -4093,17 +4085,13 @@ impl AstIndex {
         // writing this view whole would take that symbol with it. Removals this
         // process made are subtracted explicitly, so a re-scan still drops what
         // it purged instead of a union resurrecting it.
-        let mut payload = Self::load_payload(&abs_path).unwrap_or(PersistedIndex {
-            format_version: INDEX_FORMAT_VERSION,
-            nodes: HashMap::new(),
-            method_return_types: HashMap::new(),
-            file_call_names: HashMap::new(),
-            file_to_symbols: HashMap::new(),
-            type_hierarchy: HashMap::new(),
-            interface_implementors: HashMap::new(),
-            di_consumers: HashMap::new(),
-            di_providers: HashMap::new(),
-        });
+        //
+        // A file that does not parse holds nothing to merge with, and a scan is
+        // how it is repaired. One that could not be read at all may be fine.
+        let mut payload = match Self::payload_to_update(&abs_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => PersistedIndex::default(),
+            read => read?,
+        };
 
         for symbol in self.forgotten_symbols.read().unwrap().iter() {
             payload.nodes.remove(symbol);

@@ -219,3 +219,28 @@ fn recorded(index: &AstIndex) -> Vec<String> {
         .map(|n| format!("{:?}", n))
         .collect()
 }
+
+/// Recording one symbol rewrites the whole file around it, so a file it cannot
+/// read is one it would erase. A scan is a statement about the whole tree, and
+/// is how a damaged index is repaired.
+#[test]
+fn a_damaged_index_is_repaired_by_a_scan_and_by_nothing_less() {
+    let dir = TempDir::new("damaged");
+    dir.write("Counter.java", COUNTER_JAVA);
+    let index = AstIndex::new();
+    index.scan_directory(dir.path()).expect("scan");
+    let file = dir.write("index.json", "{ \"nodes\": { trunc");
+
+    let refused = index
+        .persist_symbol(&file, "p.Counter")
+        .expect_err("one symbol is not an index");
+    assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("still there"),
+        "{ \"nodes\": { trunc"
+    );
+
+    index.save_to_disk(&file).expect("a scan replaces it");
+    let repaired = AstIndex::load_from_disk(&file).expect("readable again");
+    assert_eq!(repaired.compute_merkle_root(), index.compute_merkle_root());
+}

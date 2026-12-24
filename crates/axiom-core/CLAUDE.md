@@ -53,6 +53,20 @@ through `find_axiom_dir`.
 not fold an ancestor index into it. `tests/server_writes_where_it_reads.rs` and
 `axiom-cli/tests/scan_is_anchored.rs` pin both halves.
 
+## A damaged file is refused, not read as an empty one
+
+`read_log` is the one reader for the ledger and the op log: missing or blank is empty, content that
+yields no record is an error. `with_index` still builds a server over a damaged index or op log,
+because `axiom scan` builds one, and `check_workspace` makes every tool, resource and prompt answer
+with the file's name until it is repaired. `append_record` closes off a torn last line before writing,
+or the next record becomes the end of it. Patch memory is advisory: a damaged `fix_cache.json` does
+not stop an attestation, which carries `fix_not_recorded` instead.
+
+There is one op log, `crdt_ops.json`. A binary copy beside it was preferred on read and written with
+its errors dropped, so whenever it fell behind, operations other agents had recorded were missing.
+A `crdt_ops.bin` in an old workspace is a leftover and is ignored.
+`tests/damaged_files_are_not_empty_ones.rs` pins each case.
+
 ## Seeding is asked for, not automatic
 
 `AxiomMcpServer::new` once inserted two fixture symbols whenever the index was empty, which made a

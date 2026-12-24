@@ -2621,7 +2621,7 @@ async fn test_e2e_crdt_operations_converge_across_processes() -> Result<()> {
         ops.push(op);
     }
 
-    let stored = axiom_core::mcp::load_crdt_ops(&log);
+    let stored = axiom_core::mcp::load_crdt_ops(&log)?;
     assert_eq!(
         stored.len(),
         3,
