@@ -148,7 +148,10 @@ about which toolchain built an artifact.
 
 The native tier is reached through `DaemonPool::global().evaluate`. `warmup` primes the probe and
 version caches and the cache root, nothing more, and `daemon.rs` says so in its module comment
-because an earlier one promised pre-warmed sandboxes that did not exist. The saving comes from the
+because an earlier one promised pre-warmed sandboxes that did not exist. Only `axiom serve` calls it,
+through `AxiomMcpServer::warm_up`, on a thread of its own and without holding the pool's lock: it was
+a part of building a server, so every command and every session's first answer waited for each compiler
+in turn to print its version. `no_answer_waits_for_a_toolchain_it_does_not_need` in axiom-cli pins it. The saving comes from the
 artifact cache, which the pool surfaces per language as `cache_hits`. The pool also owns eviction:
 idle workers are dropped after `idle_evict_duration`, and `evict_idle` prunes the artifact cache to
 its size cap at the same time.

@@ -10,8 +10,10 @@
 //! sent one and waited for its answer waited forever. The spec's answer is a
 //! parse error with a null id.
 
-use std::io::Write;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// Feed the given lines to `axiom serve` and return the response lines it
 /// wrote to stdout.
@@ -135,4 +137,109 @@ fn a_tool_level_error_is_flagged_as_an_error_result() {
         serde_json::json!(true),
         "a not-found result must be flagged as an error: {call}"
     );
+}
+
+/// A workspace with one Go file, and a `go` on the path that does not return
+/// until it is let go.
+struct SlowToolchain(PathBuf);
+
+impl SlowToolchain {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("axiom-slow-go-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).expect("create the workspace");
+        std::fs::write(dir.join("main.go"), "package main\n\nfunc Target() {}\n").expect("write");
+
+        let (probed, release) = (dir.join("probed"), dir.join("release"));
+        if cfg!(windows) {
+            let script = format!(
+                "@echo off\r\necho probed> \"{}\"\r\n:wait\r\nif exist \"{}\" exit /b 0\r\n\"%SystemRoot%\\System32\\ping.exe\" -n 2 127.0.0.1 >nul\r\ngoto wait\r\n",
+                probed.display(),
+                release.display()
+            );
+            std::fs::write(dir.join("bin/go.cmd"), script).expect("write go.cmd");
+        } else {
+            let script = format!(
+                "#!/bin/sh\necho probed > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.1; done\n",
+                probed.display(),
+                release.display()
+            );
+            std::fs::write(dir.join("bin/go"), script).expect("write go");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let runs = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(dir.join("bin/go"), runs).expect("chmod");
+            }
+        }
+        let slow = Self(dir);
+        let scanned = slow.axiom(&["scan", "--path", "."]).status().expect("scan");
+        assert!(scanned.success());
+        slow
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn axiom(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_axiom"));
+        command
+            .args(args)
+            .current_dir(&self.0)
+            .env("PATH", self.0.join("bin"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        command
+    }
+}
+
+impl Drop for SlowToolchain {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.0.join("release"), "");
+        std::thread::sleep(Duration::from_millis(1500));
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Every language's compiler was asked for its version, one after the other,
+/// before the server read its first line, and before `axiom search` searched. On
+/// a tree of Java and Kotlin that was most of the wait.
+#[test]
+fn no_answer_waits_for_a_toolchain_it_does_not_need() {
+    let slow = SlowToolchain::new();
+    let answer = |mut child: std::process::Child| {
+        let stdout = child.stdout.take().expect("stdout");
+        let (send, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                let _ = send.send(line.unwrap_or_default());
+            }
+        });
+        let line = lines.recv_timeout(Duration::from_secs(20));
+        let _ = child.kill();
+        let _ = child.wait();
+        line.expect("no answer while the toolchain is busy")
+    };
+
+    let search = slow
+        .axiom(&["search", "--query", "Target"])
+        .spawn()
+        .expect("search");
+    answer(search);
+    assert!(
+        !slow.path().join("probed").exists(),
+        "a search compiles nothing, so it has no toolchain to look for"
+    );
+
+    let mut serve = slow.axiom(&["serve"]).spawn().expect("serve");
+    let mut stdin = serve.stdin.take().expect("stdin");
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"axiom_query_symbol","arguments":{{"symbol_path":"Target"}}}}}}"#
+    )
+    .expect("ask");
+    let line = answer(serve);
+    assert!(line.contains("main.go::Target"), "{line}");
 }

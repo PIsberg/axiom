@@ -131,11 +131,13 @@ impl DaemonPool {
         if artifact_cache::enabled() {
             let _ = std::fs::create_dir_all(artifact_cache::cache_root());
         }
-        let mut map = self.workers.lock().unwrap();
         for &lang in languages {
+            // Asking a compiler for its version can take seconds, so it is not
+            // done while holding what an evaluation needs to start.
             if let Some(known) = language_for(lang) {
                 prime(known);
             }
+            let mut map = self.workers.lock().unwrap();
             let queue = map.entry(lang.to_string()).or_default();
             while queue.len() < self.config.max_workers_per_lang.min(2) {
                 queue.push_back(WorkerInstance::new(lang));

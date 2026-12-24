@@ -252,6 +252,7 @@ async fn main() -> Result<()> {
                 "Axiom MCP Server running over stdio (JSON-RPC 2.0)... (Loaded {} symbols into Merkle CAS)",
                 total_syms
             );
+            server.warm_up();
             let stdin = io::stdin();
             let mut stdout = io::stdout();
 

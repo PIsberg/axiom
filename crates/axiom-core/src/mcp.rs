@@ -1117,13 +1117,6 @@ impl AxiomMcpServer {
             }
         }
 
-        // Warm up worker instances in DaemonPool for detected repository languages
-        let detected = ast_index.detected_languages();
-        if !detected.is_empty() {
-            let lang_refs: Vec<&str> = detected.iter().map(|s| s.as_str()).collect();
-            axiom_vmm::daemon::DaemonPool::global().warmup(&lang_refs);
-        }
-
         // Advisory, so a damaged one is reported and does not stop the server.
         let initial_fixes = load_fix_cache(&axiom_dir.join("fix_cache.json")).unwrap_or_else(|e| {
             eprintln!("Warning: patch memory is unavailable: {e}");
@@ -1140,6 +1133,22 @@ impl AxiomMcpServer {
             axiom_dir,
             damaged,
         })
+    }
+
+    /// Look for the toolchains of the languages in the index, so that the first
+    /// evaluation does not have to.
+    ///
+    /// On a thread of its own, and only for a server that will be there for that
+    /// evaluation. This used to be a part of building one, so every command and
+    /// the first answer of every session waited for each compiler in turn to
+    /// print its version: 7 to 16 s of a start that otherwise took 2.5, on a
+    /// tree of Java, Kotlin and Scala.
+    pub fn warm_up(&self) {
+        let languages = self.ast_index.detected_languages();
+        std::thread::spawn(move || {
+            let languages: Vec<&str> = languages.iter().map(String::as_str).collect();
+            axiom_vmm::daemon::DaemonPool::global().warmup(&languages);
+        });
     }
 
     /// Populate the workspace with the demo symbols the walkthrough uses.
