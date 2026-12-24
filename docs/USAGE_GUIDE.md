@@ -354,7 +354,18 @@ Apply a Tree-CRDT mutation and persist the symbol.
   ```
 
 Only the mutated symbol is written, under a lock, so an agent sharing the
-workspace does not lose its work to this one.
+workspace does not lose its work to this one. `symbol_path` may be a shorter
+name for one symbol, and the answer carries the full one; a name several symbols
+answer to changes none of them and returns its `candidates`. `node_id` defaults
+to the symbol. When the op log was written and the index could not be, the
+answer has an `error` and the status `INDEX_NOT_SAVED`: no other server sees the
+change.
+
+With `speculative: true` nothing is written: the change is held in this server's
+memory (`STAGED`), and shows in its answers until the same symbol is sent with
+`commit_staged: true` or `rollback_staged: true`. A rollback puts back the symbol
+as it was before the first of the staged changes. A commit the op log could not
+take leaves the change staged; one it took cannot be rolled back.
 
 #### Writing the source file
 

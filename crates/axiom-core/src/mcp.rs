@@ -553,7 +553,9 @@ pub struct StagedMutation {
     pub node_id: String,
     pub symbol_path: String,
     pub content: String,
-    pub original_signature: Option<String>,
+    /// The symbol as it was before anything was staged on it, or `None` when
+    /// staging is what added it.
+    pub original: Option<axiom_proto::AstNode>,
     pub timestamp: u64,
 }
 
@@ -814,14 +816,9 @@ impl AxiomMcpServer {
         }
         let merged_since_read = base != current;
 
-        // Catch up with what other agents recorded, so this operation's Lamport
-        // stamp is later than theirs and last-writer-wins agrees with the file.
         // Before the write, because a log that cannot be read is a reason not to.
-        match load_crdt_ops(&self.op_log_path()) {
-            Ok(ops) => ops.into_iter().for_each(|op| {
-                self.tree_crdt.apply_op(op);
-            }),
-            Err(e) => return json!({ "error": format!("{file} was not written: {e}") }),
+        if let Err(e) = self.replay_op_log() {
+            return json!({ "error": format!("{file} was not written: {e}") });
         }
 
         if merged != current {
@@ -866,6 +863,8 @@ impl AxiomMcpServer {
             node.dependencies.clone(),
             Some((start, start)),
         );
+        // What was staged on the symbol was staged on text that is gone.
+        self.staged_mutations.write().unwrap().remove(&canonical);
         let mut answer = json!({
             "status": "WRITTEN",
             "symbol_path": canonical,
@@ -888,6 +887,64 @@ impl AxiomMcpServer {
         };
         self.log_source_write(&mut answer, &canonical, agent, outcome);
         answer
+    }
+
+    /// Catch up with what other agents recorded, so the next operation's Lamport
+    /// stamp is later than theirs and last-writer-wins agrees with the order the
+    /// changes were made in.
+    fn replay_op_log(&self) -> Result<()> {
+        for op in load_crdt_ops(&self.op_log_path())? {
+            self.tree_crdt.apply_op(op);
+        }
+        Ok(())
+    }
+
+    /// Record a change to one symbol in the op log and the index, leaving its
+    /// file alone. `status` is what to answer once both have been written.
+    fn record_mutation(&self, symbol: &str, node_id: &str, content: &str, status: &str) -> Value {
+        if let Err(e) = self.replay_op_log() {
+            return json!({ "error": format!("nothing was changed: {e}") });
+        }
+        let kind = self
+            .ast_index
+            .get_symbol(symbol)
+            .map_or_else(|| "function".to_string(), |node| node.kind);
+        let op = self
+            .tree_crdt
+            .insert_node("root", node_id, symbol, &kind, content);
+        if let Err(e) = append_crdt_op(&self.op_log_path(), &op) {
+            return json!({ "error": format!("could not record the mutation: {e}") });
+        }
+        self.ast_index.set_content(symbol, content);
+
+        let mut answer = json!({
+            "status": status,
+            "symbol_path": symbol,
+            "crdt_op": op,
+            "new_merkle_root": self.tree_crdt.compute_tree_merkle_root(),
+            "active_ast_nodes": self.tree_crdt.active_nodes_count()
+        });
+        // Just this symbol. Writing the whole in-memory index here would also
+        // write back every other symbol as this process last saw it, discarding
+        // what another agent recorded meanwhile.
+        if let Err(e) = self.ast_index.persist_symbol(&self.index_path(), symbol) {
+            answer["status"] = json!("INDEX_NOT_SAVED");
+            answer["error"] = json!(format!(
+                "the change to {symbol} is in the op log and in this server's memory, and could not be saved to the index, so other servers will not see it: {e}"
+            ));
+        }
+        answer
+    }
+
+    /// Drop what is staged on a symbol once the op log holds a change to it.
+    ///
+    /// That is what other agents replay, so from there on a change cannot be
+    /// rolled back, whether or not the index could be saved after it. Before
+    /// there, nothing happened, and what was staged can be committed again.
+    fn unstage_if_recorded(&self, symbol: &str, answer: &Value) {
+        if answer.get("crdt_op").is_some() {
+            self.staged_mutations.write().unwrap().remove(symbol);
+        }
     }
 
     /// Where every source write and every refusal is recorded, one JSON line
@@ -2112,88 +2169,38 @@ impl AxiomMcpServer {
                     return Ok(self.write_symbol_source(symbol, base, content, node_id, &agent));
                 }
 
+                // One key for the symbol whichever name was sent, or a mutation
+                // under a short name adds a second symbol beside the real one.
+                let symbol = match self.subject(symbol) {
+                    Ok(key) => key,
+                    Err(refused) => return Ok(refused.answer()),
+                };
+
                 if rollback_staged {
-                    let mut staged = self.staged_mutations.write().unwrap();
-                    if let Some(entry) = staged.remove(symbol) {
-                        if let Some(orig_sig) = entry.original_signature
-                            && let Some(existing) = self.ast_index.get_symbol(symbol)
-                        {
-                            self.ast_index.index_node_at(
-                                symbol,
-                                &existing.kind,
-                                &orig_sig,
-                                "",
-                                existing.dependencies,
-                                Some(existing.source_range),
-                            );
-                        }
-                        return Ok(json!({
-                            "status": "ROLLED_BACK",
-                            "symbol_path": symbol,
-                            "message": format!("Staged mutation for '{symbol}' was rolled back")
-                        }));
-                    } else {
+                    let Some(entry) = self.staged_mutations.write().unwrap().remove(&symbol) else {
                         return Ok(json!({
                             "error": format!("No staged mutation found to rollback for '{symbol}'")
                         }));
-                    }
+                    };
+                    self.ast_index.restore_symbol(&symbol, entry.original);
+                    return Ok(json!({
+                        "status": "ROLLED_BACK",
+                        "symbol_path": symbol,
+                        "message": format!("Staged mutation for '{symbol}' was rolled back")
+                    }));
                 }
 
                 if commit_staged {
-                    let staged_entry = {
-                        let mut staged = self.staged_mutations.write().unwrap();
-                        staged.remove(symbol)
-                    };
-                    let entry = match staged_entry {
-                        Some(e) => e,
-                        None => {
-                            return Ok(json!({
-                                "error": format!("No staged mutation found to commit for '{symbol}'")
-                            }));
-                        }
-                    };
-
-                    let (kind, deps, range, sig) =
-                        if let Some(existing) = self.ast_index.get_symbol(symbol) {
-                            (
-                                existing.kind,
-                                existing.dependencies,
-                                Some(existing.source_range),
-                                existing.signature.unwrap_or_default(),
-                            )
-                        } else {
-                            ("function".to_string(), vec![], None, String::new())
-                        };
-
-                    let op = self.tree_crdt.insert_node(
-                        "root",
-                        &entry.node_id,
-                        symbol,
-                        &kind,
-                        &entry.content,
-                    );
-
-                    if let Err(e) = append_crdt_op(&self.op_log_path(), &op) {
+                    let staged = self.staged_mutations.read().unwrap().get(&symbol).cloned();
+                    let Some(entry) = staged else {
                         return Ok(json!({
-                            "error": format!("could not record the mutation: {e}")
+                            "error": format!("No staged mutation found to commit for '{symbol}'")
                         }));
-                    }
-                    self.ast_index
-                        .index_node_at(symbol, &kind, &sig, &entry.content, deps, range);
-                    let root = self.tree_crdt.compute_tree_merkle_root();
-
-                    let index_path = self.index_path();
-                    if let Err(e) = self.ast_index.persist_symbol(&index_path, symbol) {
-                        eprintln!("Warning: Failed to save {}: {}", index_path.display(), e);
-                    }
-
-                    return Ok(json!({
-                        "status": "COMMITTED",
-                        "symbol_path": symbol,
-                        "crdt_op": op,
-                        "new_merkle_root": root,
-                        "active_ast_nodes": self.tree_crdt.active_nodes_count()
-                    }));
+                    };
+                    let answer =
+                        self.record_mutation(&symbol, &entry.node_id, &entry.content, "COMMITTED");
+                    self.unstage_if_recorded(&symbol, &answer);
+                    return Ok(answer);
                 }
 
                 let content = match args.get("content").and_then(|v| v.as_str()) {
@@ -2207,93 +2214,42 @@ impl AxiomMcpServer {
                 let node_id = args
                     .get("node_id")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("staged_node");
+                    .unwrap_or(&symbol);
 
                 if speculative {
-                    let original_sig = self.ast_index.get_symbol(symbol).and_then(|s| s.signature);
-                    let (kind, deps, range, sig) =
-                        if let Some(existing) = self.ast_index.get_symbol(symbol) {
-                            (
-                                existing.kind,
-                                existing.dependencies,
-                                Some(existing.source_range),
-                                existing.signature.unwrap_or_default(),
-                            )
-                        } else {
-                            ("function".to_string(), vec![], None, String::new())
-                        };
-                    self.ast_index
-                        .index_node_at(symbol, &kind, &sig, content, deps, range);
-
-                    let staged_mutation = StagedMutation {
-                        node_id: node_id.to_string(),
-                        symbol_path: symbol.to_string(),
-                        content: content.to_string(),
-                        original_signature: original_sig,
-                        timestamp: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs(),
+                    let mut staged = self.staged_mutations.write().unwrap();
+                    // Staging twice is still one thing to undo.
+                    let original = match staged.remove(&symbol) {
+                        Some(earlier) => earlier.original,
+                        None => self.ast_index.get_symbol(&symbol),
                     };
-                    self.staged_mutations
-                        .write()
-                        .unwrap()
-                        .insert(symbol.to_string(), staged_mutation);
-
+                    self.ast_index.set_content(&symbol, content);
+                    staged.insert(
+                        symbol.clone(),
+                        StagedMutation {
+                            node_id: node_id.to_string(),
+                            symbol_path: symbol.clone(),
+                            content: content.to_string(),
+                            original,
+                            timestamp: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs(),
+                        },
+                    );
                     return Ok(json!({
                         "status": "STAGED",
                         "symbol_path": symbol,
                         "node_id": node_id,
                         "speculative": true,
-                        "staged_count": self.staged_mutations.read().unwrap().len(),
+                        "staged_count": staged.len(),
                         "note": "Mutation staged in-memory. Call axiom_apply_mutation with commit_staged: true to persist or rollback_staged: true to discard."
                     }));
                 }
 
-                // Clear any existing staged mutation for this symbol
-                self.staged_mutations.write().unwrap().remove(symbol);
-
-                let (kind, deps, range, sig) =
-                    if let Some(existing) = self.ast_index.get_symbol(symbol) {
-                        (
-                            existing.kind,
-                            existing.dependencies,
-                            Some(existing.source_range),
-                            existing.signature.unwrap_or_default(),
-                        )
-                    } else {
-                        ("function".to_string(), vec![], None, String::new())
-                    };
-
-                let op = self
-                    .tree_crdt
-                    .insert_node("root", node_id, symbol, &kind, content);
-
-                // Record it where the next agent will see it.
-                if let Err(e) = append_crdt_op(&self.op_log_path(), &op) {
-                    return Ok(json!({
-                        "error": format!("could not record the mutation: {e}")
-                    }));
-                }
-                self.ast_index
-                    .index_node_at(symbol, &kind, &sig, content, deps, range);
-                let root = self.tree_crdt.compute_tree_merkle_root();
-
-                // Save updated index to disk
-                // Persist just this symbol. Writing the whole in-memory index
-                // here would also write back every other symbol as this process
-                // last saw it, discarding what another agent recorded meanwhile.
-                let index_path = self.index_path();
-                if let Err(e) = self.ast_index.persist_symbol(&index_path, symbol) {
-                    eprintln!("Warning: Failed to save {}: {}", index_path.display(), e);
-                }
-
-                Ok(json!({
-                    "status": "APPLIED",
-                    "crdt_op": op,
-                    "new_merkle_root": root,
-                    "active_ast_nodes": self.tree_crdt.active_nodes_count()
-                }))
+                let answer = self.record_mutation(&symbol, node_id, content, "APPLIED");
+                self.unstage_if_recorded(&symbol, &answer);
+                Ok(answer)
             }
 
             "axiom_record_verification" => {

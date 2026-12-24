@@ -636,6 +636,52 @@ impl AstIndex {
         raw[from..to.min(raw.len())].join("\n")
     }
 
+    /// What identifies a symbol's content: its declaration, its body and what it
+    /// depends on.
+    fn node_hash(declaration: &str, body: &str, deps: &[String]) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(declaration.as_bytes());
+        // The body, not only the declaration. Hashing the declaration alone
+        // meant editing what a multi-line function does left its hash where it
+        // was, so `closure_hash`, which is a digest over these, did not move
+        // either: a verdict cache would have reported a pass for code that
+        // changed, past every guard, because the closure still looked complete.
+        //
+        // The separator keeps a declaration and a body from running together
+        // into the same bytes as a different split of the same text.
+        hasher.update(b"\0body\0");
+        hasher.update(body.trim().as_bytes());
+        for dep in deps {
+            hasher.update(dep.as_bytes());
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
+    /// Give a symbol new content, and leave where it is declared, its kind and
+    /// what it depends on as they were. One the index does not hold is added.
+    ///
+    /// Passing a node's own `source_range` back through `index_node_at` moved it
+    /// down a line each time, since that takes the lines counted from zero.
+    pub fn set_content(&self, symbol: &str, content: &str) -> AstNode {
+        let Some(mut node) = self.nodes.read().unwrap().get(symbol).cloned() else {
+            return self.index_node_at(symbol, "function", "", content, Vec::new(), None);
+        };
+        let declaration = node.signature.as_deref().unwrap_or_default();
+        node.hash = Self::node_hash(declaration, content, &node.dependencies);
+        node.id = format!("node_{}", &node.hash[..12]);
+        self.restore_symbol(symbol, Some(node.clone()));
+        node
+    }
+
+    /// Put a symbol back to the node it was, or remove it when there was none.
+    pub fn restore_symbol(&self, symbol: &str, node: Option<AstNode>) {
+        let mut nodes = self.nodes.write().unwrap();
+        match node {
+            Some(node) => nodes.insert(symbol.to_string(), node),
+            None => nodes.remove(symbol),
+        };
+    }
+
     pub fn index_node_at(
         &self,
         symbol: &str,
@@ -655,22 +701,7 @@ impl AstIndex {
             }
         }
         let normalized = content.trim();
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(normalized.as_bytes());
-        // The body, not only the declaration. Hashing the declaration alone
-        // meant editing what a multi-line function does left its hash where it
-        // was, so `closure_hash`, which is a digest over these, did not move
-        // either: a verdict cache would have reported a pass for code that
-        // changed, past every guard, because the closure still looked complete.
-        //
-        // The separator keeps a declaration and a body from running together
-        // into the same bytes as a different split of the same text.
-        hasher.update(b"\0body\0");
-        hasher.update(body.trim().as_bytes());
-        for dep in &deps {
-            hasher.update(dep.as_bytes());
-        }
-        let hash = hasher.finalize().to_hex().to_string();
+        let hash = Self::node_hash(normalized, body, &deps);
 
         let node = AstNode {
             id: format!("node_{}", &hash[..12]),

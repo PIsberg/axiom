@@ -82,6 +82,16 @@ which is exactly when telling a real index from an empty one matters, but do not
 hit. To check the index directly, run `axiom scan` and read the symbol count it prints, or look
 for `.axiom/index.json` above the working directory.
 
+## An index-only mutation is one path, and it is exact
+
+`record_mutation` serves both a plain mutation and `commit_staged`: replay the op log, append, change
+the node, save the one symbol, and answer `INDEX_NOT_SAVED` with an `error` when the last step fails.
+The two used to be copies that printed that failure to stderr and answered `APPLIED`. The symbol goes
+through `subject` first, because a short name used to add a second symbol beside the real one.
+`StagedMutation` keeps the whole node, since restoring a signature through `index_node_at` gave the
+symbol a hash it never had, and `AstIndex::set_content` changes content without passing a one-based
+`source_range` back as a zero-based one. `tests/mutations_are_exact.rs` pins each.
+
 ## A source write merges or refuses; it never writes what it was sent
 
 `axiom_apply_mutation` changed only the index and the op log until `write_source`, so two agents
