@@ -353,17 +353,16 @@ fn test_timeout() -> std::time::Duration {
 }
 
 pub fn configured_signing_key() -> Option<String> {
-    if let Ok(key) = std::env::var("AXIOM_SIGNING_KEY") {
-        if !key.trim().is_empty() {
-            return Some(key.trim().to_string());
-        }
+    if let Ok(key) = std::env::var("AXIOM_SIGNING_KEY")
+        && !key.trim().is_empty()
+    {
+        return Some(key.trim().to_string());
     }
-    if let Ok(path) = std::env::var("AXIOM_SIGNING_KEY_FILE") {
-        if let Ok(contents) = std::fs::read_to_string(&path) {
-            if !contents.trim().is_empty() {
-                return Some(contents.trim().to_string());
-            }
-        }
+    if let Ok(path) = std::env::var("AXIOM_SIGNING_KEY_FILE")
+        && let Ok(contents) = std::fs::read_to_string(&path)
+        && !contents.trim().is_empty()
+    {
+        return Some(contents.trim().to_string());
     }
     None
 }
@@ -883,23 +882,23 @@ impl AxiomMcpServer {
             _ => (symbol, None),
         };
         if let Some(node) = self.ast_index.get_symbol(sym) {
-            if let Some(exp) = exp_hash {
-                if node.hash != exp {
-                    return None;
-                }
+            if let Some(exp) = exp_hash
+                && node.hash != exp
+            {
+                return None;
             }
             return Some(node.symbol_path);
         }
         let candidates = self.ast_index.candidates_for(sym);
-        if candidates.len() == 1 {
-            if let Some(node) = self.ast_index.get_symbol(&candidates[0]) {
-                if let Some(exp) = exp_hash {
-                    if node.hash != exp {
-                        return None;
-                    }
-                }
-                return Some(candidates[0].clone());
+        if candidates.len() == 1
+            && let Some(node) = self.ast_index.get_symbol(&candidates[0])
+        {
+            if let Some(exp) = exp_hash
+                && node.hash != exp
+            {
+                return None;
             }
+            return Some(candidates[0].clone());
         }
         None
     }
@@ -1436,13 +1435,13 @@ impl AxiomMcpServer {
             };
 
             if let Some(node) = node_opt {
-                if let Some(exp) = expected_hash {
-                    if node.hash != exp {
-                        return Err(format!(
-                            "CAS reference hash mismatch (stale pointer) for '{symbol}': expected {exp}, current is {}",
-                            node.hash
-                        ));
-                    }
+                if let Some(exp) = expected_hash
+                    && node.hash != exp
+                {
+                    return Err(format!(
+                        "CAS reference hash mismatch (stale pointer) for '{symbol}': expected {exp}, current is {}",
+                        node.hash
+                    ));
                 }
                 return Ok(json!(node));
             }
@@ -1520,13 +1519,13 @@ impl AxiomMcpServer {
                 }
             };
 
-            if let Some(exp) = expected_hash {
-                if node.hash != exp {
-                    return Err(format!(
-                        "CAS reference hash mismatch (stale pointer) for '{symbol}': expected {exp}, current is {}",
-                        node.hash
-                    ));
-                }
+            if let Some(exp) = expected_hash
+                && node.hash != exp
+            {
+                return Err(format!(
+                    "CAS reference hash mismatch (stale pointer) for '{symbol}': expected {exp}, current is {}",
+                    node.hash
+                ));
             }
 
             if let Some(slice) = self.ast_index.get_symbol_slice(&resolved_sym, budget) {
@@ -1826,15 +1825,15 @@ impl AxiomMcpServer {
                 };
 
                 if let Some(node) = resolved_node {
-                    if let Some(exp) = expected_hash {
-                        if node.hash != exp {
-                            return Ok(json!({
-                                "error": format!("CAS reference hash mismatch (stale pointer) for '{symbol}'"),
-                                "symbol": symbol,
-                                "expected_hash": exp,
-                                "current_hash": node.hash
-                            }));
-                        }
+                    if let Some(exp) = expected_hash
+                        && node.hash != exp
+                    {
+                        return Ok(json!({
+                            "error": format!("CAS reference hash mismatch (stale pointer) for '{symbol}'"),
+                            "symbol": symbol,
+                            "expected_hash": exp,
+                            "current_hash": node.hash
+                        }));
                     }
 
                     let canonical = node.symbol_path.clone();
@@ -2058,12 +2057,12 @@ impl AxiomMcpServer {
                 // Sign when a key is configured. An unsigned record is still
                 // worth writing; it just cannot say who issued it.
                 let mut attestation = attestation;
-                if let Some(key) = configured_signing_key() {
-                    if let Err(e) = attestation.sign_with(symbol, prompt, &key) {
-                        return Ok(json!({
-                            "error": format!("could not sign the record: {e}")
-                        }));
-                    }
+                if let Some(key) = configured_signing_key()
+                    && let Err(e) = attestation.sign_with(symbol, prompt, &key)
+                {
+                    return Ok(json!({
+                        "error": format!("could not sign the record: {e}")
+                    }));
                 }
 
                 // Persist it, or verification later has nothing to look up. An
@@ -2157,17 +2156,17 @@ impl AxiomMcpServer {
                 if rollback_staged {
                     let mut staged = self.staged_mutations.write().unwrap();
                     if let Some(entry) = staged.remove(symbol) {
-                        if let Some(orig_sig) = entry.original_signature {
-                            if let Some(existing) = self.ast_index.get_symbol(symbol) {
-                                self.ast_index.index_node_at(
-                                    symbol,
-                                    &existing.kind,
-                                    &orig_sig,
-                                    "",
-                                    existing.dependencies,
-                                    Some(existing.source_range),
-                                );
-                            }
+                        if let Some(orig_sig) = entry.original_signature
+                            && let Some(existing) = self.ast_index.get_symbol(symbol)
+                        {
+                            self.ast_index.index_node_at(
+                                symbol,
+                                &existing.kind,
+                                &orig_sig,
+                                "",
+                                existing.dependencies,
+                                Some(existing.source_range),
+                            );
                         }
                         return Ok(json!({
                             "status": "ROLLED_BACK",

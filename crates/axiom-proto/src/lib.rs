@@ -863,14 +863,14 @@ pub fn verify_chain(records: &[ProvenanceAttestation]) -> Result<(), String> {
         }
     }
 
-    if let Some(first) = records.first() {
-        if !first.previous_seal.is_empty() {
-            return Err(format!(
-                "chain starts mid-way: the first record names predecessor {}, which is not in the ledger. \
+    if let Some(first) = records.first()
+        && !first.previous_seal.is_empty()
+    {
+        return Err(format!(
+            "chain starts mid-way: the first record names predecessor {}, which is not in the ledger. \
                  Records before it have been removed.",
-                first.previous_seal
-            ));
-        }
+            first.previous_seal
+        ));
     }
 
     Ok(())

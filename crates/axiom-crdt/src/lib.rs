@@ -380,10 +380,10 @@ impl TreeCrdt {
                             if let Some(old_p) = nodes.get_mut(&old_parent) {
                                 old_p.children.retain(|c| c != &node_id);
                             }
-                            if let Some(p) = nodes.get_mut(&parent_id) {
-                                if !p.children.contains(&node_id) {
-                                    p.children.push(node_id);
-                                }
+                            if let Some(p) = nodes.get_mut(&parent_id)
+                                && !p.children.contains(&node_id)
+                            {
+                                p.children.push(node_id);
                             }
                         }
                     }
@@ -408,10 +408,10 @@ impl TreeCrdt {
                             children,
                         },
                     );
-                    if let Some(p) = nodes.get_mut(&parent_id) {
-                        if !p.children.contains(&node_id) {
-                            p.children.push(node_id);
-                        }
+                    if let Some(p) = nodes.get_mut(&parent_id)
+                        && !p.children.contains(&node_id)
+                    {
+                        p.children.push(node_id);
                     }
                 }
             }
@@ -434,11 +434,11 @@ impl TreeCrdt {
             TreeOp::Delete {
                 node_id, timestamp, ..
             } => {
-                if let Some(node) = nodes.get_mut(&node_id) {
-                    if timestamp > node.last_updated {
-                        node.deleted = true;
-                        node.last_updated = timestamp;
-                    }
+                if let Some(node) = nodes.get_mut(&node_id)
+                    && timestamp > node.last_updated
+                {
+                    node.deleted = true;
+                    node.last_updated = timestamp;
                 }
             }
         }

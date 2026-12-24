@@ -1336,21 +1336,21 @@ impl AstIndex {
         let survey_depth = max_depth.max(Self::SURVEY_DEPTH);
 
         while let Some((curr, depth, path)) = queue.pop_front() {
-            if let Some(node) = nodes.get(&curr) {
-                if node.kind == "test" {
-                    let d = depth.max(1);
-                    if tests_recorded.insert(curr.clone()) {
-                        tests_by_depth.entry(d).or_default().push(curr.clone());
-                        causal_paths
-                            .entry(curr.clone())
-                            .or_insert_with(|| path.clone());
-                    }
-                    if d <= max_depth && impacted_set.insert(curr.clone()) {
-                        impacted_tests.push(curr.clone());
-                        causal_paths
-                            .entry(curr.clone())
-                            .or_insert_with(|| path.clone());
-                    }
+            if let Some(node) = nodes.get(&curr)
+                && node.kind == "test"
+            {
+                let d = depth.max(1);
+                if tests_recorded.insert(curr.clone()) {
+                    tests_by_depth.entry(d).or_default().push(curr.clone());
+                    causal_paths
+                        .entry(curr.clone())
+                        .or_insert_with(|| path.clone());
+                }
+                if d <= max_depth && impacted_set.insert(curr.clone()) {
+                    impacted_tests.push(curr.clone());
+                    causal_paths
+                        .entry(curr.clone())
+                        .or_insert_with(|| path.clone());
                 }
             }
 
@@ -1423,19 +1423,20 @@ impl AstIndex {
             let file_syms = self.file_to_symbols.read().unwrap();
             for (file_path, calls) in file_calls.iter() {
                 for acc in &accessor_names {
-                    if calls.iter().any(|c| c == acc) {
-                        if let Some(syms) = file_syms.get(file_path) {
-                            for sym in syms {
-                                if let Some(node) = nodes.get(sym) {
-                                    if node.kind == "test" && impacted_set.insert(sym.clone()) {
-                                        impacted_tests.push(sym.clone());
-                                        causal_paths.entry(sym.clone()).or_insert_with(|| {
-                                            vec![canonical_symbol.clone(), sym.clone()]
-                                        });
-                                        if tests_recorded.insert(sym.clone()) {
-                                            tests_by_depth.entry(1).or_default().push(sym.clone());
-                                        }
-                                    }
+                    if calls.iter().any(|c| c == acc)
+                        && let Some(syms) = file_syms.get(file_path)
+                    {
+                        for sym in syms {
+                            if let Some(node) = nodes.get(sym)
+                                && node.kind == "test"
+                                && impacted_set.insert(sym.clone())
+                            {
+                                impacted_tests.push(sym.clone());
+                                causal_paths
+                                    .entry(sym.clone())
+                                    .or_insert_with(|| vec![canonical_symbol.clone(), sym.clone()]);
+                                if tests_recorded.insert(sym.clone()) {
+                                    tests_by_depth.entry(1).or_default().push(sym.clone());
                                 }
                             }
                         }
@@ -2034,28 +2035,26 @@ impl AstIndex {
                 if !dir_name.starts_with('.') && !Self::SKIP_DIRS.contains(&dir_name) {
                     self.walk_dir(&path, root, files, visited)?;
                 }
-            } else if path.is_file() {
-                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                    if Self::SOURCE_EXTS.contains(&ext) {
-                        if let Ok(content) = std::fs::read_to_string(&path) {
-                            let rel = Self::key_under_root(root, &path);
-                            visited.insert(rel.clone());
+            } else if path.is_file()
+                && let Some(ext) = path.extension().and_then(|e| e.to_str())
+                && Self::SOURCE_EXTS.contains(&ext)
+                && let Ok(content) = std::fs::read_to_string(&path)
+            {
+                let rel = Self::key_under_root(root, &path);
+                visited.insert(rel.clone());
 
-                            // Drop what this file contributed last time before
-                            // re-reading it, so a renamed or removed symbol does
-                            // not survive alongside its replacement.
-                            self.forget_file(&rel);
+                // Drop what this file contributed last time before
+                // re-reading it, so a renamed or removed symbol does
+                // not survive alongside its replacement.
+                self.forget_file(&rel);
 
-                            // Index into Zoekt Trigram store
-                            self.zoekt_index
-                                .write()
-                                .unwrap()
-                                .add_document(&rel, &content);
+                // Index into Zoekt Trigram store
+                self.zoekt_index
+                    .write()
+                    .unwrap()
+                    .add_document(&rel, &content);
 
-                            files.push((rel, ext.to_string(), content));
-                        }
-                    }
-                }
+                files.push((rel, ext.to_string(), content));
             }
         }
 
@@ -2524,20 +2523,20 @@ impl AstIndex {
                 || trimmed.starts_with("@Resource ")
                 || trimmed.starts_with("@Resource(");
 
-            if is_di_annotation || pending_di_annotation {
-                if let Some((class_name, _, _)) = class_stack.last() {
-                    let full_class = if package.is_empty() {
-                        class_name.to_string()
-                    } else {
-                        format!("{}.{}", package, class_name)
-                    };
-                    if let Some(injected_type) = Self::extract_di_field_type(trimmed) {
-                        self.register_di_binding(&full_class, &injected_type);
-                        self.register_di_binding(class_name, &injected_type);
-                        pending_di_annotation = false;
-                    } else if is_di_annotation {
-                        pending_di_annotation = true;
-                    }
+            if (is_di_annotation || pending_di_annotation)
+                && let Some((class_name, _, _)) = class_stack.last()
+            {
+                let full_class = if package.is_empty() {
+                    class_name.to_string()
+                } else {
+                    format!("{}.{}", package, class_name)
+                };
+                if let Some(injected_type) = Self::extract_di_field_type(trimmed) {
+                    self.register_di_binding(&full_class, &injected_type);
+                    self.register_di_binding(class_name, &injected_type);
+                    pending_di_annotation = false;
+                } else if is_di_annotation {
+                    pending_di_annotation = true;
                 }
             }
 
@@ -2566,115 +2565,115 @@ impl AstIndex {
                         .any(|k| trimmed.starts_with(&format!("{k} "))))
             {
                 let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-                if let Some(pos) = tokens.iter().position(|t| type_keywords.contains(t)) {
-                    if pos + 1 < tokens.len() {
-                        let raw_name = tokens[pos + 1]
-                            .split('<')
-                            .next()
-                            .unwrap_or("")
-                            .split('(')
-                            .next()
-                            .unwrap_or("")
-                            .replace('{', "");
-                        let class_name = raw_name.trim();
-                        if Self::is_valid_identifier(class_name) {
-                            let open_c = trimmed.chars().filter(|&c| c == '{').count();
-                            let decl_depth = current_brace_depth + open_c.max(1);
-                            let mut is_managed = false;
-                            let mut p_idx = i;
-                            while p_idx > 0 {
-                                p_idx -= 1;
-                                let p = lines[p_idx].trim();
-                                if p.starts_with('@') {
-                                    if p.starts_with("@Component")
-                                        || p.starts_with("@Service")
-                                        || p.starts_with("@Repository")
-                                        || p.starts_with("@Controller")
-                                        || p.starts_with("@RestController")
-                                        || p.starts_with("@Configuration")
-                                        || p.starts_with("@Bean")
-                                    {
-                                        is_managed = true;
-                                        break;
-                                    }
-                                } else if !p.is_empty() {
+                if let Some(pos) = tokens.iter().position(|t| type_keywords.contains(t))
+                    && pos + 1 < tokens.len()
+                {
+                    let raw_name = tokens[pos + 1]
+                        .split('<')
+                        .next()
+                        .unwrap_or("")
+                        .split('(')
+                        .next()
+                        .unwrap_or("")
+                        .replace('{', "");
+                    let class_name = raw_name.trim();
+                    if Self::is_valid_identifier(class_name) {
+                        let open_c = trimmed.chars().filter(|&c| c == '{').count();
+                        let decl_depth = current_brace_depth + open_c.max(1);
+                        let mut is_managed = false;
+                        let mut p_idx = i;
+                        while p_idx > 0 {
+                            p_idx -= 1;
+                            let p = lines[p_idx].trim();
+                            if p.starts_with('@') {
+                                if p.starts_with("@Component")
+                                    || p.starts_with("@Service")
+                                    || p.starts_with("@Repository")
+                                    || p.starts_with("@Controller")
+                                    || p.starts_with("@RestController")
+                                    || p.starts_with("@Configuration")
+                                    || p.starts_with("@Bean")
+                                {
+                                    is_managed = true;
                                     break;
                                 }
+                            } else if !p.is_empty() {
+                                break;
                             }
-                            class_stack.push((class_name.to_string(), decl_depth, is_managed));
-
-                            let full_symbol = if package.is_empty() {
-                                class_name.to_string()
-                            } else {
-                                format!("{}.{}", package, class_name)
-                            };
-
-                            let kind = if is_test_file
-                                && (class_name.ends_with("Test")
-                                    || class_name.ends_with("Tests")
-                                    || class_name.ends_with("TestCase"))
-                            {
-                                "test"
-                            } else {
-                                "class"
-                            };
-
-                            let mut node_deps = imports.clone();
-                            for ref_t in &referenced_types {
-                                if !node_deps.contains(ref_t)
-                                    && ref_t != &full_symbol
-                                    && ref_t != class_name
-                                {
-                                    node_deps.push(ref_t.clone());
-                                }
-                            }
-
-                            // Extract OOP inheritance & interface implementations
-                            let mut in_ext_or_impl = false;
-                            for &token in &tokens[pos + 2..] {
-                                let clean = token.trim_matches(|c: char| {
-                                    c == '{' || c == ',' || c == ';' || c == '(' || c == ')'
-                                });
-                                let base = clean.split('<').next().unwrap_or(clean).trim();
-                                let base_ident = base.split('.').next_back().unwrap_or(base).trim();
-                                if token == "extends"
-                                    || token == "implements"
-                                    || token == "with"
-                                    || token == ":"
-                                {
-                                    in_ext_or_impl = true;
-                                } else if in_ext_or_impl && Self::is_valid_identifier(base_ident) {
-                                    self.register_inheritance(&full_symbol, base);
-                                    self.register_inheritance(&full_symbol, base_ident);
-                                    self.register_inheritance(class_name, base);
-                                    self.register_inheritance(class_name, base_ident);
-                                    if !node_deps.contains(&base.to_string()) {
-                                        node_deps.push(base.to_string());
-                                    }
-                                    if base_ident != base
-                                        && !node_deps.contains(&base_ident.to_string())
-                                    {
-                                        node_deps.push(base_ident.to_string());
-                                    }
-                                }
-                            }
-
-                            self.index_node_at(
-                                &full_symbol,
-                                kind,
-                                trimmed,
-                                &Self::body_of(&lines, &structure, i),
-                                node_deps,
-                                Some((i, i)),
-                            );
-                            self.file_to_symbols
-                                .write()
-                                .unwrap()
-                                .entry(file_path.to_string())
-                                .or_default()
-                                .push(full_symbol.clone());
-                            *nodes_count += 1;
                         }
+                        class_stack.push((class_name.to_string(), decl_depth, is_managed));
+
+                        let full_symbol = if package.is_empty() {
+                            class_name.to_string()
+                        } else {
+                            format!("{}.{}", package, class_name)
+                        };
+
+                        let kind = if is_test_file
+                            && (class_name.ends_with("Test")
+                                || class_name.ends_with("Tests")
+                                || class_name.ends_with("TestCase"))
+                        {
+                            "test"
+                        } else {
+                            "class"
+                        };
+
+                        let mut node_deps = imports.clone();
+                        for ref_t in &referenced_types {
+                            if !node_deps.contains(ref_t)
+                                && ref_t != &full_symbol
+                                && ref_t != class_name
+                            {
+                                node_deps.push(ref_t.clone());
+                            }
+                        }
+
+                        // Extract OOP inheritance & interface implementations
+                        let mut in_ext_or_impl = false;
+                        for &token in &tokens[pos + 2..] {
+                            let clean = token.trim_matches(|c: char| {
+                                c == '{' || c == ',' || c == ';' || c == '(' || c == ')'
+                            });
+                            let base = clean.split('<').next().unwrap_or(clean).trim();
+                            let base_ident = base.split('.').next_back().unwrap_or(base).trim();
+                            if token == "extends"
+                                || token == "implements"
+                                || token == "with"
+                                || token == ":"
+                            {
+                                in_ext_or_impl = true;
+                            } else if in_ext_or_impl && Self::is_valid_identifier(base_ident) {
+                                self.register_inheritance(&full_symbol, base);
+                                self.register_inheritance(&full_symbol, base_ident);
+                                self.register_inheritance(class_name, base);
+                                self.register_inheritance(class_name, base_ident);
+                                if !node_deps.contains(&base.to_string()) {
+                                    node_deps.push(base.to_string());
+                                }
+                                if base_ident != base
+                                    && !node_deps.contains(&base_ident.to_string())
+                                {
+                                    node_deps.push(base_ident.to_string());
+                                }
+                            }
+                        }
+
+                        self.index_node_at(
+                            &full_symbol,
+                            kind,
+                            trimmed,
+                            &Self::body_of(&lines, &structure, i),
+                            node_deps,
+                            Some((i, i)),
+                        );
+                        self.file_to_symbols
+                            .write()
+                            .unwrap()
+                            .entry(file_path.to_string())
+                            .or_default()
+                            .push(full_symbol.clone());
+                        *nodes_count += 1;
                     }
                 }
             } else if ((scala_or_kotlin && Self::declares_fun_or_def(trimmed))
@@ -2823,23 +2822,21 @@ impl AstIndex {
                     }
 
                     let is_constructor = method_name == enclosing_class;
-                    if full_sig.contains("@Autowired")
+                    if (full_sig.contains("@Autowired")
                         || full_sig.contains("@Inject")
-                        || (is_constructor && is_managed_component)
-                    {
-                        if let Some(params_part) =
+                        || (is_constructor && is_managed_component))
+                        && let Some(params_part) =
                             full_sig.split('(').nth(1).and_then(|s| s.split(')').next())
-                        {
-                            for param in params_part.split(',') {
-                                if let Some(injected) = Self::extract_di_field_type(param) {
-                                    let full_class = if !package.is_empty() {
-                                        format!("{}.{}", package, enclosing_class)
-                                    } else {
-                                        enclosing_class.to_string()
-                                    };
-                                    self.register_di_binding(&full_class, &injected);
-                                    self.register_di_binding(enclosing_class, &injected);
-                                }
+                    {
+                        for param in params_part.split(',') {
+                            if let Some(injected) = Self::extract_di_field_type(param) {
+                                let full_class = if !package.is_empty() {
+                                    format!("{}.{}", package, enclosing_class)
+                                } else {
+                                    enclosing_class.to_string()
+                                };
+                                self.register_di_binding(&full_class, &injected);
+                                self.register_di_binding(enclosing_class, &injected);
                             }
                         }
                     }
@@ -3269,22 +3266,22 @@ impl AstIndex {
                 if Self::is_valid_identifier(&name) {
                     current_class = name.clone();
                     let symbol = format!("{}::{}", file_path, name);
-                    if trimmed.contains('(') && trimmed.contains(')') {
-                        if let Some(bases_str) =
+                    if trimmed.contains('(')
+                        && trimmed.contains(')')
+                        && let Some(bases_str) =
                             trimmed.split('(').nth(1).and_then(|s| s.split(')').next())
-                        {
-                            for base in bases_str.split(',') {
-                                let base_clean = base.trim();
-                                let base_raw =
-                                    base_clean.split('[').next().unwrap_or(base_clean).trim();
-                                let base_name =
-                                    base_raw.split('.').next_back().unwrap_or(base_raw).trim();
-                                if Self::is_valid_identifier(base_name) {
-                                    self.register_inheritance(&symbol, base_name);
-                                    self.register_inheritance(&symbol, base_raw);
-                                    self.register_inheritance(&name, base_name);
-                                    self.register_inheritance(&name, base_raw);
-                                }
+                    {
+                        for base in bases_str.split(',') {
+                            let base_clean = base.trim();
+                            let base_raw =
+                                base_clean.split('[').next().unwrap_or(base_clean).trim();
+                            let base_name =
+                                base_raw.split('.').next_back().unwrap_or(base_raw).trim();
+                            if Self::is_valid_identifier(base_name) {
+                                self.register_inheritance(&symbol, base_name);
+                                self.register_inheritance(&symbol, base_raw);
+                                self.register_inheritance(&name, base_name);
+                                self.register_inheritance(&name, base_raw);
                             }
                         }
                     }
@@ -3728,15 +3725,15 @@ impl AstIndex {
                 continue;
             }
 
-            if let Some(s0) = start.take() {
-                if c == '(' {
-                    let name = &clean_code[s0..i];
-                    if !name.is_empty()
-                        && !name.chars().next().unwrap().is_ascii_digit()
-                        && !names.iter().any(|n| n == name)
-                    {
-                        names.push(name.to_string());
-                    }
+            if let Some(s0) = start.take()
+                && c == '('
+            {
+                let name = &clean_code[s0..i];
+                if !name.is_empty()
+                    && !name.chars().next().unwrap().is_ascii_digit()
+                    && !names.iter().any(|n| n == name)
+                {
+                    names.push(name.to_string());
                 }
             }
         }
@@ -3839,48 +3836,47 @@ impl AstIndex {
                             format!("{}::{}::{}", file_path, prefix, name)
                         };
 
-                        if after_kw.contains(':') {
-                            if let Some(bases_part) = after_kw.split(':').nth(1) {
-                                let bases_clean = bases_part
-                                    .split('{')
-                                    .next()
-                                    .unwrap_or(bases_part)
-                                    .split(';')
-                                    .next()
-                                    .unwrap_or(bases_part);
-                                for base_entry in bases_clean.split(',') {
-                                    let base_words: Vec<&str> =
-                                        base_entry.split_whitespace().collect();
-                                    for w in base_words {
-                                        let clean_w = w.trim_matches(|c: char| {
-                                            c == '{'
-                                                || c == ';'
-                                                || c == ','
-                                                || c == '<'
-                                                || c == '>'
-                                                || c == '('
-                                                || c == ')'
-                                        });
-                                        let base_ident = clean_w
-                                            .split('<')
-                                            .next()
-                                            .unwrap_or(clean_w)
-                                            .split('.')
-                                            .next_back()
-                                            .unwrap_or(clean_w)
-                                            .trim();
-                                        if clean_w != "public"
-                                            && clean_w != "protected"
-                                            && clean_w != "private"
-                                            && clean_w != "virtual"
-                                            && clean_w != "internal"
-                                            && Self::is_valid_identifier(base_ident)
-                                        {
-                                            self.register_inheritance(&symbol, clean_w);
-                                            self.register_inheritance(&symbol, base_ident);
-                                            self.register_inheritance(&name, clean_w);
-                                            self.register_inheritance(&name, base_ident);
-                                        }
+                        if after_kw.contains(':')
+                            && let Some(bases_part) = after_kw.split(':').nth(1)
+                        {
+                            let bases_clean = bases_part
+                                .split('{')
+                                .next()
+                                .unwrap_or(bases_part)
+                                .split(';')
+                                .next()
+                                .unwrap_or(bases_part);
+                            for base_entry in bases_clean.split(',') {
+                                let base_words: Vec<&str> = base_entry.split_whitespace().collect();
+                                for w in base_words {
+                                    let clean_w = w.trim_matches(|c: char| {
+                                        c == '{'
+                                            || c == ';'
+                                            || c == ','
+                                            || c == '<'
+                                            || c == '>'
+                                            || c == '('
+                                            || c == ')'
+                                    });
+                                    let base_ident = clean_w
+                                        .split('<')
+                                        .next()
+                                        .unwrap_or(clean_w)
+                                        .split('.')
+                                        .next_back()
+                                        .unwrap_or(clean_w)
+                                        .trim();
+                                    if clean_w != "public"
+                                        && clean_w != "protected"
+                                        && clean_w != "private"
+                                        && clean_w != "virtual"
+                                        && clean_w != "internal"
+                                        && Self::is_valid_identifier(base_ident)
+                                    {
+                                        self.register_inheritance(&symbol, clean_w);
+                                        self.register_inheritance(&symbol, base_ident);
+                                        self.register_inheritance(&name, clean_w);
+                                        self.register_inheritance(&name, base_ident);
                                     }
                                 }
                             }
@@ -4709,10 +4705,11 @@ impl AstIndex {
             //
             // Only the immediate owner is added here; a nested type reaches its
             // own owner when it comes off the queue.
-            if let Some((owner, _)) = current.rsplit_once("::") {
-                if nodes.contains_key(owner) && reachable.insert(owner.to_string()) {
-                    queue.push_back((owner.to_string(), depth + 1));
-                }
+            if let Some((owner, _)) = current.rsplit_once("::")
+                && nodes.contains_key(owner)
+                && reachable.insert(owner.to_string())
+            {
+                queue.push_back((owner.to_string(), depth + 1));
             }
 
             for dependency in &node.dependencies {
@@ -4802,15 +4799,15 @@ impl AstIndex {
         // it for any dotted or colonned name would let `anyhow::Result` match a
         // local `Result` and stop being covered by the environment, which is the
         // same unsoundness pointing the other way.
-        if matches.is_empty() {
-            if let Some(rest) = Self::strip_in_crate_prefix(name) {
-                let tail = rest.rsplit("::").next().unwrap_or(rest);
-                matches = nodes
-                    .keys()
-                    .filter(|k| Self::is_suffix_match(k, rest) || Self::is_suffix_match(k, tail))
-                    .cloned()
-                    .collect();
-            }
+        if matches.is_empty()
+            && let Some(rest) = Self::strip_in_crate_prefix(name)
+        {
+            let tail = rest.rsplit("::").next().unwrap_or(rest);
+            matches = nodes
+                .keys()
+                .filter(|k| Self::is_suffix_match(k, rest) || Self::is_suffix_match(k, tail))
+                .cloned()
+                .collect();
         }
 
         match matches.len() {

@@ -46,14 +46,14 @@ impl Restore {
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        if !self.done {
-            if let Err(e) = std::fs::write(&self.path, &self.original) {
-                eprintln!(
-                    "FAILED TO RESTORE {}: {e}\nThe file still holds a mutation. \
+        if !self.done
+            && let Err(e) = std::fs::write(&self.path, &self.original)
+        {
+            eprintln!(
+                "FAILED TO RESTORE {}: {e}\nThe file still holds a mutation. \
                      Restore it from version control before doing anything else.",
-                    self.path.display()
-                );
-            }
+                self.path.display()
+            );
         }
     }
 }

@@ -1450,38 +1450,37 @@ pub fn parse_compiler_diagnostics(stderr: &str, stdout: &str) -> Vec<DiagnosticS
         }
 
         // 2. Python traceback: File "...", line X
-        if trimmed.starts_with("File \"") {
-            if let Some(rest) = trimmed.strip_prefix("File \"") {
-                if let Some(idx) = rest.find('"') {
-                    let f = &rest[..idx];
-                    let rem = &rest[idx + 1..];
-                    let line_num = if let Some(l_idx) = rem.find("line ") {
-                        rem[l_idx + 5..]
-                            .split(|c: char| !c.is_ascii_digit())
-                            .next()
-                            .and_then(|s| s.parse::<usize>().ok())
-                    } else {
-                        None
-                    };
-                    let mut msg = String::new();
-                    for nxt in lines.by_ref() {
-                        let tn = nxt.trim();
-                        if !tn.is_empty() && !tn.starts_with("File \"") {
-                            msg = tn.to_string();
-                        }
-                    }
-                    if !msg.is_empty() {
-                        diags.push(DiagnosticSpan {
-                            file: Some(f.to_string()),
-                            line: line_num,
-                            column: None,
-                            message: msg,
-                            severity: "error".to_string(),
-                            suggested_replacement: None,
-                        });
-                        break;
-                    }
+        if trimmed.starts_with("File \"")
+            && let Some(rest) = trimmed.strip_prefix("File \"")
+            && let Some(idx) = rest.find('"')
+        {
+            let f = &rest[..idx];
+            let rem = &rest[idx + 1..];
+            let line_num = if let Some(l_idx) = rem.find("line ") {
+                rem[l_idx + 5..]
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+            } else {
+                None
+            };
+            let mut msg = String::new();
+            for nxt in lines.by_ref() {
+                let tn = nxt.trim();
+                if !tn.is_empty() && !tn.starts_with("File \"") {
+                    msg = tn.to_string();
                 }
+            }
+            if !msg.is_empty() {
+                diags.push(DiagnosticSpan {
+                    file: Some(f.to_string()),
+                    line: line_num,
+                    column: None,
+                    message: msg,
+                    severity: "error".to_string(),
+                    suggested_replacement: None,
+                });
+                break;
             }
         }
 
@@ -1754,72 +1753,70 @@ pub fn evaluate(
         }
     }
 
-    if !skip_build {
-        if let Some(build) = recipe.build {
-            let (program, args) = build(&src_file, &work_dir);
-            let mut cmd = Command::new(resolve_program(&program));
-            cmd.args(&args).current_dir(&work_dir);
-            match run_with_timeout(cmd, timeout) {
-                Ok(done) if done.timed_out => {
-                    let elapsed = ms(&start);
-                    return timed_out_report(
-                        task_id,
-                        language.engine,
-                        symbol_path,
-                        elapsed,
-                        &program,
-                        timeout,
-                        done.peak_memory_bytes,
-                    );
-                }
-                Ok(done) if !done.succeeded() => {
-                    let elapsed = ms(&start);
-                    // A build that could not fetch its own dependencies has not
-                    // found anything wrong with the snippet, so it is not a
-                    // compilation error any more than it is a failure.
-                    if let Some(reason) = toolchain_failure_reason(&done.stdout, &done.stderr) {
-                        return unavailable(
-                            task_id,
-                            language.engine,
-                            symbol_path,
-                            elapsed,
-                            reason,
-                            format!(
-                                "{program} exited non-zero without compiling the snippet, so                              nothing is known about it. Retry once its dependencies can be                              fetched, or run the project's own tests and report the outcome                              with axiom_record_verification."
-                            ),
-                        );
-                    }
-                    let mut report = compilation_error(
-                        task_id,
-                        language.engine,
-                        symbol_path,
-                        elapsed,
-                        &program,
-                        done,
-                    );
-                    report.compile_cache = compile_cache;
-                    return report;
-                }
-                Ok(_) => {
-                    // The artifact was just built from `source` by the exact
-                    // toolchain the key names, so it is safe to reuse for the
-                    // same key. The source file itself is excluded: it is
-                    // rewritten fresh on every evaluation.
-                    if let Some(key) = cache_key.as_deref() {
-                        artifact_cache::store(key, &work_dir, &[recipe.file_name]);
-                    }
-                }
-                Err(e) => {
-                    let elapsed = ms(&start);
+    if !skip_build && let Some(build) = recipe.build {
+        let (program, args) = build(&src_file, &work_dir);
+        let mut cmd = Command::new(resolve_program(&program));
+        cmd.args(&args).current_dir(&work_dir);
+        match run_with_timeout(cmd, timeout) {
+            Ok(done) if done.timed_out => {
+                let elapsed = ms(&start);
+                return timed_out_report(
+                    task_id,
+                    language.engine,
+                    symbol_path,
+                    elapsed,
+                    &program,
+                    timeout,
+                    done.peak_memory_bytes,
+                );
+            }
+            Ok(done) if !done.succeeded() => {
+                let elapsed = ms(&start);
+                // A build that could not fetch its own dependencies has not
+                // found anything wrong with the snippet, so it is not a
+                // compilation error any more than it is a failure.
+                if let Some(reason) = toolchain_failure_reason(&done.stdout, &done.stderr) {
                     return unavailable(
                         task_id,
                         language.engine,
                         symbol_path,
                         elapsed,
-                        format!("could not run {program}: {e}"),
-                        format!("Check that {program} is installed and executable."),
+                        reason,
+                        format!(
+                            "{program} exited non-zero without compiling the snippet, so                              nothing is known about it. Retry once its dependencies can be                              fetched, or run the project's own tests and report the outcome                              with axiom_record_verification."
+                        ),
                     );
                 }
+                let mut report = compilation_error(
+                    task_id,
+                    language.engine,
+                    symbol_path,
+                    elapsed,
+                    &program,
+                    done,
+                );
+                report.compile_cache = compile_cache;
+                return report;
+            }
+            Ok(_) => {
+                // The artifact was just built from `source` by the exact
+                // toolchain the key names, so it is safe to reuse for the
+                // same key. The source file itself is excluded: it is
+                // rewritten fresh on every evaluation.
+                if let Some(key) = cache_key.as_deref() {
+                    artifact_cache::store(key, &work_dir, &[recipe.file_name]);
+                }
+            }
+            Err(e) => {
+                let elapsed = ms(&start);
+                return unavailable(
+                    task_id,
+                    language.engine,
+                    symbol_path,
+                    elapsed,
+                    format!("could not run {program}: {e}"),
+                    format!("Check that {program} is installed and executable."),
+                );
             }
         }
     }

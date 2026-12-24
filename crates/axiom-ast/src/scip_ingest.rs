@@ -330,13 +330,13 @@ impl AstIndex {
                 .filter(|d| contains(d.body, rng))
                 .min_by_key(|d| d.body.1.saturating_sub(d.body.0))
                 .map(|d| d.raw.clone());
-            if let Some(owner_raw) = owner {
-                if owner_raw != occ.symbol {
-                    edges
-                        .entry(owner_raw)
-                        .or_default()
-                        .insert(occ.symbol.clone());
-                }
+            if let Some(owner_raw) = owner
+                && owner_raw != occ.symbol
+            {
+                edges
+                    .entry(owner_raw)
+                    .or_default()
+                    .insert(occ.symbol.clone());
             }
         }
 

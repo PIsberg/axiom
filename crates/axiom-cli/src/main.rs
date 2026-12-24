@@ -331,14 +331,14 @@ async fn main() -> Result<()> {
                 }
             }
 
-            if let Some(fixes) = report["suggested_fixes"].as_array() {
-                if !fixes.is_empty() {
-                    println!();
-                    println!("  suggested fixes from patch memory ({}):", fixes.len());
-                    for fix in fixes {
-                        if let Some(p) = fix["patch_content"].as_str() {
-                            println!("    -> {}", p.trim());
-                        }
+            if let Some(fixes) = report["suggested_fixes"].as_array()
+                && !fixes.is_empty()
+            {
+                println!();
+                println!("  suggested fixes from patch memory ({}):", fixes.len());
+                for fix in fixes {
+                    if let Some(p) = fix["patch_content"].as_str() {
+                        println!("    -> {}", p.trim());
                     }
                 }
             }
@@ -366,10 +366,10 @@ async fn main() -> Result<()> {
             println!("{}", node["symbol_path"].as_str().unwrap_or("?"));
             println!("  kind       {}", node["kind"].as_str().unwrap_or("?"));
             println!("  hash       {}", node["hash"].as_str().unwrap_or("?"));
-            if let Some(sig) = node["signature"].as_str() {
-                if sig != node["symbol_path"].as_str().unwrap_or("") {
-                    println!("  signature  {sig}");
-                }
+            if let Some(sig) = node["signature"].as_str()
+                && sig != node["symbol_path"].as_str().unwrap_or("")
+            {
+                println!("  signature  {sig}");
             }
             let deps = node["dependencies"].as_array().cloned().unwrap_or_default();
             println!("  depends on {} symbol(s)", deps.len());
