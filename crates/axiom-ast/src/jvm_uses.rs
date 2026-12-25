@@ -261,7 +261,7 @@ impl<'a> Uses<'a> {
             self.follow(unit);
         }
 
-        let mut deps = self.meant(&self.found.all);
+        let mut deps = self.meant_by_found();
         let mut around = one.of.filter(|_| !is_type);
         while let Some(i) = around {
             deps.extend(self.units[i].names.iter().cloned());
@@ -288,6 +288,19 @@ impl<'a> Uses<'a> {
         deps.extend(self.everywhere.iter().cloned());
         deps.extend(self.imports.iter().map(|import| import.path.clone()));
         deps.into_iter().collect()
+    }
+
+    /// What the names that were found stand for, or only the names when that would be
+    /// too many: a hundred imports can end in one name.
+    fn meant_by_found(&mut self) -> BTreeSet<String> {
+        let names = self.found.all.iter().map(|id| self.names[*id].as_str());
+        let means = names.filter_map(|name| self.imported.get(name));
+        let count = means.map(Vec::len).sum();
+        if self.may_name(count) {
+            return self.meant(&self.found.all);
+        }
+        let names = self.found.all.iter().map(|id| self.names[*id].clone());
+        names.collect()
     }
 
     /// What the names stand for in this file.
@@ -419,14 +432,17 @@ pub(crate) struct Tree<'a> {
     functions: HashMap<&'a str, Vec<&'a str>>,
     /// What the methods and fields of a type give, by type and name.
     gives: HashMap<&'a str, BTreeMap<&'a str, Vec<&'a Given>>>,
-    /// The same whatever the type.
-    given: HashMap<&'a str, Vec<&'a Given>>,
     above: &'a HashMap<String, Vec<String>>,
 }
 
-/// How many calls of a declaration are looked for in the types it mentions. Nobody
-/// writes one with so many, and a file that was made to be slow could.
+/// How much is looked at for what the calls of one declaration give, and how many types
+/// that can be. Of the 77,000 declarations in the JDK's compiler and one other project
+/// none took a tenth of the first or was given more than 195.
+///
+/// It is for each on its own. What is left of a limit for all of them would depend on
+/// which was first, and that on the threads.
 const LOOKUPS: usize = 50_000;
+const MOST_GIVEN: usize = 1_000;
 
 impl<'a> Tree<'a> {
     pub(crate) fn of(
@@ -445,13 +461,11 @@ impl<'a> Tree<'a> {
             }
         }
         let mut by_type: HashMap<&str, BTreeMap<&str, Vec<&Given>>> = HashMap::new();
-        let mut by_name: HashMap<&str, Vec<&Given>> = HashMap::new();
         for (of, members) in gives {
             let of = by_type.entry(of).or_default();
             for given in members {
                 for name in &given.names {
                     of.entry(name).or_default().push(given);
-                    by_name.entry(name).or_default().push(given);
                 }
             }
         }
@@ -460,7 +474,6 @@ impl<'a> Tree<'a> {
             known,
             functions,
             gives: by_type,
-            given: by_name,
             above,
         }
     }
@@ -515,7 +528,14 @@ impl<'a> Tree<'a> {
 
     /// What a Java, Kotlin or Scala declaration depends on, of what `uses` says: what
     /// some file here declares, and for a type what its file imports as well.
-    pub(crate) fn known_names<'b>(&'b self, key: &'b str, uses: &'b [String]) -> Vec<String> {
+    ///
+    /// And whether that is all. When its calls give too much, the caller has to add
+    /// `all_given`.
+    pub(crate) fn known_names<'b>(
+        &'b self,
+        key: &'b str,
+        uses: &'b [String],
+    ) -> (Vec<String>, bool) {
         let is_type = !key.contains("::");
         let mut kept: Vec<String> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::from([key]);
@@ -557,61 +577,73 @@ impl<'a> Tree<'a> {
                 types.push(name);
             }
         }
-        for name in self.given_by(&calls, types) {
-            keep(name);
-        }
-        kept
+        let given = self.given_by(&calls, types);
+        given.iter().flatten().for_each(|name| keep(name));
+        (kept, given.is_some())
+    }
+
+    /// Every type that a call of anything gives.
+    pub(crate) fn all_given(&self) -> BTreeSet<&str> {
+        let members = self.gives.values().flat_map(BTreeMap::values).flatten();
+        let types = members.flat_map(|given| &given.types).map(String::as_str);
+        types.filter(|one| self.known.contains(one)).collect()
     }
 
     /// The types that the calls give, when each is made on any of `types` or on what
     /// another one gave. `door.check().verdict` mentions neither the report that is
     /// checked nor its verdict, and depends on both.
-    fn given_by<'b>(&'b self, calls: &BTreeSet<&str>, mut types: Vec<&'b str>) -> Vec<&'b str> {
+    ///
+    /// Nothing when that is too much to look at or to keep.
+    fn given_by<'b>(
+        &'b self,
+        calls: &BTreeSet<&str>,
+        mut types: Vec<&'b str>,
+    ) -> Option<Vec<&'b str>> {
         let mut seen: HashSet<&str> = types.iter().copied().collect();
+        let mut given: Vec<&str> = Vec::new();
+        let mut is_given: HashSet<&str> = HashSet::new();
         // Each only once, however many of its names are called.
-        let mut found: Vec<&Given> = Vec::new();
         let mut had: HashSet<*const Given> = HashSet::new();
         let mut left = LOOKUPS;
         while let Some(of) = types.pop() {
+            let parents = self.above.get(of).map_or(&[][..], Vec::as_slice);
+            let members = self.gives.get(of);
+            let count = members.map_or(0, |members| members.len().min(calls.len()));
+            left = left.checked_sub(1 + parents.len() + count)?;
             // It can be declared by any type above.
-            for parent in self.above.get(of).into_iter().flatten() {
+            for parent in parents {
                 if seen.insert(parent) {
                     types.push(parent);
                 }
             }
-            let Some(members) = self.gives.get(of) else {
+            let Some(members) = members else {
                 continue;
             };
-            let count = calls.len().min(members.len());
-            if left < count {
-                // Too many to look at. What has the name of a call is what it gives,
-                // whatever type it is of.
-                let all = calls.iter().filter_map(|call| self.given.get(call));
-                let all = all.flatten().copied();
-                found.extend(all.filter(|given| had.insert(std::ptr::from_ref(*given))));
-                break;
-            }
-            left -= count;
-            let already = found.len();
-            let mut give = |given: &Vec<&'b Given>| {
-                let given = given.iter().copied();
-                found.extend(given.filter(|given| had.insert(std::ptr::from_ref(*given))));
-            };
-            if calls.len() < members.len() {
-                let called = calls.iter().filter_map(|call| members.get(call));
-                called.for_each(&mut give);
+            let called: Vec<&Vec<&Given>> = if calls.len() < members.len() {
+                calls.iter().filter_map(|call| members.get(call)).collect()
             } else {
                 let called = members.iter().filter(|(name, _)| calls.contains(*name));
-                called.for_each(|(_, given)| give(given));
-            }
-            for one in found[already..].iter().flat_map(|given| &given.types) {
-                if self.known.contains(one.as_str()) && seen.insert(one) {
-                    types.push(one);
+                called.map(|(_, given)| given).collect()
+            };
+            for one in called.into_iter().flatten() {
+                left = left.checked_sub(1)?;
+                if !had.insert(std::ptr::from_ref(*one)) {
+                    continue;
+                }
+                left = left.checked_sub(one.types.len())?;
+                for gives in one.types.iter().filter(|t| self.known.contains(t.as_str())) {
+                    if is_given.insert(gives) {
+                        given.push(gives);
+                    }
+                    if seen.insert(gives) {
+                        types.push(gives);
+                    }
+                }
+                if given.len() > MOST_GIVEN {
+                    return None;
                 }
             }
         }
-        let all = found.into_iter().flat_map(|given| &given.types);
-        let types = all.map(String::as_str);
-        types.filter(|one| self.known.contains(one)).collect()
+        Some(given)
     }
 }

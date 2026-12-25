@@ -219,7 +219,7 @@ impl AstIndex {
             }
         }
 
-        let mut kept: Vec<(String, Vec<String>)> = Vec::new();
+        let mut kept: Vec<(String, (Vec<String>, bool))> = Vec::new();
         let mut no_tests: Vec<String> = Vec::new();
         let is_jvm = |file: &str| Self::JVM.contains(&Self::extension_of(file));
         if extents.keys().any(|file| is_jvm(file)) {
@@ -234,8 +234,24 @@ impl AstIndex {
                 .into_par_iter()
                 .map(|(key, node)| (key.clone(), tree.known_names(key, &node.dependencies)))
                 .collect();
+
+            // The first of those whose calls give too much has all that any call gives,
+            // and the others have what it has.
+            let ran_out = kept.iter().filter(|(_, (_, is_all))| !is_all);
+            if let Some(first) = ran_out.map(|(key, _)| key.clone()).min() {
+                for (key, (names, is_all)) in &mut kept {
+                    if *key == first {
+                        let own: HashSet<String> = names.iter().cloned().collect();
+                        let given = tree.all_given().into_iter();
+                        let given = given.filter(|name| *name != first && !own.contains(*name));
+                        names.extend(given.map(str::to_string));
+                    } else if !*is_all {
+                        names.push(format!("{first}::"));
+                    }
+                }
+            }
         }
-        for (key, names) in kept {
+        for (key, (names, _)) in kept {
             if let Some(node) = nodes.get_mut(&key) {
                 node.dependencies = names;
             }

@@ -411,3 +411,43 @@ fn a_method_that_calls_too_much_misses_nothing() {
     ]);
     assert_eq!(selected(&index, "a.Far", 1), ["a.MuchTest::it"]);
 }
+
+/// A call that gives more types than are kept for each caller costs none of them a test,
+/// and gives no test to a type that nothing gives.
+#[test]
+fn a_call_that_gives_too_much_misses_nothing() {
+    let many = |one: &str, between: &str| {
+        let all: Vec<String> = (0..1_200)
+            .map(|i| one.replace('#', &i.to_string()))
+            .collect();
+        all.join(between)
+    };
+    let index = indexed(&[
+        (
+            "a/All.java",
+            &format!(
+                "package a;\n\nclass All {{\n    Map<{}> all() {{}}\n}}\n",
+                many("T#", ", ")
+            ),
+        ),
+        (
+            "a/T.java",
+            &format!(
+                "package a;\n\n{}\nclass Other {{}}\n",
+                many("class T# {}", "\n")
+            ),
+        ),
+        (
+            "a/AllTest.java",
+            "package a;\n\nclass AllTest {\n    @Test void one() { new All().all(); }\n    @Test void two() { new All().all(); }\n    @Test void none() { new All(); }\n}\n",
+        ),
+    ]);
+    for of in ["a.T0", "a.T1199", "a.All"] {
+        let mut both = vec!["a.AllTest::one", "a.AllTest::two"];
+        if of == "a.All" {
+            both.insert(0, "a.AllTest::none");
+        }
+        assert_eq!(selected(&index, of, 1), both, "{of}");
+    }
+    assert!(selected(&index, "a.Other", 1).is_empty());
+}

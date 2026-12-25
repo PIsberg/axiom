@@ -220,9 +220,37 @@ fn two_long_lists_do_not_multiply() {
         ),
         (
             "java",
+            format!(
+                "{}\n{}",
+                list("import a#.B;", "\n"),
+                list("class C# { B b; }", "\n")
+            ),
+        ),
+        (
+            "java",
+            format!(
+                "class A {{ Map<{}> all() {{}} }}\nclass B {{ {} }}\n{}",
+                list("T#", ", "),
+                list("void m#(A a) { a.all(); }", "\n"),
+                list("class T# {}", "\n"),
+            ),
+        ),
+        (
+            "java",
+            format!(
+                "class B {{ {} }}\n{}",
+                list("void m#(T0 a) { a.next(); }", "\n"),
+                (0..MANY)
+                    .map(|i| format!("class T{i} {{ T{} next() {{}} }}\n", i + 1))
+                    .collect::<String>(),
+            ),
+        ),
+        (
+            "java",
             format!("class A {{\n{}\n}}", count(DEEP, "void f#() {}", "\n")),
         ),
     ];
+    let mut failed = Vec::new();
     for (i, (ext, text)) in shapes.iter().enumerate() {
         let started = Instant::now();
         let index = indexed(&[(&format!("a/deep.{ext}"), text)]);
@@ -232,14 +260,12 @@ fn two_long_lists_do_not_multiply() {
             .filter_map(|key| index.get_symbol(&key))
             .map(|node| node.dependencies.iter().map(String::len).sum::<usize>())
             .sum();
-        assert!(
-            took < Duration::from_secs(30),
-            "{i} in .{ext} takes {took:?}"
-        );
-        assert!(
-            kept < 20_000_000,
-            "{i} in .{ext} keeps {kept} bytes of {}",
-            text.len()
-        );
+        if took > Duration::from_secs(30) || kept > 20_000_000 {
+            let size = text.len();
+            failed.push(format!(
+                "{i} in .{ext} takes {took:?} and keeps {kept} bytes of {size}"
+            ));
+        }
     }
+    assert!(failed.is_empty(), "{failed:#?}");
 }

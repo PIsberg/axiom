@@ -1592,6 +1592,13 @@ impl AstIndex {
     /// which tests widening the depth would add.
     const SURVEY_DEPTH: usize = 3;
 
+    /// A way through the graph that goes one further.
+    fn and_then(path: &[String], next: &str) -> Vec<String> {
+        let mut path = path.to_vec();
+        path.push(next.to_string());
+        path
+    }
+
     pub fn compute_blast_radius(
         &self,
         symbol_path: &str,
@@ -1604,23 +1611,45 @@ impl AstIndex {
         let rev = self.reverse_deps.read().unwrap();
         let nodes = self.nodes.read().unwrap();
 
-        let mut visited = HashSet::new();
+        // What there is to go on from when a name is met for the first time, given how it
+        // was got to: itself, and what is no further away because it has all that this has.
+        // Those have to be found here. By the time this one is gone on from, something else
+        // at its depth may have led to them, one step further away.
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut meet = |name: &str, depth: usize, path: &dyn Fn() -> Vec<String>| {
+            let mut met: Vec<(String, usize, Vec<String>)> = Vec::new();
+            if visited.insert(name.to_string()) {
+                met.push((name.to_string(), depth, path()));
+            }
+            let mut at = 0;
+            while let Some((name, _, path)) = met.get(at) {
+                let callers = rev.get(&format!("{name}::")).into_iter().flatten();
+                let path = path.clone();
+                for caller in callers {
+                    if visited.insert(caller.to_string()) {
+                        let path = Self::and_then(&path, caller);
+                        met.push((caller.to_string(), depth, path));
+                    }
+                }
+                at += 1;
+            }
+            met
+        };
         let mut queue: VecDeque<(String, usize, Vec<String>)> = VecDeque::new();
         let mut impacted_tests: Vec<String> = Vec::new();
         let mut causal_paths: HashMap<String, Vec<String>> = HashMap::new();
 
         // Seed queue with what the symbol can be called, and class prefix
         for name in Self::names_of(&canonical_symbol) {
-            queue.push_back((name.to_string(), 0, vec![canonical_symbol.clone()]));
-            visited.insert(name.to_string());
+            queue.extend(meet(name, 0, &|| vec![canonical_symbol.clone()]));
         }
 
         let class_symbol = canonical_symbol
             .split("::")
             .next()
             .unwrap_or(&canonical_symbol);
-        if class_symbol != canonical_symbol && visited.insert(class_symbol.to_string()) {
-            queue.push_back((class_symbol.to_string(), 0, vec![canonical_symbol.clone()]));
+        if class_symbol != canonical_symbol {
+            queue.extend(meet(class_symbol, 0, &|| vec![canonical_symbol.clone()]));
         }
 
         let mut tests_by_depth: HashMap<usize, Vec<String>> = HashMap::new();
@@ -1659,16 +1688,6 @@ impl AstIndex {
                 }
             }
 
-            // A method in a file that says more than could be followed has all that its
-            // type has, and is as far away as that is.
-            for caller in rev.get(&format!("{curr}::")).into_iter().flatten() {
-                if visited.insert(caller.to_string()) {
-                    let mut next_path = path.clone();
-                    next_path.push(caller.to_string());
-                    queue.push_front((caller.to_string(), depth, next_path));
-                }
-            }
-
             if depth < survey_depth {
                 // The graph is keyed by the name a caller writes, and its
                 // values are full symbol paths, so the next hop has to be
@@ -1687,43 +1706,32 @@ impl AstIndex {
                 for key in Self::names_of(&curr) {
                     if let Some(callers) = rev.get(key) {
                         for caller in callers {
-                            if !visited.contains(&**caller) {
-                                let caller = caller.to_string();
-                                visited.insert(caller.clone());
-                                let mut next_path = path.clone();
-                                next_path.push(caller.clone());
-                                queue.push_back((caller, depth + 1, next_path));
-                            }
+                            queue
+                                .extend(meet(caller, depth + 1, &|| Self::and_then(&path, caller)));
                         }
                     }
 
                     // OOP Interface & Class Hierarchy Propagation:
                     // If key is an interface or base class, traverse all derived subclasses/implementors
                     for impl_cls in self.get_implementors(key) {
-                        if visited.insert(impl_cls.clone()) {
-                            let mut next_path = path.clone();
-                            next_path.push(impl_cls.clone());
-                            queue.push_back((impl_cls, depth + 1, next_path));
-                        }
+                        queue.extend(meet(&impl_cls, depth + 1, &|| {
+                            Self::and_then(&path, &impl_cls)
+                        }));
                     }
 
                     // Synthetic Dependency Graph Ingestion (DI & Reflection):
                     // 1. If key is an injected service or interface, traverse all consuming components
                     for di_consumer in self.get_di_consumers(key) {
-                        if visited.insert(di_consumer.clone()) {
-                            let mut next_path = path.clone();
-                            next_path.push(di_consumer.clone());
-                            queue.push_back((di_consumer, depth + 1, next_path));
-                        }
+                        queue.extend(meet(&di_consumer, depth + 1, &|| {
+                            Self::and_then(&path, &di_consumer)
+                        }));
                     }
                     // 2. If key implements interfaces/superclasses, traverse consumers of those interfaces
                     for parent in self.get_supertypes(key) {
                         for di_consumer in self.get_di_consumers(&parent) {
-                            if visited.insert(di_consumer.clone()) {
-                                let mut next_path = path.clone();
-                                next_path.push(di_consumer.clone());
-                                queue.push_back((di_consumer, depth + 1, next_path));
-                            }
+                            queue.extend(meet(&di_consumer, depth + 1, &|| {
+                                Self::and_then(&path, &di_consumer)
+                            }));
                         }
                     }
                 }

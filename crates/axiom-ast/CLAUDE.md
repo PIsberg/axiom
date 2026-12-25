@@ -189,7 +189,8 @@ one. It hands the text over directly, because through the disk it times the viru
 
 Two more ways were found by looking for the pattern after a second review. **Two lists that multiply:**
 `Map<A, B, ...> a, b, ...;` kept each name with each type, and 40 KB of that ran for over ten minutes. Keep the
-two lists. **A name that is copied for everything below it:** a key has the names of what is around it, so a class
+two lists, and charge a limit for what is written and not for what is read: a third review found one name that
+3,000 imports end in, and one method that gives 3,000 types to each of its 3,000 callers. **A name that is copied for everything below it:** a key has the names of what is around it, so a class
 with a name of 20 KB and 3,000 methods made 60 MB of keys. A name of over `LONGEST_NAME` bytes is none, a title
 is cut there, and `fits` holds every key to `LONGEST_KEY` beyond the path of its file.
 
@@ -341,9 +342,14 @@ those run under its name and no symbol says so. A Kotlin or Scala function outsi
 Following is limited per file, or one in which every method calls every other takes the square of its size. No
 limit drops an edge in silence: a method that ran out has a dependency `pkg.Type::`, all of that type, and the
 walk treats it as just as near; a function in no type points in the same way at the first one that ran out,
-which has all that the file mentions; and a declaration with too many calls to look up has what anything of
-those names gives. Measure what real files need before setting such a limit. The first was 200 steps for each
-word, and cut 2,600 methods of the JDK short.
+which has all that the file mentions; and of the declarations whose calls give too many types, the first has
+every type that any call gives, and the others point at that one. Measure what real files need before setting
+such a limit. The first was 200 steps for each word, and cut 2,600 methods of the JDK short. Set one for each
+declaration where the work is shared between threads: what is left of a common one depends on who came first.
+
+The walk has to follow a `::` when it meets the name in front of it and not when it goes on from there, or
+something else at that depth has led to the same place by then, one step further away.
+`a_call_that_gives_too_much_misses_nothing` found that.
 
 Judge a change here against bytecode and not by the size of the answer. On async-test-lib (2026-12-25), 6,249
 tests reach 18,246 types within their class according to `javap`. The edges held 14,389 of those before, with
