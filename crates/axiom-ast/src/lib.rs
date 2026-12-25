@@ -25,8 +25,10 @@ thread_local! {
 mod c_family;
 mod drift;
 mod edit;
+mod extents;
 /// Ingesting a precise SCIP index in place of the heuristic parsers.
 pub mod scip_ingest;
+mod script;
 mod sources;
 mod strip;
 mod trigram;
@@ -459,6 +461,9 @@ pub struct AstIndex {
     /// because a file that references a symbol defined in a file scanned later
     /// cannot be resolved when it is read.
     pending_refs: RwLock<HashMap<String, Vec<(usize, String)>>>,
+    /// Whose code the lines of a file are, where its parser can say. Scan-scoped
+    /// like the two above.
+    extents: RwLock<HashMap<String, Vec<extents::Extent>>>,
     /// The files this was made from, as they were. See `drift`.
     sources: RwLock<Sources<PathBuf>>,
     /// Symbols whose content was recorded without their file being written. A
@@ -495,6 +500,7 @@ impl AstIndex {
             symbol_to_file: RwLock::new(HashMap::new()),
             symbol_lines: RwLock::new(HashMap::new()),
             pending_refs: RwLock::new(HashMap::new()),
+            extents: RwLock::new(HashMap::new()),
             sources: RwLock::new(Some(Default::default())),
             recorded: RwLock::new(HashSet::new()),
             saved_as: RwLock::new(None),
@@ -907,11 +913,7 @@ impl AstIndex {
             return Some(node.clone());
         }
 
-        let mut matches: Vec<&String> = nodes
-            .keys()
-            .filter(|k| Self::is_suffix_match(k, symbol_path))
-            .collect();
-
+        let mut matches = Self::keys_named(&nodes, symbol_path);
         if matches.len() == 1 {
             return nodes.get(matches.pop().unwrap()).cloned();
         }
@@ -937,9 +939,8 @@ impl AstIndex {
             return Vec::new();
         }
         let nodes = self.nodes.read().unwrap();
-        let mut out: Vec<String> = nodes
-            .keys()
-            .filter(|k| Self::is_suffix_match(k, symbol_path))
+        let mut out: Vec<String> = Self::keys_named(&nodes, symbol_path)
+            .into_iter()
             .cloned()
             .collect();
         out.sort();
@@ -1182,11 +1183,24 @@ impl AstIndex {
 
         let clean = Self::strip_comments_and_strings(content, ext);
         let structure: Vec<&str> = clean.lines().collect();
-        let mut end = Self::source_span(&structure, start, ext == "py").ok_or_else(|| {
-            format!(
-                "cannot tell where {canonical} ends in {file}: its brackets do not close the way a declaration's do"
-            )
-        })?;
+        // The parser may have said. Otherwise it is read off the brackets.
+        let read = now.extents.read().unwrap();
+        let read = read.get(&file).into_iter().flatten().find(|extent| {
+            let is_it = |key: &str| {
+                key == canonical
+                    || Self::member_as_parsed(&canonical).is_some_and(|m| key.ends_with(&m))
+            };
+            extent.first == start
+                && matches!(&extent.owner, extents::Owner::Symbol { key, .. } if is_it(key))
+        });
+        let mut end = read
+            .map(|extent| extent.last + 1)
+            .or_else(|| Self::source_span(&structure, start, ext == "py"))
+            .ok_or_else(|| {
+                format!(
+                    "cannot tell where {canonical} ends in {file}: its brackets do not close the way a declaration's do"
+                )
+            })?;
         let raw: Vec<&str> = content.lines().collect();
         while end > start + 1 && raw.get(end - 1).is_some_and(|l| l.trim().is_empty()) {
             end -= 1;
@@ -1529,15 +1543,14 @@ impl AstIndex {
         (Self::JVM, Self::parse_java_content),
         (&["rs"], Self::parse_rust_content),
         (&["py"], Self::parse_python_content),
-        (
-            &["ts", "js", "tsx", "jsx", "mjs", "cjs"],
-            Self::parse_ts_js_content,
-        ),
+        (Self::SCRIPT, Self::parse_ts_js_content),
         (&["go"], Self::parse_go_content),
         (Self::C_FAMILY, Self::parse_c_cpp_content),
     ];
 
     const C_FAMILY: &[&str] = &["c", "cpp", "cc", "cxx", "h", "hpp"];
+
+    const SCRIPT: &[&str] = &["ts", "js", "tsx", "jsx", "mjs", "cjs"];
 
     /// The languages whose symbols are keyed by package. All others are keyed by
     /// the file they are in.
@@ -1582,13 +1595,10 @@ impl AstIndex {
         let mut impacted_tests: Vec<String> = Vec::new();
         let mut causal_paths: HashMap<String, Vec<String>> = HashMap::new();
 
-        // Seed queue with canonical symbol, unqualified name, and class prefix
-        queue.push_back((canonical_symbol.clone(), 0, vec![canonical_symbol.clone()]));
-        visited.insert(canonical_symbol.clone());
-
-        if simple_name != canonical_symbol {
-            queue.push_back((simple_name.to_string(), 0, vec![canonical_symbol.clone()]));
-            visited.insert(simple_name.to_string());
+        // Seed queue with what the symbol can be called, and class prefix
+        for name in Self::names_of(&canonical_symbol) {
+            queue.push_back((name.to_string(), 0, vec![canonical_symbol.clone()]));
+            visited.insert(name.to_string());
         }
 
         let class_symbol = canonical_symbol
@@ -1644,10 +1654,14 @@ impl AstIndex {
                 // `crates/axiom-ast/src/lib.rs::write_atomically`. Every
                 // transitive layer was silently empty for any language whose
                 // symbols are keyed by file.
-                let simple = Self::simple_name_of(&curr);
-                let keys: [&str; 2] = [curr.as_str(), simple];
-                for key in keys.iter().take(if simple == curr { 1 } else { 2 }) {
-                    if let Some(callers) = rev.get(*key) {
+                //
+                // Nobody calls a test by its title, and whoever calls something
+                // of the same name does not call the test.
+                if nodes.get(&curr).is_some_and(Self::is_titled) {
+                    continue;
+                }
+                for key in Self::names_of(&curr) {
+                    if let Some(callers) = rev.get(key) {
                         for caller in callers {
                             if !visited.contains(&**caller) {
                                 let caller = caller.to_string();
@@ -2126,6 +2140,8 @@ impl AstIndex {
         calls.extend(taken(part.file_call_names));
         let mut mentions = self.pending_refs.write().unwrap();
         mentions.extend(taken(part.pending_refs));
+        let mut extents = self.extents.write().unwrap();
+        extents.extend(taken(part.extents));
     }
 
     /// A file's key: its path below the walk root, with forward slashes and no
@@ -2172,6 +2188,7 @@ impl AstIndex {
         let previous = self.file_to_symbols.write().unwrap().remove(file_path);
         self.file_call_names.write().unwrap().remove(file_path);
         self.pending_refs.write().unwrap().remove(file_path);
+        self.extents.write().unwrap().remove(file_path);
         self.file_roots.write().unwrap().remove(file_path);
         self.forgotten_files
             .write()
@@ -2310,92 +2327,6 @@ impl AstIndex {
             .unwrap_or(symbol)
     }
 
-    /// Turn the names each file mentioned into dependencies of the symbol that
-    /// mentioned them.
-    ///
-    /// Runs once the whole tree has been read, because a file that references a
-    /// symbol defined in a file scanned later cannot be resolved when it is
-    /// read. A reference is kept only when some indexed symbol answers to that
-    /// name: the point is a graph between things this index knows about, not a
-    /// record of every word in the source.
-    ///
-    /// Attribution is by line. Every reference belongs to the last symbol
-    /// declared above it, which is wrong for a nested function and right for
-    /// everything else, and the error it makes is charging a sibling rather
-    /// than charging all forty tests in the file.
-    fn resolve_reference_edges(&self) {
-        let pending: HashMap<String, Vec<(usize, String)>> =
-            std::mem::take(&mut *self.pending_refs.write().unwrap());
-        if pending.is_empty() {
-            return;
-        }
-
-        let known: HashSet<String> = {
-            let nodes = self.nodes.read().unwrap();
-            nodes
-                .keys()
-                .map(|k| Self::simple_name_of(k).to_string())
-                .collect()
-        };
-
-        let file_syms = self.file_to_symbols.read().unwrap().clone();
-        let lines = self.symbol_lines.read().unwrap().clone();
-        let mut added: HashMap<String, HashSet<String>> = HashMap::new();
-
-        for (file, refs) in pending {
-            // Symbols of this file, ordered by where they start, so the owner
-            // of a line is a binary search rather than a scan.
-            let mut declared: Vec<(usize, &String)> = file_syms
-                .get(&file)
-                .into_iter()
-                .flatten()
-                .filter_map(|s| lines.get(s).map(|ls| (s, ls)))
-                .flat_map(|(s, ls)| ls.iter().map(move |l| (*l, s)))
-                .collect();
-            if declared.is_empty() {
-                continue;
-            }
-            declared.sort();
-
-            for (line_no, name) in refs {
-                if !known.contains(&name) {
-                    continue;
-                }
-                let owner = match declared.partition_point(|(l, _)| *l <= line_no) {
-                    0 => continue, // above the first declaration: file preamble
-                    i => declared[i - 1].1,
-                };
-                if Self::simple_name_of(owner) == name {
-                    continue; // a symbol does not depend on itself
-                }
-                added.entry(owner.clone()).or_default().insert(name);
-            }
-        }
-
-        if added.is_empty() {
-            return;
-        }
-
-        let mut nodes = self.nodes.write().unwrap();
-        for (symbol, names) in added {
-            if let Some(node) = nodes.get_mut(&symbol) {
-                let mut fresh: Vec<String> = names
-                    .into_iter()
-                    .filter(|n| !node.dependencies.contains(n))
-                    .collect();
-                if fresh.is_empty() {
-                    continue;
-                }
-                fresh.sort();
-                // The node's hash is left as parsed. It covers the declaration
-                // and the imports the parser saw; a resolved edge is derived
-                // from that same text, so a caller that adds a call changes the
-                // caller's own hash already.
-                node.dependencies.extend(fresh);
-            }
-        }
-    }
-
     /// Rebuild the reverse graph from the nodes that remain. Purging by file
     /// leaves dangling entries otherwise, and a stale caller list is how a
     /// deleted test keeps showing up in a blast radius.
@@ -2468,12 +2399,17 @@ impl AstIndex {
             }
         }
 
-        refs.sort();
-        refs.dedup();
+        self.mention(file_path, refs);
+    }
+
+    /// Record names a file mentions, each with its line.
+    fn mention(&self, file_path: &str, refs: Vec<(usize, String)>) {
         self.pending_refs
             .write()
             .unwrap()
-            .insert(file_path.to_string(), refs);
+            .entry(file_path.to_string())
+            .or_default()
+            .extend(refs);
     }
 
     fn parse_by_language(
@@ -3597,256 +3533,6 @@ impl AstIndex {
         }
     }
 
-    fn parse_ts_js_content(&self, file_path: &str, content: &str, nodes_count: &mut usize) {
-        let mut imports = Vec::new();
-
-        // What counts as a declaration is read from the stripped text. Matching
-        // the raw line indexed `function ghost()` written inside a string, which
-        // is how a fixture in a test file became a symbol and made a real name
-        // ambiguous. The other parsers already avoided this; TypeScript was the
-        // one that did not. The raw line is still what gets stored, so a
-        // signature keeps any string the declaration genuinely contains.
-        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
-        let stripped: Vec<&str> = clean.lines().collect();
-        let raw: Vec<&str> = content.lines().collect();
-
-        for (line_no, line) in content.lines().enumerate() {
-            let trimmed = line.trim();
-            let decl = stripped.get(line_no).copied().unwrap_or("").trim();
-            if decl.starts_with("import ") {
-                imports.push(trimmed.to_string());
-            } else if decl.contains("function ")
-                || decl.starts_with("export function ")
-                || decl.starts_with("export async function ")
-                || decl.starts_with("async function ")
-            {
-                let name = decl
-                    .split('(')
-                    .next()
-                    .unwrap_or("")
-                    .split("function ")
-                    .last()
-                    .unwrap_or("")
-                    .split('<')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-
-                if !name.is_empty() && Self::is_valid_identifier(&name) {
-                    let symbol = format!("{}::{}", file_path, name);
-                    let is_test = name.starts_with("test")
-                        || file_path.contains("test")
-                        || file_path.contains("spec");
-                    let kind = if is_test { "test" } else { "function" };
-
-                    self.index_node_at(
-                        &symbol,
-                        kind,
-                        trimmed,
-                        &Self::body_of(&raw, &stripped, line_no),
-                        imports.clone(),
-                        Some((line_no, line_no)),
-                    );
-                    *nodes_count += 1;
-                }
-            } else if decl.starts_with("class ")
-                || decl.starts_with("export class ")
-                || decl.starts_with("export default class ")
-            {
-                let name = decl
-                    .split("class ")
-                    .last()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .split('<')
-                    .next()
-                    .unwrap_or("")
-                    .replace('{', "")
-                    .trim()
-                    .to_string();
-
-                if !name.is_empty() && Self::is_valid_identifier(&name) {
-                    let symbol = format!("{}::{}", file_path, name);
-                    let tokens: Vec<&str> = decl.split_whitespace().collect();
-                    let mut in_ext_or_impl = false;
-                    for &t in &tokens {
-                        let clean = t.trim_matches(|c: char| {
-                            c == '{' || c == ',' || c == ';' || c == '(' || c == ')'
-                        });
-                        let base = clean.split('<').next().unwrap_or(clean).trim();
-                        let base_ident = base.split('.').next_back().unwrap_or(base).trim();
-                        if t == "extends" || t == "implements" {
-                            in_ext_or_impl = true;
-                        } else if in_ext_or_impl && Self::is_valid_identifier(base_ident) {
-                            self.register_inheritance(&symbol, base);
-                            self.register_inheritance(&symbol, base_ident);
-                            self.register_inheritance(&name, base);
-                            self.register_inheritance(&name, base_ident);
-                        }
-                    }
-
-                    self.index_node_at(
-                        &symbol,
-                        "class",
-                        trimmed,
-                        &Self::body_of(&raw, &stripped, line_no),
-                        imports.clone(),
-                        Some((line_no, line_no)),
-                    );
-                    *nodes_count += 1;
-                }
-            } else if decl.starts_with("interface ")
-                || decl.starts_with("export interface ")
-                || decl.starts_with("export default interface ")
-            {
-                let name = decl
-                    .split("interface ")
-                    .last()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .split('<')
-                    .next()
-                    .unwrap_or("")
-                    .replace('{', "")
-                    .trim()
-                    .to_string();
-
-                if !name.is_empty() && Self::is_valid_identifier(&name) {
-                    let symbol = format!("{}::{}", file_path, name);
-                    let tokens: Vec<&str> = decl.split_whitespace().collect();
-                    let mut in_ext = false;
-                    for &t in &tokens {
-                        let clean = t.trim_matches(|c: char| {
-                            c == '{' || c == ',' || c == ';' || c == '(' || c == ')'
-                        });
-                        let base = clean.split('<').next().unwrap_or(clean).trim();
-                        let base_ident = base.split('.').next_back().unwrap_or(base).trim();
-                        if t == "extends" {
-                            in_ext = true;
-                        } else if in_ext && Self::is_valid_identifier(base_ident) {
-                            self.register_inheritance(&symbol, base);
-                            self.register_inheritance(&symbol, base_ident);
-                            self.register_inheritance(&name, base);
-                            self.register_inheritance(&name, base_ident);
-                        }
-                    }
-
-                    self.index_node_at(
-                        &symbol,
-                        "interface",
-                        trimmed,
-                        &Self::body_of(&raw, &stripped, line_no),
-                        imports.clone(),
-                        Some((line_no, line_no)),
-                    );
-                    *nodes_count += 1;
-                }
-            } else if decl.starts_with("type ") || decl.starts_with("export type ") {
-                let name = decl
-                    .split("type ")
-                    .last()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .split('<')
-                    .next()
-                    .unwrap_or("")
-                    .split('=')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-
-                if !name.is_empty() && Self::is_valid_identifier(&name) {
-                    let symbol = format!("{}::{}", file_path, name);
-                    self.index_node_at(
-                        &symbol,
-                        "type",
-                        trimmed,
-                        &Self::body_of(&raw, &stripped, line_no),
-                        imports.clone(),
-                        Some((line_no, line_no)),
-                    );
-                    *nodes_count += 1;
-                }
-            } else if decl.starts_with("enum ")
-                || decl.starts_with("export enum ")
-                || decl.starts_with("const enum ")
-                || decl.starts_with("export const enum ")
-            {
-                let name = decl
-                    .split("enum ")
-                    .last()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .replace('{', "")
-                    .trim()
-                    .to_string();
-
-                if !name.is_empty() && Self::is_valid_identifier(&name) {
-                    let symbol = format!("{}::{}", file_path, name);
-                    self.index_node_at(
-                        &symbol,
-                        "enum",
-                        trimmed,
-                        &Self::body_of(&raw, &stripped, line_no),
-                        imports.clone(),
-                        Some((line_no, line_no)),
-                    );
-                    *nodes_count += 1;
-                }
-            } else if (decl.starts_with("const ")
-                || decl.starts_with("export const ")
-                || decl.starts_with("let ")
-                || decl.starts_with("export let "))
-                && (decl.contains("=>")
-                    || decl.contains("= function")
-                    || decl.contains("= async function"))
-            {
-                let after_kw = if decl.contains("const ") {
-                    decl.split("const ").last().unwrap_or("")
-                } else {
-                    decl.split("let ").last().unwrap_or("")
-                };
-                let name = after_kw
-                    .split(':')
-                    .next()
-                    .unwrap_or("")
-                    .split('=')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-
-                if !name.is_empty() && Self::is_valid_identifier(&name) {
-                    let symbol = format!("{}::{}", file_path, name);
-                    let is_test = name.starts_with("test")
-                        || file_path.contains("test")
-                        || file_path.contains("spec");
-                    let kind = if is_test { "test" } else { "function" };
-
-                    self.index_node_at(
-                        &symbol,
-                        kind,
-                        trimmed,
-                        &Self::body_of(&raw, &stripped, line_no),
-                        imports.clone(),
-                        Some((line_no, line_no)),
-                    );
-                    *nodes_count += 1;
-                }
-            }
-        }
-    }
-
     /// The receiver type and the method name on a Go `func` line.
     ///
     /// `func (a *Alpha) Search(q string) bool` is a method on `Alpha`. Taking
@@ -4325,10 +4011,11 @@ impl AstIndex {
             scan_root: RwLock::new(Some(workspace)),
             file_roots: RwLock::new(file_roots),
             symbol_to_file: RwLock::new(symbol_to_file),
-            // Both are scan-scoped. A loaded index already carries the edges
+            // These are scan-scoped. A loaded index already carries the edges
             // they were used to produce, in the nodes' own dependencies.
             symbol_lines: RwLock::new(HashMap::new()),
             pending_refs: RwLock::new(HashMap::new()),
+            extents: RwLock::new(HashMap::new()),
             sources: RwLock::new(sources),
             recorded: RwLock::new(payload.recorded.into_iter().collect()),
             saved_as: RwLock::new(saved_as),
@@ -4797,11 +4484,7 @@ impl AstIndex {
         if nodes.contains_key(name) {
             return Resolution::One(name.to_string());
         }
-        let mut matches: Vec<String> = nodes
-            .keys()
-            .filter(|k| Self::is_suffix_match(k, name))
-            .cloned()
-            .collect();
+        let mut matches: Vec<String> = Self::keys_named(nodes, name).into_iter().cloned().collect();
 
         // A `crate::`, `self::` or `super::` path names something in this tree
         // by definition, so failing to match one must not be read as "outside".

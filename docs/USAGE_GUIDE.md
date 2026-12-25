@@ -192,11 +192,19 @@ the edges come from imports, from same-package and fully-qualified references,
 and from accessor return-type inference, so a test calling
 `ctx.sharedRaceConditionDetector()` still reaches `RaceConditionDetector`.
 
-Rust, Python, TypeScript, JavaScript and Go symbols are keyed by file path,
-`src/lib.rs::write_atomically`, and the edges come from call sites and type
+Rust, Python, TypeScript, JavaScript, Go, C and C++ symbols are keyed by file
+path, `src/lib.rs::write_atomically`, and the edges come from call sites and type
 mentions in comment-stripped source, attributed to the function they sit in
-rather than to the file. Attribution by line is wrong for a nested function; the
-error it makes is charging a sibling rather than charging every test in the file.
+rather than to the file. Outside of JavaScript and TypeScript that goes by the last
+declaration above, which is wrong for a nested function; the error it makes is
+charging a sibling rather than charging every test in the file.
+
+A test that a call or a macro declares is keyed by its titles, as its runner names
+it: `src/cart.test.ts::cart::adds up` for `it('adds up')` in `describe('cart')`, and
+`tests/gate.cc::GateTest.Opens` for `TEST(GateTest, Opens)`. What a `beforeEach`, a
+`describe` or the top of the file does is charged to every test it is done for. A
+title does not stand in for a symbol: `sum` means the function, also where a test
+is called `sum`.
 
 Measured on this repository on 2026-12-24 with
 `.github/scripts/blast_radius_stats.py`, 790 non-test symbols against 484 tests at

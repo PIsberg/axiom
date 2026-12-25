@@ -236,6 +236,7 @@ impl AstIndex {
             symbol_to_file,
             symbol_lines,
             pending_refs,
+            extents,
             sources,
             recorded,
             saved_as,
@@ -258,6 +259,7 @@ impl AstIndex {
         set(&self.symbol_to_file, symbol_to_file);
         set(&self.symbol_lines, symbol_lines);
         set(&self.pending_refs, pending_refs);
+        set(&self.extents, extents);
         set(&self.sources, sources);
         set(&self.recorded, recorded);
         set(&self.saved_as, saved_as);

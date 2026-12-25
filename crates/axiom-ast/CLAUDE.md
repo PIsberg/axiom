@@ -136,13 +136,41 @@ Checked on zstd 1.6.0 against the 2,030 definitions `gcc -aux-info` lists (2026-
 macro puts together, and the 162 it has beside them are in branches for other platforms or are renamed by a
 macro.
 
+### In JavaScript and TypeScript a test is a call, and set-up code belongs to every test it runs for
+
+`src/script.rs` replaced a parser that knew the lines a few keywords start. `it('adds up', () => ...)` is not
+one, so a project tested with Jest, Vitest, Mocha, Playwright or node:test had no tests in its index, only
+their helpers, and every blast radius in it was empty or named functions that nobody runs. The reader works on
+tokens with matched brackets. A case is keyed by its titles, `src/cart.test.ts::cart::adds up`, which is what
+`-t` takes, and only in a file that is a test's or binds the runner's name by an import. Methods, accessors,
+functions passed to a wrapper, assigned to `exports` or a prototype, and constants are symbols too.
+
+Checked against the TypeScript compiler's own tree of a 662-file project (2026-12-25): 4,951 of 4,954 cases,
+565 of 565 methods and 1,507 of 1,507 functions, where the parser before had none, none and 1,501. The three
+cases that are missing share a title with the one beside them, and one key.
+
+Four rules came with it:
+
+- **A title is any text, and mostly the name of what is tested.** `is_titled` tells such a test from a
+  declared one, and `keys_named` lets it answer to a short name only when nothing declared does. Without that
+  `it('sum')` made `sum` ambiguous, and the edge from the test to `sum` was dropped as a symbol depending on
+  itself.
+- **`src/extents.rs` says whose code a line is.** The last symbol declared above it is still the answer where a
+  parser records nothing. A `beforeEach`, the body of a `describe` and the top of the file are charged to every
+  test under them. They were charged to the test above. A line in a nested function counts for the functions
+  around it as well, and an import counts for nobody.
+- **A constructor is called by the name of its type.** `names_of` adds that name, for `constructor` and
+  `__init__` alike.
+- **What a bare name means is read from the file's own imports.** `app.get('/', handler)` uses `handler` without
+  calling it, and `{ list: listItems }` renames `list`. The reader knows both, which looking for `name(` does not.
+
 ### A test is a test by the name of its file or directory, in whole words
 
 `is_test_path_or_file` is the one place that says which files are tests. C and TypeScript looked for "test"
 anywhere in the path, which `src/latest.c` and `src/inspector.ts` have, and the directories were looked for
 between two slashes, which `tests/a.rs` at the root does not have. Where a file declares its tests with a
 framework's macro, by GoogleTest, Catch2, doctest or Boost, those are the tests and its functions are helpers.
-The key has the name the framework runs the test by: `Suite.Name` or the title.
+The key has the name the framework runs the test by: `Suite.Name` or the title. JavaScript is the same.
 
 ### A Go method belongs to its receiver
 
@@ -275,7 +303,8 @@ Rust, Python, TypeScript, JavaScript, Go and C/C++ had none of that: their parse
 file's import lines verbatim as every node's dependencies, so `reverse_deps` was keyed by strings
 naming crates outside the tree and nothing ever resolved to an indexed symbol. `record_references`
 and `resolve_reference_edges` supply the missing pass: references are collected per line while
-parsing, then, once the whole tree is read, each is charged to the last symbol declared above it
+parsing, then, once the whole tree is read, each is charged to the symbol whose code it is in, by the
+extents its parser recorded, or else to the last symbol declared above it,
 and kept only if some indexed symbol answers to that name. The pass runs at the end of
 `scan_directory` because a file that references a symbol defined further down the walk cannot be
 resolved when it is read. `tests/blast_radius.rs` pins it.
