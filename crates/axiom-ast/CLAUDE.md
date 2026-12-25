@@ -84,6 +84,9 @@ A backslash takes the end of its line along, and in a Windows file that is two c
 the first of them and its closing quote opened the next one. One such string hid 89 functions of CPython's
 `test_tokenize.py`, on Windows only.
 
+An identifier can have any letter in it. `extract_call_names` went by bytes, and the last one of `な` is a letter
+in Latin-1, so `な(` was cut in the middle of a character and one such file ended the scan.
+
 ### Java, Kotlin and Scala are read by where a declaration can be
 
 `src/jvm.rs` replaced a parser that went by single lines and wanted a modifier, an annotation it knew and a brace on

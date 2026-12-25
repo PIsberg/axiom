@@ -2978,15 +2978,12 @@ impl AstIndex {
     /// source, so a name mentioned only in prose never reaches this set.
     fn extract_call_names(clean_code: &str) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
-        let bytes = clean_code.as_bytes();
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut start: Option<usize> = None;
 
-        for (i, &b) in bytes.iter().enumerate() {
-            let c = b as char;
+        for (i, c) in clean_code.char_indices() {
             if c.is_alphanumeric() || c == '_' || c == '$' {
-                if start.is_none() {
-                    start = Some(i);
-                }
+                start.get_or_insert(i);
                 continue;
             }
 
@@ -2994,10 +2991,7 @@ impl AstIndex {
                 && c == '('
             {
                 let name = &clean_code[s0..i];
-                if !name.is_empty()
-                    && !name.chars().next().unwrap().is_ascii_digit()
-                    && !names.iter().any(|n| n == name)
-                {
+                if !name.starts_with(|c: char| c.is_ascii_digit()) && seen.insert(name) {
                     names.push(name.to_string());
                 }
             }

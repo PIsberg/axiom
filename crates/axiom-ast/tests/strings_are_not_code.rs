@@ -377,3 +377,47 @@ fn a_string_continued_over_a_line_end_is_one_in_a_windows_file_too() {
         }
     }
 }
+
+/// A name can have any letter in it. One was cut in the middle of a character, and that
+/// ended the scan.
+#[test]
+fn a_call_by_a_name_of_other_letters_is_found() {
+    for (file, text) in [
+        (
+            "a.py",
+            "def な(): pass\ndef größe(): pass\ndef use():\n    な()\n    größe()\n",
+        ),
+        (
+            "a.js",
+            "function な() {}\nfunction größe() {}\nfunction use() {\n  な();\n  größe();\n}\n",
+        ),
+        (
+            "a.go",
+            "package a\nfunc な() {}\nfunc größe() {}\nfunc use() {\n\tな()\n\tgröße()\n}\n",
+        ),
+        (
+            "a.rs",
+            "fn な() {}\nfn größe() {}\nfn using() {\n    な();\n    größe();\n}\n",
+        ),
+        (
+            "a.c",
+            "void な(void) {}\nvoid größe(void) {}\nvoid use(void) {\n  な();\n  größe();\n}\n",
+        ),
+        (
+            "A.java",
+            "class A {\n  void な() {}\n  void größe() {}\n  void use() {\n    な();\n    größe();\n  }\n}\n",
+        ),
+    ] {
+        let dir = TempDir::new("letters");
+        dir.write(file, text);
+        let index = AstIndex::new();
+        index.scan_directory(dir.path()).expect("scan");
+        for name in ["な", "größe"] {
+            assert!(
+                index.get_symbol(name).is_some(),
+                "{file} declares {name}: {:?}",
+                index.symbol_paths()
+            );
+        }
+    }
+}
