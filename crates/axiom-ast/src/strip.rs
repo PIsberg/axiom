@@ -387,7 +387,7 @@ impl Stripper {
                 break;
             }
             match (literal.holes, c) {
-                (_, '\\') if literal.escapes => self.blank(2),
+                (_, '\\') if literal.escapes => self.blank(self.escaped(0)),
                 (Holes::Brace, '{') if self.sees("{{") => self.blank(2),
                 (Holes::Dollar, '$') if self.sees("${") => self.hole(2, literal),
                 (Holes::Brace, '{') => self.hole(1, literal),
@@ -412,6 +412,15 @@ impl Stripper {
         }
     }
 
+    /// How many characters a backslash and what it escapes are. The end of a line can
+    /// be two.
+    fn escaped(&self, ahead: usize) -> usize {
+        match (self.peek(ahead + 1), self.peek(ahead + 2)) {
+            (Some('\r'), Some('\n')) => 3,
+            _ => 2,
+        }
+    }
+
     /// Whether `close` comes after the `open` characters here, and on the same
     /// line where it has to.
     fn closes(&self, open: usize, close: &str, escapes: bool, one_line: bool) -> bool {
@@ -419,7 +428,7 @@ impl Stripper {
         let mut ahead = open;
         while let Some(c) = self.peek(ahead) {
             if escapes && c == '\\' {
-                ahead += 2;
+                ahead += self.escaped(ahead);
                 continue;
             }
             if one_line && c == '\n' {

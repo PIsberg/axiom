@@ -80,6 +80,10 @@ adding a language or a literal:
 `tests/strings_are_not_code.rs` holds a file per shape, and Python's own half: that parser matched the
 raw line after the others had stopped, so an example in a docstring was a declaration.
 
+A backslash takes the end of its line along, and in a Windows file that is two characters. The string ended after
+the first of them and its closing quote opened the next one. One such string hid 89 functions of CPython's
+`test_tokenize.py`, on Windows only.
+
 ### Java, Kotlin and Scala are read by where a declaration can be
 
 `src/jvm.rs` replaced a parser that went by single lines and wanted a modifier, an annotation it knew and a brace on

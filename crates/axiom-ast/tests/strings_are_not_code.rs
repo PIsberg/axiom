@@ -347,3 +347,33 @@ fn a_python_docstring_is_not_code() {
         "the line after the docstring is part of the body"
     );
 }
+
+/// A backslash takes the end of its line along, and on Windows that is two characters.
+/// The string then ended after the first, and its closing quote opened another.
+#[test]
+fn a_string_continued_over_a_line_end_is_one_in_a_windows_file_too() {
+    for (ext, continued) in [
+        (
+            "py",
+            "def a():\n    return 'it \\\n\"\"\"'\n\ndef b():\n    \"\"\"Doc.\"\"\"\n",
+        ),
+        (
+            "ts",
+            "function a() {\n  return 'it \\\n`'\n}\nfunction b() {\n  return `x`;\n}\n",
+        ),
+        (
+            "c",
+            "char *a(void) {\n  return \"it \\\n} {\";\n}\nchar *b(void) {\n  return \"\";\n}\n",
+        ),
+    ] {
+        for text in [continued.to_string(), continued.replace('\n', "\r\n")] {
+            let dir = TempDir::new("continued");
+            dir.write(&format!("a.{ext}"), &text);
+            let index = scan(&dir);
+            for name in ["a", "b"] {
+                let key = format!("a.{ext}::{name}");
+                assert!(index.symbol_paths().contains(&key), "{key} in {text:?}");
+            }
+        }
+    }
+}
