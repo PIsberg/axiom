@@ -377,6 +377,12 @@ change; `rescan()` brings one tree up to date in place. An index from before thi
 a root outside it nor a key that climbs out of its root is opened after a load: the index is a file
 somebody else may have written. The same goes for a document in a SCIP file.
 
+**An index is also out of date when the parsers change.** What a parser could not see is missing from the
+index it made, and the files being the same says nothing about that: after an upgrade a server went on
+answering from what the older version had understood. `build.rs` hashes `src/` into `AXIOM_PARSERS`, each
+scanned tree records it, and `drift()` reports a tree that another version read as `other_parsers` with no
+file changed. It is a hash and not a number, because a number has to be remembered.
+
 **A tree scanned again must give the index a first scan would.** What is derived from all files at once
 (`method_return_types`, the type hierarchy, the injection tables) starts over on a full scan, and
 `payload_to_update` does the same for what was saved, or a deleted method lends its return type to every

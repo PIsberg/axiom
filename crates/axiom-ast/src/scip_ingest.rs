@@ -255,6 +255,7 @@ impl AstIndex {
                 abs_root,
                 Source {
                     scip: true,
+                    parsers: String::new(),
                     files: read,
                     seen: Vec::new(),
                     outside: false,

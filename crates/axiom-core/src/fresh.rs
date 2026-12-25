@@ -58,9 +58,15 @@ impl AxiomMcpServer {
             return Ok(None);
         }
         let reasons: Vec<&str> = left.iter().map(|(why, _)| why.as_str()).collect();
+        let reasons = reasons.join("; and ");
         let changed: Vec<&String> = left.iter().flat_map(|(_, files)| files).collect();
+        let reason = if changed.is_empty() {
+            format!("this answer may be incomplete: {reasons}")
+        } else {
+            format!("this answer is from before these files changed, and {reasons}")
+        };
         Ok(Some(json!({
-            "reason": format!("this answer is from before these files changed, and {}", reasons.join("; and ")),
+            "reason": reason,
             "changed_files": &changed[..changed.len().min(NAMED)],
             "changed_count": changed.len(),
         })))
@@ -153,5 +159,12 @@ fn why_not(tree: &Drift) -> String {
             "{root} was indexed from a SCIP file, which only its indexer can make again. Run that, and 'axiom scan --scip' on the result"
         );
     }
-    "AXIOM_AUTO_REFRESH is off. Run 'axiom scan' to bring the index up to date".to_string()
+    let by_another = if tree.other_parsers {
+        format!(
+            "{root} was indexed by another version of axiom, which can have missed symbols and calls this one reads, and "
+        )
+    } else {
+        String::new()
+    };
+    format!("{by_another}AXIOM_AUTO_REFRESH is off. Run 'axiom scan' to bring the index up to date")
 }

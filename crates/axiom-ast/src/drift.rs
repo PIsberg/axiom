@@ -18,6 +18,10 @@ pub(crate) struct Source {
     /// what that resolved with what the line parsers can.
     #[serde(default)]
     pub scip: bool,
+    /// Which version of the parsers read the tree. Empty for an index from
+    /// before that was recorded, and for one an indexer made.
+    #[serde(default)]
+    pub parsers: String,
     /// The hash of each file's text by its key, or nothing for a file that was
     /// not readable as text.
     #[serde(serialize_with = "write_in_key_order")]
@@ -36,6 +40,9 @@ pub(crate) struct Source {
 /// before this was recorded.
 pub(crate) type Sources<Root> = Option<BTreeMap<Root, Source>>;
 
+/// The version of the parsers in this build, from `build.rs`.
+pub(crate) const PARSERS: &str = env!("AXIOM_PARSERS");
+
 /// A tree that is not as it was when it was indexed.
 #[derive(Debug, Clone)]
 pub struct Drift {
@@ -47,6 +54,9 @@ pub struct Drift {
     /// Whether an indexer read the tree, so that scanning it is not a way to
     /// bring it up to date.
     pub scip: bool,
+    /// Whether another version of the parsers read it, so that the index can lack
+    /// symbols and edges of files that have not changed.
+    pub other_parsers: bool,
 }
 
 /// How a file looked when an index was read from it or written to it.
@@ -116,15 +126,17 @@ impl AstIndex {
     /// index does not say what it was made from.
     ///
     /// One look into each directory when nothing has changed. A file that looks
-    /// different is read, and counts when its text is.
+    /// different is read, and counts when its text is. A tree that another
+    /// version of the parsers read has changed too, whatever its files say.
     pub fn drift(&self) -> Option<Vec<Drift>> {
         let mut sources = self.sources.write().unwrap();
         let drift = sources
             .as_mut()?
             .iter_mut()
             .filter_map(|(root, source)| {
+                let other_parsers = !source.scip && source.parsers != PARSERS;
                 let (changed, unreadable) = match source.compare(root) {
-                    Ok(changed) if changed.is_empty() => return None,
+                    Ok(changed) if changed.is_empty() && !other_parsers => return None,
                     Ok(changed) => (changed, None),
                     Err(e) => (Vec::new(), Some(e.to_string())),
                 };
@@ -133,6 +145,7 @@ impl AstIndex {
                     changed,
                     unreadable,
                     scip: source.scip,
+                    other_parsers,
                 })
             })
             .collect();

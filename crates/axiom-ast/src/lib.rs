@@ -31,7 +31,7 @@ mod strip;
 mod trigram;
 
 pub use drift::Drift;
-use drift::{Source, Sources, Stamp, digest, portable_root, real_path, root_in, stamp};
+use drift::{PARSERS, Source, Sources, Stamp, digest, portable_root, real_path, root_in, stamp};
 pub use edit::Edited;
 use sources::{Listing, SourceFile, files_named, inside, source_files};
 pub use trigram::ZoektIndex;
@@ -1935,6 +1935,7 @@ impl AstIndex {
             .collect();
         let source = Source {
             scip: false,
+            parsers: PARSERS.to_string(),
             files: listed
                 .par_iter()
                 .zip(&texts)
