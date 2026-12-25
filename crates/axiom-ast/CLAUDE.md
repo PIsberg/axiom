@@ -118,6 +118,32 @@ inside a string literal often enough to matter.
 `tests/rust_tests_are_recognised.rs` pins both directions, including the string-literal case and
 that a function following a test is not one.
 
+### C and C++ are read by their braces, and a call is not a declaration
+
+`src/c_family.rs` replaced a parser that went by single lines and took one with a parenthesis that ended in
+`;` for a function. A call looks like that. So `helper(y);` in a body declared a second `helper`: the name was
+refused as ambiguous, and since the symbol stood where the call should have been, nothing led from a function
+to what it calls. A definition with its brace on the next line was not indexed at all (#137).
+
+Declarations are now read only where they can be, in a namespace, a type or the file, and a body is passed
+over. An `#else` starts from where its `#if` was, or the two spellings of one header open two braces and close
+one. A function at the margin while something is still open means that a macro held the brace, and reading
+starts again there. A prototype has the kind `declaration` and is dropped at the end of a scan when the tree
+defines the function, because the two are one function and one name.
+
+Checked on zstd 1.6.0 against the 2,030 definitions `gcc -aux-info` lists (2026-12-25): the old parser had
+1,299 of them and 1,208 more that do not exist, this one has 1,817. Those still missing have names that a
+macro puts together, and the 162 it has beside them are in branches for other platforms or are renamed by a
+macro.
+
+### A test is a test by the name of its file or directory, in whole words
+
+`is_test_path_or_file` is the one place that says which files are tests. C and TypeScript looked for "test"
+anywhere in the path, which `src/latest.c` and `src/inspector.ts` have, and the directories were looked for
+between two slashes, which `tests/a.rs` at the root does not have. Where a file declares its tests with a
+framework's macro, by GoogleTest, Catch2, doctest or Boost, those are the tests and its functions are helpers.
+The key has the name the framework runs the test by: `Suite.Name` or the title.
+
 ### A Go method belongs to its receiver
 
 A Go method declaration has no name before the first parenthesis, only the receiver.
