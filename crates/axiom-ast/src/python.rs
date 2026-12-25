@@ -119,8 +119,8 @@ struct Reader<'a> {
     module: Module,
 }
 
-/// Things in a file, each with its line.
-type ByLine<T> = Vec<(usize, T)>;
+/// Things in a file, each with where it is.
+type Placed<T> = Vec<(usize, T)>;
 
 struct Decorator {
     /// The last part of its name.
@@ -383,7 +383,8 @@ impl Reader<'_> {
 
     /// Find where a string names a fixture.
     fn find_named(&mut self) {
-        for i in 0..self.text.tokens.len() {
+        let mut i = 0;
+        while i < self.text.tokens.len() {
             let names = ["usefixtures", "getfixturevalue"];
             if self.text.is(i + 1, '(')
                 && names.iter().any(|name| self.text.is_word(i, name))
@@ -391,7 +392,11 @@ impl Reader<'_> {
                 && past > i + 2
             {
                 self.named.push((i, self.strings(i + 2, past - 1)));
+                // One in another was a part of what that one names.
+                i = past;
+                continue;
             }
+            i += 1;
         }
     }
 
@@ -638,7 +643,7 @@ impl Reader<'_> {
         }
         let this = self.imports.len();
         self.imports.push(Import {
-            written: self.text.written(at, end),
+            written: self.text.import(at, end),
             line: self.text.line(at),
         });
         self.extents.push(Extent {
@@ -709,8 +714,8 @@ impl Reader<'_> {
         if targets.is_empty() && self.variables.contains(word) {
             self.variable(at, end, word, false);
         }
-        for name in targets {
-            self.variable(at, end, &name, true);
+        for name in &targets {
+            self.variable(at, end, name, true);
         }
     }
 
@@ -768,10 +773,10 @@ impl Reader<'_> {
     }
 
     /// Every use of a bare name that means something this file declares or imports, by
-    /// what it means, and every mention of an import. Calls and capitalised names are
+    /// what it means and with its line, and where in the text an import is mentioned. Calls and capitalised names are
     /// found by `record_references`. This adds what is handed on without being called,
     /// what goes by another name here, and what is read from a module.
-    fn uses(&mut self) -> (ByLine<String>, ByLine<usize>) {
+    fn uses(&mut self) -> (Placed<String>, Placed<usize>) {
         for one in self.declared.iter().filter(|d| d.name.len() == 1) {
             let name = &one.name[0];
             self.means.insert(name.clone(), name.clone());
@@ -827,7 +832,7 @@ impl Reader<'_> {
                 let others = imports
                     .iter()
                     .filter(|one| self.imports[**one].line != line);
-                mentions.extend(others.map(|one| (line, *one)));
+                mentions.extend(others.map(|one| (start, *one)));
             }
         }
         (uses, mentions)
@@ -1232,7 +1237,7 @@ impl AstIndex {
         reader.read();
         let (uses, mentions) = reader.uses();
 
-        for one in &reader.declared {
+        for (i, one) in reader.declared.iter().enumerate() {
             let symbol = reader.key(&one.name);
             let short = one.name.last().map_or("", String::as_str);
             for base in &one.bases {
@@ -1242,16 +1247,20 @@ impl AstIndex {
                     self.register_inheritance(child, base_name);
                 }
             }
-            let from = mentions.partition_point(|(line, _)| *line < one.above);
-            let to = mentions.partition_point(|(line, _)| *line <= one.last);
-            let imports: BTreeSet<usize> = mentions[from..to].iter().map(|(_, i)| *i).collect();
-            let imports = imports.iter().map(|i| reader.imports[*i].written.clone());
+            // The last of those that one statement makes has them for all.
+            let next = reader.declared.get(i + 1);
+            let is_last = next.is_none_or(|next| (next.from, next.to) != (one.from, one.to));
+            let from = mentions.partition_point(|(at, _)| *at < one.from);
+            let to = mentions.partition_point(|(at, _)| *at < one.to && is_last);
+            let used = mentions.get(from..to).unwrap_or_default().iter();
+            let used: BTreeSet<usize> = used.map(|(_, i)| *i).collect();
+            let used = used.iter().map(|i| reader.imports[*i].written.clone());
             self.index_node_at(
                 &symbol,
                 one.kind,
                 &one.signature,
-                &reader.text.raw[one.from..one.to].iter().collect::<String>(),
-                imports.collect(),
+                &reader.text.body(one.from, one.to),
+                used.collect(),
                 Some((one.first, one.header)),
             );
             *nodes_count += 1;

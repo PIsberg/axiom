@@ -40,6 +40,17 @@ pub(crate) enum Owner {
     Nobody,
 }
 
+impl Owner {
+    /// The symbol that the code is, where it is one.
+    fn key(&self) -> Option<&str> {
+        match self {
+            Self::Symbol { key, .. } => Some(key),
+            Self::SetUp { symbol, .. } => symbol.as_deref(),
+            Self::Nobody => None,
+        }
+    }
+}
+
 /// Extents opened and closed while the lines of a file are gone through.
 struct Open<'a> {
     /// By where they start, an outer one before an inner.
@@ -54,13 +65,46 @@ struct Charged<'a> {
     tests: Option<&'a str>,
 }
 
+/// An outer one before an inner. Of two on the same lines the one recorded last is
+/// inside.
+fn in_order(extents: &[Extent]) -> Vec<&Extent> {
+    let mut all: Vec<&Extent> = extents.iter().collect();
+    all.sort_by_key(|e| (e.first, std::cmp::Reverse(e.last)));
+    all
+}
+
+/// Of two symbols that have a line in common, the one that is not charged with what is
+/// on it, and the one that is. `const a = f(), b = g();` has both on one line, and so
+/// has `a, b = f()`.
+fn on_one_line(extents: &[Extent]) -> Vec<(&str, &str)> {
+    let mut pairs = Vec::new();
+    // Each with the line on which it was last found to have another one.
+    let mut around: Vec<(&Extent, Option<usize>)> = Vec::new();
+    for next in in_order(extents) {
+        let line = next.first;
+        while around.last().is_some_and(|(e, _)| e.last < line) {
+            around.pop();
+        }
+        let of_line = around.iter_mut().rev();
+        let of_line =
+            of_line.take_while(|(e, on)| (e.first == line || e.last == line) && *on != Some(line));
+        for (other, on) in of_line {
+            *on = Some(line);
+            if let (Some(other), Some(next)) = (other.owner.key(), next.owner.key())
+                && other != next
+            {
+                pairs.push((other, next));
+            }
+        }
+        around.push((next, None));
+    }
+    pairs
+}
+
 impl<'a> Open<'a> {
     fn of(extents: &'a [Extent]) -> Self {
-        let mut waiting: Vec<&Extent> = extents.iter().collect();
-        // Stable, so of two on the same lines the one recorded last is inside.
-        waiting.sort_by_key(|e| (e.first, std::cmp::Reverse(e.last)));
         Self {
-            waiting: waiting.into_iter().peekable(),
+            waiting: in_order(extents).into_iter().peekable(),
             around: Vec::new(),
         }
     }
@@ -220,6 +264,9 @@ impl AstIndex {
                 {
                     add(whole, key);
                 }
+            }
+            for (one, other) in on_one_line(extents) {
+                add(one, &format!("{other}::"));
             }
 
             // Symbols of this file, ordered by where they start, so the owner

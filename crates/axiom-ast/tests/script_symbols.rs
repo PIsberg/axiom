@@ -574,3 +574,32 @@ fn a_minified_file_does_not_make_the_index_large() {
     let hash = |name: &str| index.get_symbol(name).expect(name).hash;
     assert_ne!(hash("f1"), hash("f2"));
 }
+
+/// `const { a, b } = make()` declares each of them, and all of it makes each.
+#[test]
+fn everything_a_statement_makes_depends_on_what_it_uses() {
+    let gate = "import { inner as key } from './key';
+function make() {}
+function other() {}
+
+export const { first, [key]: second, deep: { third = other() }, ...fourth } = make(), last = 1;
+export const [fifth, , sixth = 1] = other();
+";
+    let tests = ["first", "second", "third", "fourth", "fifth", "sixth"]
+        .map(|name| format!("it('{name}', () => {{ {name}.run(); }});\n"))
+        .concat();
+    let tests = format!("import {{ first }} from './gate';\n{tests}");
+    let index = indexed(&[("gate.js", gate), ("gate.test.js", &tests)]);
+    let named = |names: &[&str]| -> Vec<String> {
+        let test = |name: &&str| format!("gate.test.js::{name}");
+        names.iter().map(test).collect()
+    };
+    assert_eq!(
+        selected(&index, "gate.js::make", 2),
+        named(&["first", "fourth", "second", "third"])
+    );
+    assert_eq!(selected(&index, "gate.js::other", 2).len(), 6);
+    assert_eq!(kind(&index, "gate.js::last").as_deref(), Some("const"));
+    assert_eq!(kind(&index, "gate.js::deep"), None);
+    assert_eq!(kind(&index, "gate.js::key"), None);
+}

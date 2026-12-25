@@ -434,3 +434,33 @@ fn a_hash_covers_the_decorators_and_the_whole_body() {
         )
     );
 }
+
+/// One statement can make several things, and each of them is made by all of it.
+#[test]
+fn everything_a_statement_makes_depends_on_what_it_uses() {
+    let gate = "def make(): pass
+def other(): pass
+
+first, (second, *third) = make()
+fourth = fifth = other()
+";
+    let tests = "from gate import first, second, third, fourth, fifth
+
+
+def test_first(): first.run()
+def test_second(): second.run()
+def test_third(): third.run()
+def test_fourth(): fourth.run()
+def test_fifth(): fifth.run()
+";
+    let index = indexed(&[("gate.py", gate), ("test_gate.py", tests)]);
+    let named = |names: &[&str]| -> Vec<String> {
+        let test = |name: &&str| format!("test_gate.py::test_{name}");
+        names.iter().map(test).collect()
+    };
+    assert_eq!(
+        selected(&index, "make", 2),
+        named(&["first", "second", "third"])
+    );
+    assert_eq!(selected(&index, "other", 2), named(&["fifth", "fourth"]));
+}

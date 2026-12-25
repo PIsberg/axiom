@@ -10,7 +10,7 @@
 use crate::AstIndex;
 use crate::extents::{Extent, Owner};
 use crate::tokens::{DEEPEST, Kind, Strings, Text};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A word after which an expression goes on, whatever line it goes on.
 const UNFINISHED: [&str; 22] = [
@@ -237,6 +237,31 @@ impl Text {
         at
     }
 
+    /// The names that the pattern from token `from` up to `to` binds.
+    fn bound(&self, from: usize, to: usize) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut at = from;
+        while at < to {
+            if let Some(name) = self.name(at)
+                && ",}]=".chars().any(|mark| self.is(at + 1, mark))
+            {
+                names.push(name);
+                at += 1;
+            } else if self.is(at, '=') {
+                at = self.past_expression(at + 1, true).max(at + 1);
+            } else if self.is(at, '[')
+                && let Some(past) = self.past(at)
+                && self.is(past, ':')
+            {
+                // The key of a property, worked out.
+                at = past;
+            } else {
+                at += 1;
+            }
+        }
+        names
+    }
+
     /// The function that the expression from `i` up to `end` is, or that it hands
     /// to a wrapper such as `React.memo`.
     fn function_in(&self, i: usize, end: usize) -> Option<Function> {
@@ -374,10 +399,9 @@ struct Import {
 struct Declared {
     name: Vec<String>,
     kind: &'static str,
-    /// Lines counted from zero: of the declaration, and of the whole.
+    /// Lines counted from zero, of the declaration.
     first: usize,
     header: usize,
-    last: usize,
     /// Where it is in the text.
     span: (usize, usize),
     signature: String,
@@ -434,7 +458,7 @@ impl Reader<'_> {
             // What is exported from elsewhere is not used here.
             if !self.text.is_word(i, "export") {
                 self.imports.push(Import {
-                    written: self.text.written(i, end),
+                    written: self.text.import(i, end),
                     names: names.into_iter().map(|(name, _)| name).collect(),
                 });
             }
@@ -745,7 +769,6 @@ impl Reader<'_> {
             kind: "test",
             first,
             header: self.text.line(header).min(last),
-            last,
             span: (self.text.tokens[i].start, self.text.tokens[call.close].end),
             signature: self.text.written(i, header + 1),
             bases: Vec::new(),
@@ -848,7 +871,6 @@ impl Reader<'_> {
             kind,
             first,
             header,
-            last,
             span,
             signature,
             bases,
@@ -1105,7 +1127,11 @@ impl Reader<'_> {
                     .text
                     .past_expression(after + 1, true)
                     .min(to.max(after + 1));
-                self.variable(begin, after + 1, end, name, is_const, around);
+                if name.is_none() {
+                    self.taken_apart(begin, at, after + 1, end, is_const, around);
+                } else {
+                    self.variable(begin, after + 1, end, name, is_const, around);
+                }
             }
             if !self.text.is(end, ',') || end >= to {
                 return end;
@@ -1113,6 +1139,38 @@ impl Reader<'_> {
             at = end + 1;
             begin = at;
         }
+    }
+
+    /// The variables of `const { a, b: [c] } = ...`, whose pattern starts at `open`.
+    fn taken_apart(
+        &mut self,
+        start: usize,
+        open: usize,
+        value: usize,
+        end: usize,
+        is_const: bool,
+        around: &Around,
+    ) {
+        let is_local = self.has_cases || around.part_of.is_some();
+        let names = match self.text.past(open) {
+            Some(past) if !is_local => self.text.bound(open, past),
+            _ => Vec::new(),
+        };
+        let Some(last) = names.last() else {
+            return self.walk(value, end, around);
+        };
+        let kind = if is_const { "const" } else { "variable" };
+        // Each of the names has the header, so a long one is not for keeping.
+        let is_short = self.text.is_short(start, value);
+        let header = if is_short { value } else { start + 1 };
+        for name in &names {
+            self.declare(around.with(name), kind, start, header, end, vec![]);
+        }
+        let inside = Around {
+            names: around.with(last),
+            part_of: Some(self.key(&around.with(last))),
+        };
+        self.walk(value, end, &inside);
     }
 
     /// A variable with the value from token `value` up to `end`.
@@ -1234,20 +1292,19 @@ impl Reader<'_> {
         Some(end)
     }
 
-    /// The lines that mention each name that is imported, in order.
-    fn mentioned(&self) -> HashMap<String, Vec<usize>> {
-        let mut lines: HashMap<String, Vec<usize>> = HashMap::new();
-        for name in self.imports.iter().flat_map(|import| &import.names) {
-            lines.insert(name.clone(), Vec::new());
+    /// Where the text mentions which of the imports, by the name each is bound to.
+    fn mentions(&self) -> Vec<(usize, usize)> {
+        let mut bound: HashMap<&str, usize> = HashMap::new();
+        for (i, import) in self.imports.iter().enumerate() {
+            bound.extend(import.names.iter().map(|name| (name.as_str(), i)));
         }
-        for (i, token) in self.text.tokens.iter().enumerate() {
-            if let Some(word) = self.text.word(i)
-                && let Some(lines) = lines.get_mut(&word)
-            {
-                lines.push(token.line);
-            }
-        }
-        lines
+        let words = self.text.tokens.iter().enumerate();
+        words
+            .filter_map(|(i, token)| {
+                let import = bound.get(self.text.word(i)?.as_str())?;
+                Some((token.start, *import))
+            })
+            .collect()
     }
 
     /// Every use of a bare name that means something this file declares or
@@ -1355,7 +1412,7 @@ impl AstIndex {
                 .is_some_and(|rest| !rest.starts_with(|c: char| c.is_lowercase()))
         };
 
-        let mentioned = reader.mentioned();
+        let mentions = reader.mentions();
         let Reader {
             text,
             declared,
@@ -1373,18 +1430,19 @@ impl AstIndex {
         };
         // Of the imports, those it uses, and those that are there to be run. All of
         // them on every test were 3.7 MB of one project's index of 13.
-        let imports_of = |one: &Declared| -> Vec<String> {
-            let uses = |name: &String| {
-                mentioned.get(name).is_some_and(|lines| {
-                    let next = lines.partition_point(|line| *line < one.first);
-                    lines.get(next).is_some_and(|line| *line <= one.last)
-                })
-            };
-            let used = imports
-                .iter()
-                .filter(|import| import.names.iter().any(uses));
-            let used = used.map(|import| import.written.clone());
-            run_for(one).into_iter().chain(used).collect()
+        let imports_of = |i: usize| -> Vec<String> {
+            let one = &declared[i];
+            let mut all = run_for(one);
+            // The last of those that one statement makes has them for all.
+            let next = declared.get(i + 1);
+            if next.is_some_and(|next| next.span == one.span) {
+                return all;
+            }
+            let from = mentions.partition_point(|(at, _)| *at < one.span.0);
+            let to = mentions.partition_point(|(at, _)| *at < one.span.1);
+            let used: BTreeSet<usize> = mentions[from..to].iter().map(|(_, i)| *i).collect();
+            all.extend(used.iter().map(|i| imports[*i].written.clone()));
+            all
         };
         let defined: HashSet<(&[String], &str)> = declared
             .iter()
@@ -1392,7 +1450,7 @@ impl AstIndex {
             .map(|d| (d.name.as_slice(), d.kind))
             .collect();
         let mut headers: HashSet<&[String]> = HashSet::new();
-        for one in &declared {
+        for (i, one) in declared.iter().enumerate() {
             // The signatures of an overload say how to call the one that has a
             // body, and are no functions of their own.
             if one.is_header
@@ -1418,8 +1476,8 @@ impl AstIndex {
                 if is_test { "test" } else { one.kind },
                 &one.signature,
                 // Its own text and not its lines, of which a minified file has one.
-                &text.raw[one.span.0..one.span.1].iter().collect::<String>(),
-                imports_of(one),
+                &text.body(one.span.0, one.span.1),
+                imports_of(i),
                 Some((one.first, one.header)),
             );
             *nodes_count += 1;

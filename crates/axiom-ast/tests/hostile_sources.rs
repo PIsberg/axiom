@@ -257,6 +257,72 @@ fn two_long_lists_do_not_multiply() {
                 count(DEEP, "f#", ", "),
             ),
         ),
+        // One import and what uses it, and one statement that declares many things.
+        (
+            "py",
+            format!(
+                "from a import {}\n{}",
+                list("f#", ", "),
+                list("def g#(): f#()", "\n")
+            ),
+        ),
+        (
+            "ts",
+            format!(
+                "import {{ {} }} from 'a';\n{}",
+                list("f#", ", "),
+                list("function g#() {{ f#(); }}", "\n")
+            ),
+        ),
+        ("py", format!("{} = 1", count(DEEP, "a#", " = "))),
+        (
+            "ts",
+            format!("const {{ {} }} = a();", count(DEEP, "a#", ", ")),
+        ),
+        (
+            "ts",
+            format!(
+                "{} {}",
+                list("import { a# } from 'a#';", " "),
+                list("function f#() { }", " ")
+            ),
+        ),
+        (
+            "ts",
+            format!(
+                "{}\n{}",
+                count(DEEP, "import { a# } from 'a#';", "\n"),
+                count(DEEP, "function f#() { a#(); }", "\n")
+            ),
+        ),
+        (
+            "ts",
+            format!(
+                "{}\n{}",
+                list("import { a } from 'a#';", "\n"),
+                list("function f#() { a(); }", "\n")
+            ),
+        ),
+        ("ts", format!("const {} = 1;", count(DEEP, "a# = 1", ", "))),
+        ("ts", format!("{} = 1;", count(DEEP, "exports.a#", " = "))),
+        ("c", format!("int {};", count(DEEP, "a#", ", "))),
+        // Everything on one line.
+        (
+            "ts",
+            format!(
+                "{} {}",
+                count(DEEP, "function f#() { }", " "),
+                count(DEEP, "const a# = f#();", " ")
+            ),
+        ),
+        (
+            "py",
+            format!("from b import *\n{}", count(DEEP, "a# = f#()", "; ")),
+        ),
+        (
+            "py",
+            format!("{}{}", "usefixtures(".repeat(DEEP), ")".repeat(DEEP)),
+        ),
         // Set-up code and the tests it runs for.
         (
             "test.js",
@@ -359,7 +425,6 @@ fn two_long_lists_do_not_multiply() {
             .filter_map(|key| index.get_symbol(&key))
             .map(|node| node.dependencies.iter().map(String::len).sum::<usize>())
             .sum();
-        eprintln!("{i} {ext} {took:?} {kept} {}", text.len());
         if took > Duration::from_secs(60) || kept > 20_000_000 {
             let size = text.len();
             failed.push(format!(

@@ -4,7 +4,7 @@
 //! is anything a repository can hold, so nothing here calls itself for each
 //! bracket or reads to the end of the file for each of them.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 /// How the strings of a language are written.
 #[derive(Clone, Copy, PartialEq)]
@@ -52,6 +52,8 @@ pub(crate) struct Text {
     /// How many more tokens may be looked at to find where something ends.
     steps: Cell<usize>,
     strings: Strings,
+    /// The last long body that was asked for, by where it is.
+    digest: RefCell<Option<(usize, usize, String)>>,
 }
 
 pub(crate) fn in_name(c: char) -> bool {
@@ -92,6 +94,7 @@ impl Text {
             closes: Vec::new(),
             steps: Cell::new(0),
             strings,
+            digest: RefCell::new(None),
         };
         text.tokenize();
         text.match_brackets();
@@ -370,6 +373,39 @@ impl Text {
         });
         let text: String = self.raw[first.start..end.max(first.start)].iter().collect();
         text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// What an import says, for each declaration that uses it: as it was written, or
+    /// both ends of it and a digest when it is long. One that names 3,000 things is
+    /// used in 3,000 places.
+    pub(crate) fn import(&self, from: usize, to: usize) -> String {
+        const END: usize = 50;
+        let all = self.written(from, to);
+        if all.len() <= 4 * END {
+            return all;
+        }
+        let head = &all[..all.floor_char_boundary(END)];
+        let tail = &all[all.ceil_char_boundary(all.len() - END)..];
+        let digest = blake3::hash(all.as_bytes()).to_hex();
+        format!("{head} ... {tail} [{}]", &digest[..12])
+    }
+
+    /// What stands for the text from `start` up to `end` in the hash of a declaration.
+    /// Of a long one that is a digest, made once for all that one statement declares.
+    pub(crate) fn body(&self, start: usize, end: usize) -> String {
+        let text = || self.raw[start..end].iter().collect::<String>();
+        if end - start <= 1_000 {
+            return text();
+        }
+        let mut last = self.digest.borrow_mut();
+        match &*last {
+            Some((from, to, digest)) if (*from, *to) == (start, end) => digest.clone(),
+            _ => {
+                let digest = blake3::hash(text().as_bytes()).to_hex().to_string();
+                *last = Some((start, end, digest.clone()));
+                digest
+            }
+        }
     }
 
     /// The token after the type arguments that open at `i`.

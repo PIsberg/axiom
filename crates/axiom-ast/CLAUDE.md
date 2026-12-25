@@ -177,7 +177,8 @@ Four rules came with it:
 - **`src/extents.rs` says whose code a line is.** The last symbol declared above it is still the answer where a
   parser records nothing. A `beforeEach`, the body of a `describe` and the top of the file are charged to every
   test under them. They were charged to the test above. A line in a nested function counts for the functions
-  around it as well, and an import counts for nobody.
+  around it as well, and an import counts for nobody. Lines are all it knows, so where two symbols have one in
+  common, `const a = f(), b = g()` or `a, b = f()`, the last is charged and `on_one_line` gives the others all it has.
 - **A constructor is called by the name of its type.** `names_of` adds that name, for `constructor` and
   `__init__` alike.
 - **What a bare name means is read from the file's own imports.** `app.get('/', handler)` uses `handler` without
@@ -229,7 +230,9 @@ Two more ways were found by looking for the pattern after a second review. **Two
 two lists, and charge a limit for what is written and not for what is read: a third review found one name that
 3,000 imports end in, and one method that gives 3,000 types to each of its 3,000 callers. Set-up code and the tests
 it runs for are such a pair in every language, which is what `share` is for: the first test gets it all, and the
-others have what the first one has. **A name that is copied for everything below it:** a key has the names of what is around it, so a class
+others have what the first one has. An import that names 3,000 things and its 3,000 users are another, and so is
+`a0 = a1 = ... = 1` with the hash of the statement for each name; `Text::import` and `Text::body` keep a digest of
+what is long. **A name that is copied for everything below it:** a key has the names of what is around it, so a class
 with a name of 20 KB and 3,000 methods made 60 MB of keys. A name of over `LONGEST_NAME` bytes is none, a title
 is cut there, and `fits` holds every key to `LONGEST_KEY` beyond the path of its file.
 
