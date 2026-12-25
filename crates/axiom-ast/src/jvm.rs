@@ -11,8 +11,9 @@
 
 use crate::AstIndex;
 use crate::extents::{Extent, Owner};
-use crate::jvm_uses::{Import, Unit, Uses};
+use crate::jvm_uses::{Given, Import, Unit, Uses};
 use crate::tokens::{DEEPEST, Kind, Strings, Text};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Language {
@@ -141,9 +142,8 @@ struct Reader<'a> {
     declared: Vec<Declared>,
     /// All that a declaration in the file can use by a name, or that runs for it.
     units: Vec<Unit>,
-    /// A type, the name of a method or a field in it, and a type that this gives to who
-    /// calls or reads it.
-    gives: Vec<(String, String, String)>,
+    /// A type, and what methods or fields in it give to who calls or reads them.
+    gives: Vec<(String, Given)>,
     /// A type, and what is given to it by a framework.
     injected: Vec<(String, String)>,
     depth: usize,
@@ -170,7 +170,10 @@ impl Reader<'_> {
     fn name(&self, i: usize) -> Option<String> {
         self.text
             .name(i)
-            .filter(|name| AstIndex::is_valid_identifier(name) || name.contains('$'))
+            .filter(|name| {
+                let has_dollar = || name.contains('$') && name.len() <= AstIndex::LONGEST_NAME;
+                AstIndex::is_valid_identifier(name) || has_dollar()
+            })
             .or_else(|| self.in_backticks(i))
     }
 
@@ -297,7 +300,7 @@ impl Reader<'_> {
             return end;
         };
         if text.is_word(declared, "package") {
-            self.package = self.dotted(declared + 1, at);
+            self.add_package(declared + 1, at);
             return end;
         }
         if text.is_word(declared, "import") {
@@ -437,6 +440,19 @@ impl Reader<'_> {
         self.units.len() - 1
     }
 
+    /// Record the package that is named from token `from` up to `to`. A Scala file can
+    /// have several, one in the other.
+    fn add_package(&mut self, from: usize, to: usize) {
+        let named = self.dotted(from, to);
+        let whole = match self.package.as_str() {
+            "" => named,
+            package => format!("{package}.{named}"),
+        };
+        if whole.len() <= AstIndex::LONGEST_NAME {
+            self.package = whole;
+        }
+    }
+
     /// Record what is imported from token `from` up to `to`: a path, or in Scala
     /// several with one start, any of which can get another name.
     fn import(&mut self, from: usize, to: usize) {
@@ -448,6 +464,12 @@ impl Reader<'_> {
         let mut at = from;
         while at <= to {
             let is_end = at == to || text.is(at, ',') || text.is(at, '}');
+            // Nobody writes one that long, and what is in front of a list of names is
+            // copied for each of them. Without it a name still means itself.
+            if path.len() > AstIndex::LONGEST_NAME {
+                path.clear();
+                name = None;
+            }
             if is_end && !path.is_empty() {
                 let last = path.rsplit('.').next().unwrap_or(&path);
                 let is_all = matches!(last, "*" | "_" | "given");
@@ -580,14 +602,10 @@ impl Reader<'_> {
         match word.as_str() {
             "package" | "import" => {
                 let end = self.end_of_statement(at + 1, to, indent);
-                let named = self.dotted(at + 1, end);
                 if word == "import" {
                     self.import(at + 1, end);
-                } else if self.package.is_empty() {
-                    self.package = named;
                 } else {
-                    // Scala adds them up.
-                    self.package = format!("{}.{named}", self.package);
+                    self.add_package(at + 1, end);
                 }
                 end
             }
@@ -928,14 +946,14 @@ impl Reader<'_> {
     /// Record that `names`, in the type around them, give the types that are named from
     /// token `from` up to `to`: `Door` and `Gate` for `Map<Door, List<Gate>>`.
     fn give(&mut self, around: &Around, names: &[String], from: usize, to: usize) {
-        for i in from..to.min(self.text.tokens.len()) {
-            let Some(given) = self.text.name(i).filter(|word| is_upper(word)) else {
-                continue;
+        let all = (from..to.min(self.text.tokens.len())).filter_map(|i| self.text.name(i));
+        let types: BTreeSet<String> = all.filter(|word| is_upper(word)).collect();
+        if !types.is_empty() && !names.is_empty() {
+            let given = Given {
+                names: names.to_vec(),
+                types: types.into_iter().collect(),
             };
-            for name in names {
-                let one = (around.name.clone(), name.clone(), given.clone());
-                self.gives.push(one);
-            }
+            self.gives.push((around.name.clone(), given));
         }
     }
 
@@ -1152,11 +1170,14 @@ impl AstIndex {
         }
         {
             let mut all = self.gives.write().unwrap();
-            for (of, name, given) in gives {
-                all.entry(of).or_default().push((name, given));
+            for (of, given) in gives {
+                all.entry(of).or_default().push(given);
             }
         }
         let mut extents = Vec::new();
+        // The one that has all that the file mentions, for those that would have to have
+        // it too: when following took too long, and there is no type to fall back on.
+        let mut has_all: Option<String> = None;
         for one in declared {
             if one.of.is_empty() {
                 continue;
@@ -1167,24 +1188,29 @@ impl AstIndex {
                 None => of,
             };
             let mut deps = uses.by(one.unit);
-            if uses.was_cut
-                && let Some(around) = uses.outermost(one.unit)
-            {
-                deps.push(format!("{}::", in_package(around)));
-            }
-            if one.member.is_none() {
-                for import in &imports {
-                    if !deps.contains(&import.path) {
-                        deps.push(import.path.clone());
+            if uses.was_cut {
+                match (uses.outermost(one.unit), &has_all) {
+                    (Some(around), _) => deps.push(format!("{}::", in_package(around))),
+                    (None, Some(other)) => deps.push(format!("{other}::")),
+                    (None, None) => {
+                        deps = uses.all();
+                        has_all = Some(key.clone());
                     }
                 }
             }
+            // In order but for what was added last.
+            let ordered = deps.len().saturating_sub(1);
             for base in &one.bases {
                 let short = base.rsplit('.').next().unwrap_or(base);
                 for parent in [base.as_str(), short] {
                     self.register_inheritance(&key, parent);
                     self.register_inheritance(&one.of, parent);
-                    if !deps.iter().any(|dep| dep == parent) {
+                    let (known, added) = deps.split_at(ordered);
+                    let is_there = known
+                        .binary_search_by(|dep| dep.as_str().cmp(parent))
+                        .is_ok()
+                        || added.iter().any(|dep| dep == parent);
+                    if !is_there {
                         deps.push(parent.to_string());
                     }
                 }

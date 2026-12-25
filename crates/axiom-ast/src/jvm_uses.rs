@@ -38,12 +38,12 @@ pub(crate) struct Import {
 }
 
 impl Import {
-    /// What it stands for: each type in its path, in short and in full, and the
-    /// function that it ends in.
+    /// What it stands for: the last types in its path, in short and in full, and the
+    /// function that it ends in. Nobody has types in types in more types than that.
     fn means(&self) -> Vec<String> {
         let parts: Vec<&str> = self.path.split('.').collect();
         let mut found = Vec::new();
-        for (i, part) in parts.iter().enumerate() {
+        for (i, part) in parts.iter().enumerate().skip(parts.len().saturating_sub(6)) {
             let is_last = i + 1 == parts.len();
             if part.starts_with(char::is_uppercase) || (is_last && *part != "*") {
                 found.push(part.to_string());
@@ -52,6 +52,14 @@ impl Import {
         }
         found
     }
+}
+
+/// What a method, a field or several fields in one statement give to who calls or reads
+/// them. Kept as two lists, because each name with each type takes the product of them.
+#[derive(Default)]
+pub(crate) struct Given {
+    pub(crate) names: Vec<String>,
+    pub(crate) types: Vec<String>,
 }
 
 pub(crate) struct Uses<'a> {
@@ -67,10 +75,14 @@ pub(crate) struct Uses<'a> {
     imported: HashMap<&'a str, Vec<String>>,
     /// What `import static a.Gate.*` brings, which can be used by any name.
     everywhere: Vec<String>,
+    /// All imports as they are written.
+    imports: &'a [Import],
     text: &'a Text,
-    /// How many more words may be looked at. A file in which everything uses
-    /// everything would take the square of its size.
+    /// How many more words may be looked at.
     steps: usize,
+    /// How many more names may be given to the declarations of this file for what they
+    /// do not mention themselves.
+    names_left: usize,
     /// Whether the last declaration asked about would have taken more than were left.
     pub(crate) was_cut: bool,
     found: Marked,
@@ -115,8 +127,15 @@ impl Marked {
 /// `known_names` to say what type comes out of that.
 const CALLED: &str = "()";
 
-/// The most words that are looked at for one file, which takes under a second.
+/// The most words that are looked at for one file, and the most names that its
+/// declarations get.
+///
+/// A file in which everything uses everything would take the square of its size. Of
+/// 6,000 files this was tried on, the JDK's `Collections` takes the most steps, 10
+/// million, and javac's `JCTree` the most names, 700,000. A limit in proportion to the
+/// file, 200 steps for each word, cut 2,600 methods of the JDK short.
 const MOST_STEPS: usize = 50_000_000;
+const MOST_NAMES: usize = 3_000_000;
 
 fn in_name(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -202,7 +221,8 @@ impl<'a> Uses<'a> {
             }
         }
         Self {
-            steps: (found.len() * 200).min(MOST_STEPS),
+            steps: MOST_STEPS,
+            names_left: MOST_NAMES,
             was_cut: false,
             found: Marked::up_to(names.len()),
             seen: Marked::up_to(units.len()),
@@ -214,19 +234,20 @@ impl<'a> Uses<'a> {
             first,
             imported,
             everywhere,
+            imports,
             text,
         }
     }
 
-    /// What one of the units depends on, in order.
+    /// What one of the units depends on, in order. A type has what its file imports, too.
     pub(crate) fn by(&mut self, unit: usize) -> Vec<String> {
         let one = &self.units[unit];
-        let mut deps: BTreeSet<String> = self.everywhere.iter().cloned().collect();
+        let is_type = one.body.is_some();
         self.was_cut = false;
         self.found.clear();
         self.seen.clear();
-        if one.body.is_some() {
-            // A type stands for all that is in it.
+        if is_type {
+            // It stands for all that is in it.
             for at in self.between(one.span) {
                 self.found.insert(self.words[at].1);
             }
@@ -235,13 +256,44 @@ impl<'a> Uses<'a> {
             let mut around = one.of;
             while let Some(i) = around {
                 self.seen.insert(i);
-                deps.extend(self.units[i].names.iter().cloned());
                 around = self.units[i].of;
             }
             self.follow(unit);
         }
 
-        for id in &self.found.all {
+        let mut deps = self.meant(&self.found.all);
+        let mut around = one.of.filter(|_| !is_type);
+        while let Some(i) = around {
+            deps.extend(self.units[i].names.iter().cloned());
+            around = self.units[i].of;
+        }
+        let imports = if is_type { self.imports.len() } else { 0 };
+        if self.may_name(self.everywhere.len() + imports) {
+            deps.extend(self.everywhere.iter().cloned());
+            let imports = self.imports[..imports].iter();
+            deps.extend(imports.map(|import| import.path.clone()));
+        }
+        if is_type {
+            for name in &one.names {
+                deps.remove(name);
+            }
+        }
+        deps.into_iter().collect()
+    }
+
+    /// Everything that the file mentions.
+    pub(crate) fn all(&self) -> Vec<String> {
+        let all: Vec<usize> = (0..self.names.len()).collect();
+        let mut deps = self.meant(&all);
+        deps.extend(self.everywhere.iter().cloned());
+        deps.extend(self.imports.iter().map(|import| import.path.clone()));
+        deps.into_iter().collect()
+    }
+
+    /// What the names stand for in this file.
+    fn meant(&self, names: &[usize]) -> BTreeSet<String> {
+        let mut deps = BTreeSet::new();
+        for id in names {
             let name = &self.names[*id];
             match self.imported.get(name.as_str()) {
                 Some(means) => deps.extend(means.iter().cloned()),
@@ -250,12 +302,7 @@ impl<'a> Uses<'a> {
                 }
             }
         }
-        if one.body.is_some() {
-            for name in &one.names {
-                deps.remove(name);
-            }
-        }
-        deps.into_iter().collect()
+        deps
     }
 
     /// The type around all that is around one of the units.
@@ -281,6 +328,14 @@ impl<'a> Uses<'a> {
         let is_left = self.steps > count;
         self.was_cut |= !is_left;
         self.steps = self.steps.saturating_sub(count + 1);
+        is_left
+    }
+
+    /// Whether `count` more names may be given.
+    fn may_name(&mut self, count: usize) -> bool {
+        let is_left = self.names_left >= count;
+        self.was_cut |= !is_left;
+        self.names_left = self.names_left.saturating_sub(count);
         is_left
     }
 
@@ -311,6 +366,7 @@ impl<'a> Uses<'a> {
         loop {
             while let Some(range) = ranges.pop() {
                 let words = self.between(range);
+                let already = self.found.all.len();
                 if !self.step(words.len()) && range != own {
                     return;
                 }
@@ -323,6 +379,10 @@ impl<'a> Uses<'a> {
                     if count > 0 && self.step(count) {
                         waiting.extend(&self.named[id]);
                     }
+                }
+                let more = self.found.all.len() - already;
+                if range != own && !self.may_name(more) {
+                    return;
                 }
             }
             let Some(next) = waiting.pop() else {
@@ -357,8 +417,10 @@ pub(crate) struct Tree<'a> {
     pub(crate) known: &'a HashSet<&'a str>,
     /// The functions that are in no type, by their names.
     functions: HashMap<&'a str, Vec<&'a str>>,
-    /// What the methods and fields of a type give: type, name, types.
-    gives: HashMap<&'a str, BTreeMap<&'a str, Vec<&'a str>>>,
+    /// What the methods and fields of a type give, by type and name.
+    gives: HashMap<&'a str, BTreeMap<&'a str, Vec<&'a Given>>>,
+    /// The same whatever the type.
+    given: HashMap<&'a str, Vec<&'a Given>>,
     above: &'a HashMap<String, Vec<String>>,
 }
 
@@ -370,7 +432,7 @@ impl<'a> Tree<'a> {
     pub(crate) fn of(
         nodes: &'a HashMap<String, AstNode>,
         known: &'a HashSet<&'a str>,
-        gives: &'a HashMap<String, Vec<(String, String)>>,
+        gives: &'a HashMap<String, Vec<Given>>,
         above: &'a HashMap<String, Vec<String>>,
     ) -> Self {
         let mut functions: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -382,12 +444,14 @@ impl<'a> Tree<'a> {
                 functions.entry(name).or_default().push(key);
             }
         }
-        let mut by_type: HashMap<&str, BTreeMap<&str, Vec<&str>>> = HashMap::new();
+        let mut by_type: HashMap<&str, BTreeMap<&str, Vec<&Given>>> = HashMap::new();
+        let mut by_name: HashMap<&str, Vec<&Given>> = HashMap::new();
         for (of, members) in gives {
             let of = by_type.entry(of).or_default();
-            for (name, given) in members {
-                if known.contains(given.as_str()) {
+            for given in members {
+                for name in &given.names {
                     of.entry(name).or_default().push(given);
+                    by_name.entry(name).or_default().push(given);
                 }
             }
         }
@@ -396,6 +460,7 @@ impl<'a> Tree<'a> {
             known,
             functions,
             gives: by_type,
+            given: by_name,
             above,
         }
     }
@@ -450,13 +515,12 @@ impl<'a> Tree<'a> {
 
     /// What a Java, Kotlin or Scala declaration depends on, of what `uses` says: what
     /// some file here declares, and for a type what its file imports as well.
-    pub(crate) fn known_names(&self, key: &str, uses: &[String]) -> Vec<String> {
+    pub(crate) fn known_names<'b>(&'b self, key: &'b str, uses: &'b [String]) -> Vec<String> {
         let is_type = !key.contains("::");
         let mut kept: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::from([key.to_string()]);
-        let mut keep = |name: &str| {
-            if !seen.contains(name) {
-                seen.insert(name.to_string());
+        let mut seen: HashSet<&str> = HashSet::from([key]);
+        let mut keep = |name| {
+            if seen.insert(name) {
                 kept.push(name.to_string());
             }
         };
@@ -503,8 +567,10 @@ impl<'a> Tree<'a> {
     /// another one gave. `door.check().verdict` mentions neither the report that is
     /// checked nor its verdict, and depends on both.
     fn given_by<'b>(&'b self, calls: &BTreeSet<&str>, mut types: Vec<&'b str>) -> Vec<&'b str> {
-        let mut found = Vec::new();
         let mut seen: HashSet<&str> = types.iter().copied().collect();
+        // Each only once, however many of its names are called.
+        let mut found: Vec<&Given> = Vec::new();
+        let mut had: HashSet<*const Given> = HashSet::new();
         let mut left = LOOKUPS;
         while let Some(of) = types.pop() {
             // It can be declared by any type above.
@@ -518,16 +584,18 @@ impl<'a> Tree<'a> {
             };
             let count = calls.len().min(members.len());
             if left < count {
+                // Too many to look at. What has the name of a call is what it gives,
+                // whatever type it is of.
+                let all = calls.iter().filter_map(|call| self.given.get(call));
+                let all = all.flatten().copied();
+                found.extend(all.filter(|given| had.insert(std::ptr::from_ref(*given))));
                 break;
             }
             left -= count;
-            let mut give = |given: &Vec<&'b str>| {
-                for one in given {
-                    found.push(*one);
-                    if seen.insert(one) {
-                        types.push(one);
-                    }
-                }
+            let already = found.len();
+            let mut give = |given: &Vec<&'b Given>| {
+                let given = given.iter().copied();
+                found.extend(given.filter(|given| had.insert(std::ptr::from_ref(*given))));
             };
             if calls.len() < members.len() {
                 let called = calls.iter().filter_map(|call| members.get(call));
@@ -536,7 +604,14 @@ impl<'a> Tree<'a> {
                 let called = members.iter().filter(|(name, _)| calls.contains(*name));
                 called.for_each(|(_, given)| give(given));
             }
+            for one in found[already..].iter().flat_map(|given| &given.types) {
+                if self.known.contains(one.as_str()) && seen.insert(one) {
+                    types.push(one);
+                }
+            }
         }
-        found
+        let all = found.into_iter().flat_map(|given| &given.types);
+        let types = all.map(String::as_str);
+        types.filter(|one| self.known.contains(one)).collect()
     }
 }

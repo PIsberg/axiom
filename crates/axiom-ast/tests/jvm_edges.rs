@@ -359,3 +359,55 @@ fn a_method_has_what_it_reads_from_what_it_calls() {
     }
     assert!(selected(&index, "b.Tag", 1).is_empty());
 }
+
+/// The same for functions that are in no type: there is nothing around them to fall
+/// back on but the file.
+#[test]
+fn a_large_file_of_functions_costs_no_test() {
+    let calls: String = (0..800).map(|i| format!("m{i}(); ")).collect();
+    let functions: String = (0..800)
+        .map(|i| format!("fun m{i}() {{ {calls} T{i}() }}\n"))
+        .collect();
+    let types: String = (0..800).map(|i| format!("class T{i}\n")).collect();
+    let tests = "@Test fun it() { m7() }\n@Test fun also() { m8() }\n";
+    let index = indexed(&[
+        (
+            "a/LargeTest.kt",
+            &format!("package a\n\n{functions}{tests}"),
+        ),
+        ("a/T.kt", &format!("package a\n\n{types}")),
+    ]);
+    for i in [0, 399, 799] {
+        let tests = selected(&index, &format!("a.T{i}"), 1);
+        assert_eq!(tests, ["a.LargeTest::also", "a.LargeTest::it"], "T{i}");
+    }
+}
+
+/// A method that calls more on more types than are looked up has whatever anything of
+/// those names gives.
+#[test]
+fn a_method_that_calls_too_much_misses_nothing() {
+    let methods: String = (1..250)
+        .map(|i| format!("    void m{i}() {{}}\n"))
+        .collect();
+    let types: String = (0..250)
+        .map(|i| {
+            let first = if i % 249 == 0 { "Far" } else { "void" };
+            format!("class T{i} {{\n    {first} m0() {{}}\n{methods}}}\n")
+        })
+        .collect();
+    let mentions: String = (0..250)
+        .map(|i| format!("a(T{i}.class); x.m{i}(); "))
+        .collect();
+    let index = indexed(&[
+        (
+            "a/T.java",
+            &format!("package a;\n\n{types}\nclass Far {{}}\n"),
+        ),
+        (
+            "a/MuchTest.java",
+            &format!("package a;\n\nclass MuchTest {{\n    @Test void it() {{ {mentions} }}\n}}\n"),
+        ),
+    ]);
+    assert_eq!(selected(&index, "a.Far", 1), ["a.MuchTest::it"]);
+}

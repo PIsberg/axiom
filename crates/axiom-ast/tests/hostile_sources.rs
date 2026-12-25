@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 const DEEP: usize = 60_000;
 
+/// How long each of two lists is that could multiply.
+const MANY: usize = 3_000;
+
 /// What opens one level, what closes it, and what goes in the middle.
 const NESTED: [(&str, &str, &str); 18] = [
     ("#if a\n", "#endif\n", "int b(int c);\n"),
@@ -90,4 +93,153 @@ fn a_comment_is_not_closed_by_its_own_star() {
         "/*/\n` opens nothing\n*/\nfunction after() {}\n/**/ function last() {}\n",
     )]);
     assert_eq!(index.symbol_paths(), ["src/a.js::after", "src/a.js::last"]);
+}
+
+/// A key has the names of what is around it. One long name, or a name at every level,
+/// is not copied into the keys of all that is below.
+#[test]
+fn a_long_name_is_not_in_every_key_below_it() {
+    let long = "a".repeat(20_000);
+    let list = |one: &str| {
+        let all: Vec<String> = (0..MANY)
+            .map(|i| one.replace('#', &i.to_string()))
+            .collect();
+        all.join("\n")
+    };
+    let nested = |open: &str| list(open) + "\n" + &"}\n".repeat(MANY);
+    let shapes = [
+        ("java", format!("package {long};\n{}", list("class C# {}"))),
+        (
+            "java",
+            format!("class {long} {{\n{}\n}}", list("void f#() {}")),
+        ),
+        ("java", nested("class C# { void f#() {}")),
+        ("scala", list("package a#\nclass C#")),
+        (
+            "kt",
+            format!(
+                "class A {{\nfun `{long}`() {{}}\n}}\n{}",
+                list("fun f#() = A()")
+            ),
+        ),
+        (
+            "test.ts",
+            format!(
+                "describe('{long}', () => {{\n{}\n}});",
+                list("it('t#', () => {});")
+            ),
+        ),
+        ("ts", format!("class {long} {{\n{}\n}}", list("m#() {}"))),
+        (
+            "test.ts",
+            nested("describe('d#', () => { it('t#', () => {});").replace('}', "});"),
+        ),
+        (
+            "cpp",
+            format!("namespace {long} {{\n{}\n}}", list("void f#() {}")),
+        ),
+        ("cpp", nested("namespace n# { void f#() {}")),
+        (
+            "rs",
+            format!("mod {long} {{\n{}\n}}", list("    fn f#() {}")),
+        ),
+        ("rs", nested("mod m# {\nfn f#() {}")),
+        (
+            "py",
+            format!("class {long}:\n{}", list("    def f#(self):\n        pass")),
+        ),
+        (
+            "go",
+            format!(
+                "package a\n\ntype {long} struct {{}}\n{}",
+                list("func F#() {}")
+            ),
+        ),
+    ];
+    for (i, (ext, text)) in shapes.iter().enumerate() {
+        let index = indexed(&[(&format!("a/deep.{ext}"), text)]);
+        let keys: usize = index.symbol_paths().iter().map(String::len).sum();
+        assert!(
+            keys < 40 * text.len(),
+            "{i} in .{ext}: {keys} from {}",
+            text.len()
+        );
+    }
+}
+
+/// What a list says once is kept once, and not for each of what it is said about.
+///
+/// Each of these is two long lists, and took the product of the two in memory. The last
+/// is one, that was looked through for each thing in it.
+#[test]
+fn two_long_lists_do_not_multiply() {
+    let count = |many: usize, one: &str, between: &str| {
+        let all: Vec<String> = (0..many)
+            .map(|i| one.replace('#', &i.to_string()))
+            .collect();
+        all.join(between)
+    };
+    let list = |one: &str, between: &str| count(MANY, one, between);
+    let shapes = [
+        (
+            "java",
+            format!(
+                "class A {{ Map<{}> {}; }}",
+                list("T#", ", "),
+                list("f#", ", ")
+            ),
+        ),
+        (
+            "java",
+            format!("class A {{ {} }}", list("Gate f#() { return null; }", "\n")),
+        ),
+        (
+            "java",
+            format!(
+                "{}\n{}",
+                list("import static a.A#.*;", "\n"),
+                list("class B# { void b() {} }", "\n")
+            ),
+        ),
+        ("java", format!("class A extends {} {{}}", list("B#", ", "))),
+        (
+            "kt",
+            format!(
+                "fun a() {{ {} }}\n{}",
+                list("T#()", "; "),
+                list("fun f#() = a()", "\n")
+            ),
+        ),
+        (
+            "scala",
+            format!("import {}.{{{}}}", list("a#", "."), list("B#", ", ")),
+        ),
+        (
+            "scala",
+            format!("import {}\n{}", list("A#", "."), list("class C#", "\n")),
+        ),
+        (
+            "java",
+            format!("class A {{\n{}\n}}", count(DEEP, "void f#() {}", "\n")),
+        ),
+    ];
+    for (i, (ext, text)) in shapes.iter().enumerate() {
+        let started = Instant::now();
+        let index = indexed(&[(&format!("a/deep.{ext}"), text)]);
+        let took = started.elapsed();
+        let nodes = index.symbol_paths().into_iter();
+        let kept: usize = nodes
+            .filter_map(|key| index.get_symbol(&key))
+            .map(|node| node.dependencies.iter().map(String::len).sum::<usize>())
+            .sum();
+        assert!(
+            took < Duration::from_secs(30),
+            "{i} in .{ext} takes {took:?}"
+        );
+        assert!(
+            kept < 20_000_000,
+            "{i} in .{ext} keeps {kept} bytes of {}",
+            text.len()
+        );
+    }
 }

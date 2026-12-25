@@ -8,6 +8,7 @@
 
 use crate::AstIndex;
 use crate::jvm_uses::Tree;
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 /// Who the code on some lines, from `first` to `last` and counted from zero,
@@ -108,7 +109,12 @@ impl<'a> Open<'a> {
 }
 
 impl AstIndex {
-    pub(crate) fn record_extents(&self, file: &str, extents: Vec<Extent>) {
+    pub(crate) fn record_extents(&self, file: &str, mut extents: Vec<Extent>) {
+        extents.retain(|extent| match &extent.owner {
+            Owner::Symbol { key, .. } => Self::fits(key),
+            Owner::SetUp { tests, .. } => Self::fits(tests),
+            _ => true,
+        });
         self.extents
             .write()
             .unwrap()
@@ -220,14 +226,14 @@ impl AstIndex {
             let above = self.type_hierarchy.read().unwrap();
             let tree = Tree::of(&nodes, &known, &gives, &above);
             no_tests = tree.only_hold_tests();
-            for file in extents.keys().filter(|file| is_jvm(file)) {
-                for key in file_syms.get(file).into_iter().flatten() {
-                    let Some(node) = nodes.get(key) else {
-                        continue;
-                    };
-                    kept.push((key.clone(), tree.known_names(key, &node.dependencies)));
-                }
-            }
+            let files = extents.keys().filter(|file| is_jvm(file));
+            let keys = files.filter_map(|file| file_syms.get(file)).flatten();
+            let found: Vec<_> = keys.filter_map(|key| nodes.get_key_value(key)).collect();
+            // On one thread this took longer than reading all files.
+            kept = found
+                .into_par_iter()
+                .map(|(key, node)| (key.clone(), tree.known_names(key, &node.dependencies)))
+                .collect();
         }
         for (key, names) in kept {
             if let Some(node) = nodes.get_mut(&key) {

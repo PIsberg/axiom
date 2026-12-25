@@ -390,10 +390,9 @@ pub struct AstIndex {
     /// Zoekt-style in-memory file text & trigram index
     zoekt_index: RwLock<ZoektIndex>,
     /// What the methods and fields of a type give to who calls or reads them, by the
-    /// short name of the type: each with the name of a type. Nobody writes down what
-    /// a call returns, so `resolve_reference_edges` looks it up here. Scan-scoped,
-    /// like `extents`.
-    gives: RwLock<HashMap<String, Vec<(String, String)>>>,
+    /// short name of the type. Nobody writes down what a call returns, so
+    /// `resolve_reference_edges` looks it up here. Scan-scoped, like `extents`.
+    gives: RwLock<HashMap<String, Vec<jvm_uses::Given>>>,
     /// File path to indexed symbols mapping
     file_to_symbols: RwLock<HashMap<String, Vec<String>>>,
     /// Type inheritance hierarchy (child type -> parent types / interfaces)
@@ -801,10 +800,11 @@ impl AstIndex {
         deps: Vec<String>,
         declared_on: Option<(usize, usize)>,
     ) -> AstNode {
-        if let Some((line, _)) = declared_on {
+        let is_kept = Self::fits(symbol);
+        if let Some((line, _)) = declared_on.filter(|_| is_kept) {
             let mut lines = self.symbol_lines.write().unwrap();
             let seen = lines.entry(symbol.to_string()).or_default();
-            if !seen.contains(&line) {
+            if seen.last() != Some(&line) {
                 seen.push(line);
             }
         }
@@ -826,8 +826,12 @@ impl AstIndex {
             // which the response already carries as `symbol_path`, so the one
             // thing a caller wanted was the one thing that was thrown away.
             signature: Some(normalized.to_string()),
-            dependencies: deps.clone(),
+            dependencies: deps,
         };
+
+        if !is_kept {
+            return node;
+        }
 
         // A file is parsed into an index of its own, so what is already here is
         // another declaration in it: an overload, or the other half of a `cfg`.
@@ -838,7 +842,7 @@ impl AstIndex {
         if !parsing {
             let mut rev = self.reverse_deps.write().unwrap();
             let symbol: Arc<str> = symbol.into();
-            for dep in &deps {
+            for dep in &node.dependencies {
                 rev.entry(dep.clone()).or_default().push(symbol.clone());
             }
         }
@@ -855,18 +859,29 @@ impl AstIndex {
         // Attribution happens here rather than in each parser, so a language
         // added later cannot forget to do it.
         if let Some(file) = PARSING_FILE.with(|f| f.borrow().clone()).as_ref() {
-            let mut owned = self.file_to_symbols.write().unwrap();
-            let entry = owned.entry(file.clone()).or_default();
-            if !entry.iter().any(|s| s == symbol) {
-                entry.push(symbol.to_string());
+            // The two maps say the same. This one is asked, because looking through the
+            // list for each symbol of a file with 60,000 took half a minute.
+            let mut owner = self.symbol_to_file.write().unwrap();
+            let before = owner.insert(symbol.to_string(), file.clone());
+            if before.as_ref() != Some(file) {
+                let mut owned = self.file_to_symbols.write().unwrap();
+                owned
+                    .entry(file.clone())
+                    .or_default()
+                    .push(symbol.to_string());
             }
-            self.symbol_to_file
-                .write()
-                .unwrap()
-                .insert(symbol.to_string(), file.clone());
         }
 
         node
+    }
+
+    /// Whether a key that a parser made is not longer than one can be.
+    pub(crate) fn fits(key: &str) -> bool {
+        PARSING_FILE.with(|file| {
+            let file = file.borrow();
+            file.as_ref()
+                .is_none_or(|file| key.len() <= file.len() + Self::LONGEST_KEY)
+        })
     }
 
     /// Compute real BLAKE3 Merkle root over all indexed AST node hashes in the CAS
@@ -2078,6 +2093,10 @@ impl AstIndex {
             let mut into = into.write().unwrap();
             for (key, values) in taken(from) {
                 let list = into.entry(key).or_default();
+                if list.is_empty() {
+                    *list = values;
+                    continue;
+                }
                 for value in values {
                     if !list.contains(&value) {
                         list.push(value);
@@ -2105,7 +2124,11 @@ impl AstIndex {
         append(&self.interface_implementors, part.interface_implementors);
         append(&self.di_consumers, part.di_consumers);
         append(&self.di_providers, part.di_providers);
-        append(&self.gives, part.gives);
+        let mut gives = self.gives.write().unwrap();
+        for (of, given) in taken(part.gives) {
+            gives.entry(of).or_default().extend(given);
+        }
+        drop(gives);
         let mut mentions = self.pending_refs.write().unwrap();
         mentions.extend(taken(part.pending_refs));
         let mut extents = self.extents.write().unwrap();
@@ -2429,22 +2452,33 @@ impl AstIndex {
                 .any(|d| matches!(d, "test" | "tests" | "__tests__" | "spec"))
     }
 
-    /// A test's title as a part of a symbol key: on one line, and without the
-    /// `::` that keys are taken apart at.
+    /// A test's title as a part of a symbol key: on one line, not without end, and
+    /// without the `::` that keys are taken apart at.
     fn title_in_key(title: &str) -> String {
         let words: Vec<&str> = title.split_whitespace().collect();
-        words.join(" ").replace("::", ":")
+        let mut title = words.join(" ").replace("::", ":");
+        title.truncate(title.floor_char_boundary(Self::LONGEST_NAME));
+        title
     }
 
     fn is_valid_identifier(name: &str) -> bool {
         let mut chars = name.chars();
         match chars.next() {
             Some(c) if c.is_alphabetic() || c == '_' => {
-                chars.all(|c| c.is_alphanumeric() || c == '_')
+                name.len() <= Self::LONGEST_NAME && chars.all(|c| c.is_alphanumeric() || c == '_')
             }
             _ => false,
         }
     }
+
+    /// The longest name that is one, in bytes, and how much longer than the path of its
+    /// file a key may be.
+    ///
+    /// A key has the names of what is around it, so one long name was copied into the
+    /// key of everything below it: 60 MB of keys from a file of 67 KB, and a hundred
+    /// times that from one ten times as large.
+    pub(crate) const LONGEST_NAME: usize = 500;
+    const LONGEST_KEY: usize = 2_000;
 
     /// `content` with comments and string literals blanked, line for line, read
     /// as the language files with the extension `ext` are written in.
@@ -2720,7 +2754,9 @@ impl AstIndex {
         if owners.is_empty() {
             return format!("{file_path}::{name}");
         }
-        let scope: Vec<&str> = owners.iter().map(|(o, _)| o.as_str()).collect();
+        // More of them than this are too long for a key, however short each is.
+        let owners = owners.iter().take(Self::LONGEST_KEY / "a::".len() + 1);
+        let scope: Vec<&str> = owners.map(|(o, _)| o.as_str()).collect();
         format!("{}::{}::{}", file_path, scope.join("::"), name)
     }
 

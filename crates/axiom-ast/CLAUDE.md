@@ -187,6 +187,12 @@ file, and store a declaration's own text and not its line, which in a minified f
 `tests/hostile_sources.rs` gives every parser 60,000 levels of each shape. Add the shape there when a parser learns
 one. It hands the text over directly, because through the disk it times the virus scanner.
 
+Two more ways were found by looking for the pattern after a second review. **Two lists that multiply:**
+`Map<A, B, ...> a, b, ...;` kept each name with each type, and 40 KB of that ran for over ten minutes. Keep the
+two lists. **A name that is copied for everything below it:** a key has the names of what is around it, so a class
+with a name of 20 KB and 3,000 methods made 60 MB of keys. A name of over `LONGEST_NAME` bytes is none, a title
+is cut there, and `fits` holds every key to `LONGEST_KEY` beyond the path of its file.
+
 ### A test is a test by the name of its file or directory, in whole words
 
 `is_test_path_or_file` is the one place that says which files are tests. C and TypeScript looked for "test"
@@ -332,15 +338,19 @@ It is a class now when its tests are in the index. One that extends a type with 
 those run under its name and no symbol says so. A Kotlin or Scala function outside a type has the kind
 `function` and is reached by its name alone.
 
-Following is limited per file, or one in which every method calls every other takes the square of its size. A
-method that ran out has a dependency `pkg.Type::`, all of that type, and the walk treats it as just as near.
+Following is limited per file, or one in which every method calls every other takes the square of its size. No
+limit drops an edge in silence: a method that ran out has a dependency `pkg.Type::`, all of that type, and the
+walk treats it as just as near; a function in no type points in the same way at the first one that ran out,
+which has all that the file mentions; and a declaration with too many calls to look up has what anything of
+those names gives. Measure what real files need before setting such a limit. The first was 200 steps for each
+word, and cut 2,600 methods of the JDK short.
 
 Judge a change here against bytecode and not by the size of the answer. On async-test-lib (2026-12-25), 6,249
 tests reach 18,246 types within their class according to `javap`. The edges held 14,389 of those before, with
 whole classes selected, and 18,230 now, while the tests selected for those types went from 83,369 to 67,771.
 The first version of this passed every fixture and had lost 1,259 real edges, all through types that a call
 returns and nobody writes down. Most of what is still selected in vain shares a short name such as `Builder`.
-The index of that project went from 223 to 41 MB, and of the JDK's 2,766 files from 243 to 68 MB.
+The index of that project went from 223 to 41 MB, and of the JDK's 2,766 files from 243 to 77 MB.
 
 `tests/jvm_edges.rs` pins each way a test gets to a type. Comments and string literals are stripped first,
 because matching raw file text turned every javadoc mention into a dependency.
