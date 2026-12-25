@@ -198,9 +198,14 @@ it inherits, or the cases of a ScalaTest or Kotest spec.
 Rust, Python, TypeScript, JavaScript, Go, C and C++ symbols are keyed by file
 path, `src/lib.rs::write_atomically`, and the edges come from call sites and type
 mentions in comment-stripped source, attributed to the function they sit in
-rather than to the file. Outside of JavaScript and TypeScript that goes by the last
-declaration above, which is wrong for a nested function; the error it makes is
-charging a sibling rather than charging every test in the file.
+rather than to the file. In Rust and Go that goes by the last declaration above,
+which is wrong for a nested function; the error it makes is charging a sibling
+rather than charging every test in the file.
+
+A Python test is what pytest or unittest runs, `tests/test_gate.py::TestGate::test_opens`,
+with what runs for it: the `setUp` of its class and of those above, the fixtures it
+asks for, from its file or a `conftest.py`, and the automatic ones. A class is listed
+as a test when it inherits some.
 
 A test that a call or a macro declares is keyed by its titles, as its runner names
 it: `src/cart.test.ts::cart::adds up` for `it('adds up')` in `describe('cart')`, and

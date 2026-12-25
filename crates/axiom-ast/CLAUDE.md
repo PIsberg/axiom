@@ -11,8 +11,8 @@ below is an incident that reached main, with the test that now stops it.
 
 ## Parsers are heuristics, not compilers
 
-Rust, Python and Go are read line by line and matched on shape. C, JavaScript and the JVM languages are read as
-tokens with their brackets matched, through `src/tokens.rs` for the latter two, after the line parsers they had were
+Rust and Go are read line by line and matched on shape. C, JavaScript, Python and the JVM languages are read as
+tokens with their brackets matched, through `src/tokens.rs` for all but C, after the line parsers they had were
 measured against a compiler. Neither resolves a name. Going by lines has already
 produced: javadoc lines containing the words "the class Javadoc" hijacking the enclosing class
 name; methods filed under the last nested type because brace depth was not tracked; wrapped
@@ -180,6 +180,36 @@ Four rules came with it:
 - **What a bare name means is read from the file's own imports.** `app.get('/', handler)` uses `handler` without
   calling it, and `{ list: listItems }` renames `list`. The reader knows both, which looking for `name(` does not.
 
+### Which Python tests there are, and what runs for them, takes all files
+
+`src/python.rs` replaced a parser that kept one class name. `testOpens` in a `TestCase` was a function nobody runs
+(#139), a nested class or function lost its owner, two functions called `wrapper` in one file were one symbol, and
+nothing led from a test to a fixture, to `setUp` or to a constant.
+
+Checked against Python's own `ast` (2026-12-25), on the 4,893 files of the standard library, networkx, numpy, scipy,
+scikit-learn, matplotlib, pyarrow and fsspec that Python 3.11 can read: 101,689 of 125,116 functions and 13,761 of 19,581 classes before, 23,044
+symbols that do not exist, and all of them now with none beside them. 12,437 module-level variables are new.
+
+A file is read statement by statement, with its indentation, and what depends on others waits for `settle`:
+
+- **Which methods are tests.** unittest runs `test*` in what inherits its `TestCase`, wherever that is written, and
+  pytest runs that and `Test*` classes. `FakeGate::test_mode` is neither. The test that pins this was checked
+  against what pytest collects.
+- **A class that inherits tests is one**, as for Java, since they run under its name.
+- **What runs for a test** is a dependency `x::`, all that `x` has and no step further away: `setUp` and the like of
+  its class and of those above, the fixtures it asks for by a parameter or a string, and the automatic ones. A
+  fixture is looked for in the class, the file and each `conftest.py` above, as pytest does, and anywhere when it is
+  in none of them, because it can be imported. A parameter with a default asks for none.
+- **A `pytest_*` hook is not a part of a test.** For one version it was, and one `.get(` in networkx's `conftest.py`
+  made every method called `get` select all 3,611 tests.
+- **A property is reached by its name**, as a method is, and what has two underscores on both sides by the name of
+  its type.
+
+Judged against what ran: the calls that 3,611 tests of networkx make themselves were recorded with `sys.setprofile`.
+Of the 6,283 to something the test names, 4,935 were in the graph and 6,260 are. Of all functions that a test runs,
+however deep, depth 1 selects 20% instead of 9%, and 48% of what it selects does run the function, where 59% did.
+What it cannot see is an operator on a value whose type nobody writes, `G[1]` or `len(G)`.
+
 ### No file takes the server down or keeps it busy
 
 A repository can hold any file. A parser that calls itself for each bracket overflows its stack on a 60 KB file of
@@ -194,7 +224,9 @@ one. It hands the text over directly, because through the disk it times the viru
 Two more ways were found by looking for the pattern after a second review. **Two lists that multiply:**
 `Map<A, B, ...> a, b, ...;` kept each name with each type, and 40 KB of that ran for over ten minutes. Keep the
 two lists, and charge a limit for what is written and not for what is read: a third review found one name that
-3,000 imports end in, and one method that gives 3,000 types to each of its 3,000 callers. **A name that is copied for everything below it:** a key has the names of what is around it, so a class
+3,000 imports end in, and one method that gives 3,000 types to each of its 3,000 callers. Set-up code and the tests
+it runs for are such a pair in every language, which is what `share` is for: the first test gets it all, and the
+others have what the first one has. **A name that is copied for everything below it:** a key has the names of what is around it, so a class
 with a name of 20 KB and 3,000 methods made 60 MB of keys. A name of over `LONGEST_NAME` bytes is none, a title
 is cut there, and `fits` holds every key to `LONGEST_KEY` beyond the path of its file.
 

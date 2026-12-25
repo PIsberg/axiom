@@ -584,7 +584,10 @@ impl<'a> Tree<'a> {
 
     /// Every type that a call of anything gives.
     pub(crate) fn all_given(&self) -> BTreeSet<&str> {
+        // Each only once, however many names it goes by.
+        let mut had: HashSet<*const Given> = HashSet::new();
         let members = self.gives.values().flat_map(BTreeMap::values).flatten();
+        let members = members.filter(|given| had.insert(std::ptr::from_ref(**given)));
         let types = members.flat_map(|given| &given.types).map(String::as_str);
         types.filter(|one| self.known.contains(one)).collect()
     }

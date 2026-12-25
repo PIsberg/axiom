@@ -28,6 +28,7 @@ mod edit;
 mod extents;
 mod jvm;
 mod jvm_uses;
+mod python;
 /// Ingesting a precise SCIP index in place of the heuristic parsers.
 pub mod scip_ingest;
 mod script;
@@ -393,6 +394,8 @@ pub struct AstIndex {
     /// short name of the type. Nobody writes down what a call returns, so
     /// `resolve_reference_edges` looks it up here. Scan-scoped, like `extents`.
     gives: RwLock<HashMap<String, Vec<jvm_uses::Given>>>,
+    /// What each Python file says about its tests. Only while a scan runs.
+    modules: RwLock<HashMap<String, python::Module>>,
     /// File path to indexed symbols mapping
     file_to_symbols: RwLock<HashMap<String, Vec<String>>>,
     /// Type inheritance hierarchy (child type -> parent types / interfaces)
@@ -484,6 +487,7 @@ impl AstIndex {
             cas_cache: RwLock::new(HashMap::new()),
             zoekt_index: RwLock::new(ZoektIndex::new()),
             gives: RwLock::new(HashMap::new()),
+            modules: RwLock::new(HashMap::new()),
             file_to_symbols: RwLock::new(HashMap::new()),
             type_hierarchy: RwLock::new(HashMap::new()),
             interface_implementors: RwLock::new(HashMap::new()),
@@ -2137,6 +2141,8 @@ impl AstIndex {
             gives.entry(of).or_default().extend(given);
         }
         drop(gives);
+        let mut modules = self.modules.write().unwrap();
+        modules.extend(taken(part.modules));
         let mut mentions = self.pending_refs.write().unwrap();
         mentions.extend(taken(part.pending_refs));
         let mut extents = self.extents.write().unwrap();
@@ -2842,110 +2848,6 @@ impl AstIndex {
         s
     }
 
-    fn parse_python_content(&self, file_path: &str, content: &str, nodes_count: &mut usize) {
-        let mut imports = Vec::new();
-        let mut current_class = String::new();
-        let raw: Vec<&str> = content.lines().collect();
-
-        // Read from the stripped text like the rest. This parser matched the raw
-        // line after the others had stopped, so the example in a docstring was a
-        // declaration, and a line of it at the margin ended the body around it.
-        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
-        let stripped: Vec<&str> = clean.lines().collect();
-
-        for (line_no, line) in stripped.iter().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            // Stored, and split into names, as it was written.
-            let trimmed = raw.get(line_no).copied().unwrap_or("").trim();
-
-            let is_indented = line.starts_with(' ') || line.starts_with('\t');
-            if !is_indented && !trimmed.starts_with("class ") {
-                current_class.clear();
-            }
-
-            if trimmed.starts_with("import ") || trimmed.starts_with("from ") {
-                imports.push(trimmed.to_string());
-            } else if trimmed.starts_with("class ") {
-                let name = trimmed
-                    .replace("class ", "")
-                    .split('(')
-                    .next()
-                    .unwrap_or("")
-                    .replace(':', "")
-                    .trim()
-                    .to_string();
-                if Self::is_valid_identifier(&name) {
-                    current_class = name.clone();
-                    let symbol = format!("{}::{}", file_path, name);
-                    if trimmed.contains('(')
-                        && trimmed.contains(')')
-                        && let Some(bases_str) =
-                            trimmed.split('(').nth(1).and_then(|s| s.split(')').next())
-                    {
-                        for base in bases_str.split(',') {
-                            let base_clean = base.trim();
-                            let base_raw =
-                                base_clean.split('[').next().unwrap_or(base_clean).trim();
-                            let base_name =
-                                base_raw.split('.').next_back().unwrap_or(base_raw).trim();
-                            if Self::is_valid_identifier(base_name) {
-                                self.register_inheritance(&symbol, base_name);
-                                self.register_inheritance(&symbol, base_raw);
-                                self.register_inheritance(&name, base_name);
-                                self.register_inheritance(&name, base_raw);
-                            }
-                        }
-                    }
-                    let kind = if name.contains("Test") {
-                        "test"
-                    } else {
-                        "class"
-                    };
-                    self.index_node_at(
-                        &symbol,
-                        kind,
-                        trimmed,
-                        &Self::body_in(&raw, &stripped, line_no, true),
-                        imports.clone(),
-                        Some((line_no, line_no)),
-                    );
-                    *nodes_count += 1;
-                }
-            } else if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
-                let name = trimmed
-                    .split('(')
-                    .next()
-                    .unwrap_or("")
-                    .replace("async def ", "")
-                    .replace("def ", "")
-                    .trim()
-                    .to_string();
-
-                if Self::is_valid_identifier(&name) {
-                    let symbol = if is_indented && !current_class.is_empty() {
-                        format!("{}::{}::{}", file_path, current_class, name)
-                    } else {
-                        format!("{}::{}", file_path, name)
-                    };
-                    let is_test = name.starts_with("test_");
-                    let kind = if is_test { "test" } else { "function" };
-
-                    self.index_node_at(
-                        &symbol,
-                        kind,
-                        trimmed,
-                        &Self::body_in(&raw, &stripped, line_no, true),
-                        imports.clone(),
-                        Some((line_no, line_no)),
-                    );
-                    *nodes_count += 1;
-                }
-            }
-        }
-    }
-
     /// The receiver type and the method name on a Go `func` line.
     ///
     /// `func (a *Alpha) Search(q string) bool` is a method on `Alpha`. Taking
@@ -3419,6 +3321,7 @@ impl AstIndex {
             pending_refs: RwLock::new(HashMap::new()),
             extents: RwLock::new(HashMap::new()),
             gives: RwLock::new(HashMap::new()),
+            modules: RwLock::new(HashMap::new()),
             sources: RwLock::new(sources),
             recorded: RwLock::new(payload.recorded.into_iter().collect()),
             saved_as: RwLock::new(saved_as),

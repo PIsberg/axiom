@@ -16,6 +16,8 @@ pub(crate) enum Strings {
     /// In Kotlin and Scala, where any string can hold `${code}` and three quotes
     /// take a backslash for what it is.
     Template,
+    /// In Python, with either quote, and code in the braces of an f-string.
+    Python,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -173,16 +175,22 @@ impl Text {
     fn literal_end(&self, at: usize, depth: usize) -> usize {
         let quote = self.raw[at];
         // Three quotes open what only three close.
-        let three = quote == '"'
+        let is_python = self.strings == Strings::Python;
+        let three = (quote == '"' || (is_python && quote == '\''))
             && self.strings != Strings::Script
-            && self.raw.get(at + 1) == Some(&'"')
-            && self.raw.get(at + 2) == Some(&'"');
+            && self.raw.get(at + 1) == Some(&quote)
+            && self.raw.get(at + 2) == Some(&quote);
         let quotes = if three { 3 } else { 1 };
         let escapes = self.strings != Strings::Template || !(three || quote == '`');
         let holes = match self.strings {
             Strings::Script => quote == '`',
             Strings::Template => quote == '"',
             Strings::Plain => false,
+            Strings::Python => {
+                let prefix = self.raw[..at].iter().rev().take(2);
+                let mut prefix = prefix.take_while(|c| in_name(**c));
+                prefix.any(|c| "fFtT".contains(*c))
+            }
         };
         let mut i = at + quotes;
         if !matches!(quote, '"' | '\'' | '`') {
@@ -198,15 +206,21 @@ impl Text {
                 c if c == quote && (0..quotes).all(|n| self.raw.get(i + n) == Some(&quote)) => {
                     i += quotes;
                     // Of a longer run, the last three close it.
-                    while three && self.raw.get(i) == Some(&quote) {
+                    while three && !is_python && self.raw.get(i) == Some(&quote) {
                         i += 1;
                     }
                     return i;
                 }
-                '$' if holes && self.raw.get(i + 1) == Some(&'{') => {
+                '{' if is_python && self.raw.get(i + 1) == Some(&'{') => i += 1,
+                c if holes
+                    && match is_python {
+                        true => c == '{',
+                        false => c == '$' && self.raw.get(i + 1) == Some(&'{'),
+                    } =>
+                {
                     // Stripping blanks the braces around an expression and
                     // keeps those in it.
-                    i += 2;
+                    i += if is_python { 1 } else { 2 };
                     while i < self.raw.len() && !(self.raw[i] == '}' && self.code[i] == ' ') {
                         // A regular expression can hold a quote.
                         let nested = depth < DEEPEST

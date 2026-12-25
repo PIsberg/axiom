@@ -89,11 +89,12 @@ the injection tables. Anything that inserts into one usually has to update the
 others.
 
 **Parsing is heuristics, not Tree-sitter.** `parse_file_content` dispatches on file
-extension: Rust, Python and Go each have their own line parser that walks lines
+extension: Rust and Go each have their own line parser that walks lines
 and matches on shape. C and C++ (`c_family.rs`), TypeScript and JavaScript
-(`script.rs`) and Java, Kotlin and Scala (`jvm.rs`) are read with their brackets
-matched, since a call and a prototype, or a test and any other call, look alike on
-a line. There is no Tree-sitter dependency in the workspace. Going by lines has already produced javadoc text hijacking a class name, methods
+(`script.rs`), Python (`python.rs`) and Java, Kotlin and Scala (`jvm.rs`) are read
+with their brackets matched, since a call and a prototype, or a test and any other
+call, look alike on a line. There is no Tree-sitter dependency in the workspace.
+Going by lines has already produced javadoc text hijacking a class name, methods
 filed under the wrong nested type, `catch` clauses indexed as methods, and
 machine-absolute paths written into symbol names. Each of those is now pinned by
 a test, and each is one loosened match away from returning.
@@ -158,7 +159,8 @@ then, once the whole tree has been read, each is charged to the symbol whose cod
 it is in and kept only if some indexed symbol answers to that name. Whose code a
 line is comes from the parser where it records that (`extents.rs`), and is the last
 symbol declared above it otherwise. Set-up code is charged to every test it runs
-for. The pass runs
+for. Python's `settle` adds what other files have a part in: which classes inherit a
+`TestCase`, and which fixture a parameter of a test means. The pass runs
 at the end of `scan_directory` rather than per file, because a file that
 references a symbol defined further down the walk cannot be resolved when it is
 read.

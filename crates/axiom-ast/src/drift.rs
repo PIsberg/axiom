@@ -236,6 +236,7 @@ impl AstIndex {
             pending_refs,
             extents,
             gives,
+            modules,
             sources,
             recorded,
             saved_as,
@@ -245,6 +246,7 @@ impl AstIndex {
         set(&self.cas_cache, cas_cache);
         set(&self.zoekt_index, zoekt_index);
         set(&self.gives, gives);
+        set(&self.modules, modules);
         set(&self.file_to_symbols, file_to_symbols);
         set(&self.type_hierarchy, type_hierarchy);
         set(&self.interface_implementors, interface_implementors);

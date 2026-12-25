@@ -8,8 +8,9 @@
 
 use crate::AstIndex;
 use crate::jvm_uses::Tree;
+use crate::python::{READ, settle};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Who the code on some lines, from `first` to `last` and counted from zero,
 /// belongs to.
@@ -30,7 +31,7 @@ pub(crate) enum Owner {
         part_of: Option<String>,
     },
     /// What is run for every test whose key starts with `tests`. `symbol` is the
-    /// key of the code itself, where it has one.
+    /// key of the code itself, where it has one, and has what it mentions as well.
     SetUp {
         tests: String,
         symbol: Option<String>,
@@ -95,8 +96,11 @@ impl<'a> Open<'a> {
                 Owner::Symbol { key, part_of } => {
                     charged.symbols.push(key);
                     let Some(whole) = part_of else { break };
-                    let outer = inside
-                        .find(|e| matches!(&e.owner, Owner::Symbol { key, .. } if key == whole));
+                    let outer = inside.find(|e| match &e.owner {
+                        Owner::Symbol { key, .. } => key == whole,
+                        Owner::SetUp { symbol, .. } => symbol.as_ref() == Some(whole),
+                        Owner::Nobody => false,
+                    });
                     match outer {
                         Some(outer) => innermost = outer,
                         None => break,
@@ -105,6 +109,26 @@ impl<'a> Open<'a> {
             }
         }
         Some(charged)
+    }
+}
+
+/// How many names each of several symbols is given.
+const MOST_SHARED: usize = 1_000;
+
+/// Give every one of `takers` all of `taken`. When those are too many the first gets
+/// them, and the others all that the first has.
+pub(crate) fn share(takers: &[&str], taken: &[String], mut add: impl FnMut(&str, &str)) {
+    let Some(first) = takers.iter().min() else {
+        return;
+    };
+    for taker in takers {
+        if taken.len() > MOST_SHARED && taker != first {
+            add(taker, &format!("{first}::"));
+            continue;
+        }
+        for one in taken {
+            add(taker, one);
+        }
     }
 }
 
@@ -139,6 +163,7 @@ impl AstIndex {
         let mut pending = std::mem::take(&mut *self.pending_refs.write().unwrap());
         let extents = std::mem::take(&mut *self.extents.write().unwrap());
         let gives = std::mem::take(&mut *self.gives.write().unwrap());
+        let modules = std::mem::take(&mut *self.modules.write().unwrap());
         for file in extents.keys() {
             pending.entry(file.clone()).or_default();
         }
@@ -147,43 +172,53 @@ impl AstIndex {
         }
 
         let mut nodes = self.nodes.write().unwrap();
+        let settled = settle(&mut nodes, &modules);
         let known: HashSet<&str> = nodes.keys().map(|k| Self::simple_name_of(k)).collect();
         let file_syms = self.file_to_symbols.read().unwrap();
         let lines = self.symbol_lines.read().unwrap();
-        let mut added: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut add = |symbol: &str, name: &str| {
+        type Added = HashMap<String, HashSet<String>>;
+        let put = |added: &mut Added, symbol: &str, name: &str| {
             // A symbol does not depend on itself. A test can have the name of
             // what it tests for its title, and does.
             let titled = nodes.get(symbol).is_some_and(Self::is_titled);
             if titled || Self::simple_name_of(symbol) != name {
-                let names = added.entry(symbol.to_string()).or_default();
-                names.insert(name.to_string());
+                let names = match added.get_mut(symbol) {
+                    Some(names) => names,
+                    None => added.entry(symbol.to_string()).or_default(),
+                };
+                if !names.contains(name) {
+                    names.insert(name.to_string());
+                }
             }
         };
 
-        for (file, mut refs) in pending {
+        let properties = modules.values().flat_map(|module| &module.properties);
+        let properties: HashSet<&str> = properties.map(String::as_str).collect();
+        let mut added = Added::new();
+        for (symbol, name) in &settled {
+            put(&mut added, symbol, name);
+        }
+
+        let of_file = |(file, mut refs): (String, Vec<(usize, String)>)| {
+            let mut added = Added::new();
+            let mut add = |symbol: &str, name: &str| put(&mut added, symbol, name);
             let symbols = file_syms.get(&file).map_or(&[][..], |s| s.as_slice());
             let tests_under = |prefix: &str| {
                 let tests = symbols.iter().filter(|s| s.starts_with(prefix));
                 let is_test = |s: &&String| nodes.get(*s).is_some_and(|n| n.kind == "test");
-                tests.filter(is_test).collect::<Vec<_>>()
+                tests
+                    .filter(is_test)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
             };
             let extents = extents.get(&file).map_or(&[][..], |e| e.as_slice());
             for extent in extents {
-                match &extent.owner {
-                    Owner::Symbol {
-                        key,
-                        part_of: Some(whole),
-                    } => add(whole, key),
-                    Owner::SetUp {
-                        tests,
-                        symbol: Some(key),
-                    } => {
-                        for test in tests_under(tests) {
-                            add(test, key);
-                        }
-                    }
-                    _ => {}
+                if let Owner::Symbol {
+                    key,
+                    part_of: Some(whole),
+                } = &extent.owner
+                {
+                    add(whole, key);
                 }
             }
 
@@ -196,19 +231,25 @@ impl AstIndex {
                 .collect();
             declared.sort();
 
+            refs.retain_mut(|(_, name)| {
+                if name.starts_with(READ) {
+                    name.drain(..READ.len());
+                    return properties.contains(name.as_str());
+                }
+                known.contains(name.as_str())
+            });
             refs.sort();
             refs.dedup();
             let mut open = Open::of(extents);
+            // What set-up code mentions, by which tests it runs for.
+            let mut set_up: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
             for (line, name) in refs {
-                if !known.contains(name.as_str()) {
-                    continue;
-                }
                 if let Some(charged) = open.at(line) {
                     for symbol in charged.symbols {
                         add(symbol, &name);
                     }
-                    for test in charged.tests.map(tests_under).into_iter().flatten() {
-                        add(test, &name);
+                    if let Some(tests) = charged.tests {
+                        set_up.entry(tests).or_default().insert(name);
                     }
                     continue;
                 }
@@ -217,6 +258,16 @@ impl AstIndex {
                     add(declared[above].1, &name);
                 }
             }
+            for (tests, names) in set_up {
+                let names: Vec<String> = names.into_iter().collect();
+                share(&tests_under(tests), &names, &mut add);
+            }
+            added
+        };
+        // No file has a part in what another one mentions.
+        let parts: Vec<Added> = pending.into_par_iter().map(of_file).collect();
+        for (symbol, names) in parts.into_iter().flatten() {
+            added.entry(symbol).or_default().extend(names);
         }
 
         let mut kept: Vec<(String, (Vec<String>, bool))> = Vec::new();
@@ -323,8 +374,8 @@ impl AstIndex {
     }
 
     /// What a caller can write to mean the symbol with this key: the key, its
-    /// last name, and for a constructor the name of its type. Nobody writes
-    /// `__init__`.
+    /// last name, and for what runs without being named the name of its type. Nobody
+    /// writes `__init__` or `__enter__`.
     pub(crate) fn names_of(key: &str) -> Vec<&str> {
         let mut names = vec![key];
         let simple = Self::simple_name_of(key);
@@ -332,7 +383,9 @@ impl AstIndex {
             names.push(simple);
         }
         if let Some((of, last)) = key.rsplit_once("::")
-            && (matches!(last, "constructor" | "__init__" | "__new__") || last.starts_with('~'))
+            && (last == "constructor"
+                || last.starts_with('~')
+                || (last.starts_with("__") && last.ends_with("__")))
         {
             names.push(Self::simple_name_of(of));
         }

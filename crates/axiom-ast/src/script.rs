@@ -362,6 +362,9 @@ struct Call {
     close: usize,
 }
 
+/// How many imports that name nothing each declaration of a file has.
+const MOST_RUN: usize = 50;
+
 struct Import {
     written: String,
     /// What it is called in this file. Nothing when it is imported to be run.
@@ -1360,6 +1363,14 @@ impl AstIndex {
             imports,
             ..
         } = reader;
+        // Many that are there to be run are on the first, and the others point at that one.
+        let run = imports.iter().filter(|import| import.names.is_empty());
+        let run: Vec<String> = run.map(|import| import.written.clone()).collect();
+        let first = declared.first().map_or(&[][..], |one| one.name.as_slice());
+        let run_for = |one: &Declared| match run.len() > MOST_RUN && one.name != first {
+            true => vec![format!("{file_path}::{}::", first.join("::"))],
+            false => run.clone(),
+        };
         // Of the imports, those it uses, and those that are there to be run. All of
         // them on every test were 3.7 MB of one project's index of 13.
         let imports_of = |one: &Declared| -> Vec<String> {
@@ -1369,9 +1380,11 @@ impl AstIndex {
                     lines.get(next).is_some_and(|line| *line <= one.last)
                 })
             };
-            let used = |import: &&Import| import.names.is_empty() || import.names.iter().any(uses);
-            let used = imports.iter().filter(used);
-            used.map(|import| import.written.clone()).collect()
+            let used = imports
+                .iter()
+                .filter(|import| import.names.iter().any(uses));
+            let used = used.map(|import| import.written.clone());
+            run_for(one).into_iter().chain(used).collect()
         };
         let defined: HashSet<(&[String], &str)> = declared
             .iter()

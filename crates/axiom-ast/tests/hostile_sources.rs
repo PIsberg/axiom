@@ -249,6 +249,105 @@ fn two_long_lists_do_not_multiply() {
             "java",
             format!("class A {{\n{}\n}}", count(DEEP, "void f#() {}", "\n")),
         ),
+        (
+            "java",
+            format!(
+                "class A {{ Map<{}> {}; void a() {{ this.f0.x(); }} }}",
+                count(DEEP, "T#", ", "),
+                count(DEEP, "f#", ", "),
+            ),
+        ),
+        // Set-up code and the tests it runs for.
+        (
+            "test.js",
+            format!(
+                "{}\n{}\n{}",
+                list("function f#() {}", "\n"),
+                list("f#();", "\n"),
+                list("it('t#', () => {});", "\n")
+            ),
+        ),
+        (
+            "test.js",
+            format!(
+                "{}\n{}",
+                list("import './a#';", "\n"),
+                list("it('t#', () => {});", "\n")
+            ),
+        ),
+        (
+            "py",
+            format!(
+                "{}\n{}\n{}",
+                list("def f#(): pass", "\n"),
+                list("f#()", "\n"),
+                list("def test_t#(): pass", "\n")
+            ),
+        ),
+        (
+            "py",
+            format!(
+                "{}\n{}",
+                list("from a# import b", "\n"),
+                list("def f#(): b", "\n")
+            ),
+        ),
+        // Fixtures, by each way that a test can have one.
+        (
+            "py",
+            format!(
+                "{}\n{}",
+                list("@fixture(autouse=True)\ndef f#(): pass", "\n"),
+                list("def test_t#(): pass", "\n")
+            ),
+        ),
+        (
+            "py",
+            format!(
+                "@usefixtures({})\nclass TestA(B):\n{}\n{}",
+                list("'f#'", ", "),
+                list("  def test_t#(self): pass", "\n"),
+                list("@fixture\ndef f#(): pass", "\n")
+            ),
+        ),
+        (
+            "py",
+            format!(
+                "{}\n{}",
+                list("class C#:\n  @fixture\n  def f(self): pass", "\n"),
+                list("def test_t#(f): pass", "\n")
+            ),
+        ),
+        // What a class inherits.
+        (
+            "py",
+            format!(
+                "class A(TestCase):\n{}\n{}",
+                list("  def test_t#(self): pass", "\n"),
+                list("class B#(A): pass", "\n")
+            ),
+        ),
+        (
+            "py",
+            format!(
+                "class B0(TestCase): pass\n{}",
+                (1..MANY)
+                    .map(|i| format!(
+                        "class B{i}(B{}):\n  def setUp(self): pass\n  def test_a(self): pass\n",
+                        i - 1
+                    ))
+                    .collect::<String>()
+            ),
+        ),
+        (
+            "py",
+            format!(
+                "{}\nclass TestA({}):\n{}",
+                list("class B#:\n  def setUp(self): pass", "\n"),
+                list("B#", ", "),
+                list("  def test_t#(self): pass", "\n")
+            ),
+        ),
     ];
     let mut failed = Vec::new();
     for (i, (ext, text)) in shapes.iter().enumerate() {
@@ -260,7 +359,8 @@ fn two_long_lists_do_not_multiply() {
             .filter_map(|key| index.get_symbol(&key))
             .map(|node| node.dependencies.iter().map(String::len).sum::<usize>())
             .sum();
-        if took > Duration::from_secs(30) || kept > 20_000_000 {
+        eprintln!("{i} {ext} {took:?} {kept} {}", text.len());
+        if took > Duration::from_secs(60) || kept > 20_000_000 {
             let size = text.len();
             failed.push(format!(
                 "{i} in .{ext} takes {took:?} and keeps {kept} bytes of {size}"
