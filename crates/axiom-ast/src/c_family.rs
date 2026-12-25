@@ -70,6 +70,10 @@ const ATTRIBUTES: [&str; 11] = [
     "decltype",
 ];
 
+/// Longer than any header of a declaration. What a header is made of is looked for
+/// from each bracket in it, which must not be all of a file that has no other.
+const LONGEST_HEADER: usize = 10_000;
+
 /// The text of a declaration up to its brace or semicolon, as code and as it was
 /// written. The two are the same length: stripping keeps every column.
 #[derive(Clone, Default)]
@@ -82,6 +86,10 @@ struct Head {
 
 impl Head {
     fn push(&mut self, line: usize, code: char, raw: char) {
+        if self.code.len() == LONGEST_HEADER {
+            // A long list of macros has no semicolon. What comes after it counts.
+            *self = Self::default();
+        }
         if self.code.is_empty() && code.is_whitespace() {
             return;
         }
@@ -141,10 +149,17 @@ struct State {
     closed: Option<Typedef>,
 }
 
+/// How many `#if`s in one another go back to where they were, and how many scopes
+/// are told apart. Each `#if` keeps a copy of what was read before it, so without
+/// an end to that a file of nothing else takes all the memory there is.
+const DEEPEST: usize = 64;
+
 #[derive(Default)]
 struct Reader {
     now: State,
     branches: Vec<State>,
+    /// The `#if`s that are open beyond those.
+    deeper: usize,
     found: Read,
 }
 
@@ -193,9 +208,13 @@ impl Reader {
     fn directive(&mut self, directive: &str, written: &str) {
         let word: String = directive.chars().take_while(|c| in_name(*c)).collect();
         match word.as_str() {
+            "if" | "ifdef" | "ifndef" if self.branches.len() == DEEPEST => self.deeper += 1,
             "if" | "ifdef" | "ifndef" => self.branches.push(self.now.clone()),
+            "endif" if self.deeper > 0 => self.deeper -= 1,
             "else" | "elif" | "elifdef" | "elifndef" => {
-                if let Some(before) = self.branches.last() {
+                if self.deeper == 0
+                    && let Some(before) = self.branches.last()
+                {
                     self.now = before.clone();
                 }
             }
@@ -272,8 +291,8 @@ impl Reader {
         let opens = self.opened_by(&head);
         self.now.old_style = false;
         match opens {
-            Opens::Scope(scope) => self.now.scopes.push(scope),
-            Opens::Body => {
+            Opens::Scope(scope) if self.now.scopes.len() < DEEPEST => self.now.scopes.push(scope),
+            Opens::Scope(_) | Opens::Body => {
                 self.now.body = 1;
                 self.now.in_value = false;
             }
@@ -574,10 +593,11 @@ fn shape(code: &[char]) -> Vec<char> {
         }
     }
     for at in 0..text.len().saturating_sub(1) {
-        if text[at] == '['
-            && text[at + 1] == '['
-            && let Some(close) = closing(&text, at)
-        {
+        if text[at] == '[' && text[at + 1] == '[' {
+            // One that does not close leaves none after it that does.
+            let Some(close) = closing(&text, at) else {
+                break;
+            };
             blank(&mut text, at, close);
         }
     }
@@ -603,8 +623,10 @@ fn shape(code: &[char]) -> Vec<char> {
 /// compares or shifts.
 fn closing_angle(text: &[char], at: usize) -> Option<usize> {
     let before = text[..at].iter().rposition(|c| !c.is_whitespace())?;
-    if !in_name(text[before]) || word_at(&text[..at], "operator", 0) == Some(before.wrapping_sub(7))
-    {
+    let word = "operator".len();
+    let is_operator =
+        before + 1 >= word && word_at(&text[..at], "operator", before + 1 - word).is_some();
+    if !in_name(text[before]) || is_operator {
         return None;
     }
     let mut depth = 0usize;

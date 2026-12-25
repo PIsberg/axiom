@@ -9,7 +9,8 @@
 
 use crate::AstIndex;
 use crate::extents::{Extent, Owner};
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -40,6 +41,8 @@ struct Text {
     tokens: Vec<Token>,
     /// For each token that opens a bracket, the one that closes it.
     closes: Vec<Option<usize>>,
+    /// How many more tokens may be looked at to find where something ends.
+    steps: Cell<usize>,
 }
 
 fn in_name(c: char) -> bool {
@@ -49,6 +52,15 @@ fn in_name(c: char) -> bool {
 fn is_name(word: &str) -> bool {
     word.starts_with(|c: char| in_name(c) && !c.is_numeric())
 }
+
+/// How far declarations in declarations are followed. Nobody nests that deep, and
+/// a file that does would otherwise take the stack with it.
+const DEEPEST: usize = 48;
+
+/// Where a statement ends is looked for from where it starts, so a token is looked
+/// at once for each statement it is in. In a file whose brackets do not close that
+/// is every statement above it, and this is what stops it.
+const STEPS_PER_TOKEN: usize = 100;
 
 /// A word after which an expression goes on, whatever line it goes on.
 const UNFINISHED: [&str; 22] = [
@@ -133,9 +145,12 @@ impl Text {
             raw,
             tokens: Vec::new(),
             closes: Vec::new(),
+            steps: Cell::new(0),
         };
         text.tokenize();
         text.match_brackets();
+        text.steps
+            .set(text.tokens.len() * STEPS_PER_TOKEN + STEPS_PER_TOKEN);
         text
     }
 
@@ -165,7 +180,8 @@ impl Text {
                 }
                 continue;
             } else if raw == '/' && self.raw.get(at + 1) == Some(&'*') {
-                at += 2;
+                // From past the opening, whose star is not the closing one's.
+                at += 3;
                 while at < self.raw.len() && !(self.raw[at - 1] == '*' && self.raw[at] == '/') {
                     if self.raw[at] == '\n' {
                         line += 1;
@@ -176,7 +192,7 @@ impl Text {
                 at += 1;
                 continue;
             } else {
-                at = self.literal_end(at);
+                at = self.literal_end(at, 0);
                 Kind::Literal
             };
             self.tokens.push(Token {
@@ -191,8 +207,8 @@ impl Text {
         }
     }
 
-    /// The end of the literal that starts at `at`.
-    fn literal_end(&self, at: usize) -> usize {
+    /// The end of the literal that starts at `at`, in `depth` others.
+    fn literal_end(&self, at: usize, depth: usize) -> usize {
         let quote = self.raw[at];
         let mut i = at + 1;
         if !matches!(quote, '"' | '\'' | '`') {
@@ -212,9 +228,14 @@ impl Text {
                     i += 2;
                     while i < self.raw.len() && !(self.raw[i] == '}' && self.code[i] == ' ') {
                         // A regular expression can hold a quote.
-                        let nested =
-                            self.code[i] == ' ' && matches!(self.raw[i], '"' | '\'' | '`' | '/');
-                        i = if nested { self.literal_end(i) } else { i + 1 };
+                        let nested = depth < DEEPEST
+                            && self.code[i] == ' '
+                            && matches!(self.raw[i], '"' | '\'' | '`' | '/');
+                        i = if nested {
+                            self.literal_end(i, depth + 1)
+                        } else {
+                            i + 1
+                        };
                     }
                 }
                 _ => {}
@@ -227,29 +248,71 @@ impl Text {
     /// Match the brackets. In JSX, text can hold one that is alone, `:)`. A brace
     /// cannot be, so a brace is never closed or passed over by anything else.
     fn match_brackets(&mut self) {
-        self.closes = vec![None; self.tokens.len()];
-        let mut open: Vec<(usize, char)> = Vec::new();
-        for (i, token) in self.tokens.iter().enumerate() {
-            let opener = match token.kind {
-                Kind::Mark(c @ ('(' | '[' | '{')) => {
-                    open.push((i, c));
-                    continue;
+        /// The brackets open since a brace, and how many of each kind.
+        #[derive(Default)]
+        struct Since {
+            brace: usize,
+            open: Vec<(usize, char)>,
+            round: usize,
+            square: usize,
+        }
+        impl Since {
+            fn count(&mut self, opener: char) -> &mut usize {
+                match opener {
+                    '(' => &mut self.round,
+                    _ => &mut self.square,
                 }
-                Kind::Mark(')') => '(',
-                Kind::Mark(']') => '[',
-                Kind::Mark('}') => '{',
-                _ => continue,
-            };
-            let floor = open
-                .iter()
-                .rposition(|(_, c)| *c == '{')
-                .filter(|_| opener != '{')
-                .map_or(0, |i| i + 1);
-            if let Some(found) = open[floor..].iter().rposition(|(_, c)| *c == opener) {
-                self.closes[open[floor + found].0] = Some(i);
-                open.truncate(floor + found);
             }
         }
+
+        self.closes = vec![None; self.tokens.len()];
+        let mut outer: Vec<Since> = Vec::new();
+        let mut now = Since::default();
+        for (i, token) in self.tokens.iter().enumerate() {
+            let Kind::Mark(mark) = token.kind else {
+                continue;
+            };
+            match mark {
+                '(' | '[' => {
+                    now.open.push((i, mark));
+                    *now.count(mark) += 1;
+                }
+                '{' => {
+                    let inside = Since {
+                        brace: i,
+                        ..Since::default()
+                    };
+                    outer.push(std::mem::replace(&mut now, inside));
+                }
+                '}' => {
+                    if let Some(around) = outer.pop() {
+                        self.closes[now.brace] = Some(i);
+                        now = around;
+                    }
+                }
+                ')' | ']' => {
+                    let opener = if mark == ')' { '(' } else { '[' };
+                    // Counted, so that one without an opener costs nothing.
+                    while *now.count(opener) > 0
+                        && let Some((at, open)) = now.open.pop()
+                    {
+                        *now.count(open) -= 1;
+                        if open == opener {
+                            self.closes[at] = Some(i);
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether one more token may be looked at.
+    fn step(&self) -> bool {
+        let left = self.steps.get();
+        self.steps.set(left.saturating_sub(1));
+        left > 0
     }
 
     fn kind(&self, i: usize) -> Option<Kind> {
@@ -291,6 +354,15 @@ impl Text {
         let token = &self.tokens[i.min(self.tokens.len() - 1)];
         let within = &self.raw[token.start..token.end];
         token.line + within.iter().filter(|c| **c == '\n').count()
+    }
+
+    /// Whether what is there from token `from` up to token `to` can stand for the
+    /// declaration as it is: it is on one line, and that line is not a whole file
+    /// that a minifier wrote.
+    fn is_short(&self, from: usize, to: usize) -> bool {
+        let last = &self.tokens[to.max(from + 1).min(self.tokens.len()) - 1];
+        self.last_line(from) == self.line(to.max(from + 1) - 1)
+            && last.end - self.tokens[from].start <= 300
     }
 
     /// What was written from token `from` up to token `to`, on one line.
@@ -379,7 +451,7 @@ impl Text {
     fn past_angle(&self, i: usize) -> Option<usize> {
         let mut depth = 0usize;
         let mut at = i;
-        loop {
+        while self.step() {
             match self.kind(at)? {
                 Kind::Mark('<') => depth += 1,
                 Kind::Mark('>') => {
@@ -397,6 +469,7 @@ impl Text {
             }
             at += 1;
         }
+        None
     }
 
     /// The token after the type that starts at `i`. A brace that comes where a
@@ -404,7 +477,9 @@ impl Text {
     fn past_type(&self, i: usize) -> usize {
         let mut at = i;
         let (mut expected, mut conditions, mut function) = (true, 0usize, false);
-        while let Some(kind) = self.kind(at) {
+        while self.step()
+            && let Some(kind) = self.kind(at)
+        {
             let was_function = std::mem::take(&mut function);
             match kind {
                 Kind::Word => {
@@ -470,7 +545,9 @@ impl Text {
     /// `commas` separate.
     fn past_expression(&self, i: usize, commas: bool) -> usize {
         let mut at = i;
-        while let Some(kind) = self.kind(at) {
+        while self.step()
+            && let Some(kind) = self.kind(at)
+        {
             match kind {
                 Kind::Mark(';' | ')' | ']' | '}') => return at,
                 Kind::Mark(',') if commas => return at,
@@ -488,53 +565,56 @@ impl Text {
     /// The function that the expression from `i` up to `end` is, or that it hands
     /// to a wrapper such as `React.memo`.
     fn function_in(&self, i: usize, end: usize) -> Option<Function> {
-        let mut at = i;
-        if self.is_word(at, "async")
-            && !self.is(at + 1, '.')
-            && self.kind(at + 1) != Some(Kind::Arrow)
-        {
-            at += 1;
-        }
-        if self.is_word(at, "function") {
-            at += 1;
-            if self.is(at, '*') {
+        let (mut at, mut end) = (i, end);
+        loop {
+            if self.is_word(at, "async")
+                && !self.is(at + 1, '.')
+                && self.kind(at + 1) != Some(Kind::Arrow)
+            {
                 at += 1;
             }
-            if self.name(at).is_some() {
+            if self.is_word(at, "function") {
                 at += 1;
+                if self.is(at, '*') {
+                    at += 1;
+                }
+                if self.name(at).is_some() {
+                    at += 1;
+                }
+                return self.function_from(at);
             }
-            return self.function_from(at);
-        }
-        if self.name(at).is_some() && self.kind(at + 1) == Some(Kind::Arrow) {
-            return Some(self.arrow(at + 1, end));
-        }
-        if self.is(at, '<') {
-            at = self.past_angle(at)?;
-        }
-        if self.is(at, '(') {
-            let mut after = self.past(at)?;
-            if self.is(after, ':') {
-                after = self.past_type(after + 1);
+            if self.name(at).is_some() && self.kind(at + 1) == Some(Kind::Arrow) {
+                return Some(self.arrow(at + 1, end));
             }
-            return (self.kind(after) == Some(Kind::Arrow)).then(|| self.arrow(after, end));
-        }
+            if self.is(at, '<') {
+                at = self.past_angle(at)?;
+            }
+            if self.is(at, '(') {
+                let mut after = self.past(at)?;
+                if self.is(after, ':') {
+                    after = self.past_type(after + 1);
+                }
+                return (self.kind(after) == Some(Kind::Arrow)).then(|| self.arrow(after, end));
+            }
 
-        let callee = self.name(at)?;
-        let mut after = at + 1;
-        let mut dotted = false;
-        while self.is(after, '.') && self.name(after + 1).is_some() {
-            dotted = true;
-            after += 2;
+            let callee = self.name(at)?;
+            let mut after = at + 1;
+            let mut dotted = false;
+            while self.is(after, '.') && self.name(after + 1).is_some() {
+                dotted = true;
+                after += 2;
+            }
+            // `items.map((item) => ...)` makes no function.
+            if dotted && !callee.starts_with(|c: char| c.is_uppercase() || c == '_') {
+                return None;
+            }
+            if self.is(after, '<') {
+                after = self.past_angle(after)?;
+            }
+            // What it wraps is its first argument.
+            let past = self.is(after, '(').then(|| self.past(after))??;
+            (at, end) = (after + 1, past - 1);
         }
-        // `items.map((item) => ...)` makes no function.
-        if dotted && !callee.starts_with(|c: char| c.is_uppercase() || c == '_') {
-            return None;
-        }
-        if self.is(after, '<') {
-            after = self.past_angle(after)?;
-        }
-        let close = self.is(after, '(').then(|| self.past(after))??;
-        self.function_in(after + 1, close - 1)
     }
 
     /// A function from its parameters, or its type parameters, on.
@@ -620,6 +700,8 @@ struct Declared {
     first: usize,
     header: usize,
     last: usize,
+    /// Where it is in the text.
+    span: (usize, usize),
     signature: String,
     bases: Vec<String>,
     /// An overload's signature, or a method without a body.
@@ -655,6 +737,8 @@ struct Reader<'a> {
     /// What a bare name in this file stands for, by the name written.
     means: HashMap<String, String>,
     constants: HashMap<String, String>,
+    /// How many declarations are being read, one in the other.
+    depth: usize,
 }
 
 impl Reader<'_> {
@@ -816,18 +900,24 @@ impl Reader<'_> {
     /// has a function.
     fn has_callback(&self, i: usize, close: usize) -> bool {
         let first = self.text.past_expression(i, true);
-        (first..close)
+        let mut arguments = (first..close).take_while(|_| self.text.step());
+        arguments
             .any(|at| self.text.kind(at) == Some(Kind::Arrow) || self.text.is_word(at, "function"))
     }
 
     /// Read what is declared from token `from` up to token `to`.
     fn walk(&mut self, from: usize, to: usize, around: &Around) {
+        if self.depth == DEEPEST {
+            return;
+        }
+        self.depth += 1;
         let mut at = from;
         while at < to {
             at = self
                 .item(at, to, around)
                 .map_or(at + 1, |next| next.max(at + 1));
         }
+        self.depth -= 1;
     }
 
     /// What starts at token `i`, if it is read as a whole, and the token after it.
@@ -962,8 +1052,11 @@ impl Reader<'_> {
             }
             header += 1;
         }
-        let one_line = first == last;
-        let header = if one_line { call.close } else { header };
+        let header = if self.text.is_short(i, call.close + 1) {
+            call.close
+        } else {
+            header
+        };
         self.extents.push(Extent {
             first,
             last,
@@ -975,6 +1068,7 @@ impl Reader<'_> {
             first,
             header: self.text.line(header).min(last),
             last,
+            span: (self.text.tokens[i].start, self.text.tokens[call.close].end),
             signature: self.text.written(i, header + 1),
             bases: Vec::new(),
             is_header: false,
@@ -1054,9 +1148,15 @@ impl Reader<'_> {
     ) {
         let text = &self.text;
         let (first, last) = (text.line(start), text.last_line(end.max(start + 1) - 1));
-        let header = if first == last { end } else { header };
+        let header = if text.is_short(start, end) {
+            end
+        } else {
+            header
+        };
         let signature = text.written(start, header);
         let header = text.line(header.max(start + 1) - 1);
+        let ends = end.max(start + 1).min(text.tokens.len()) - 1;
+        let span = (text.tokens[start].start, text.tokens[ends].end);
         self.extents.push(Extent {
             first,
             last,
@@ -1071,6 +1171,7 @@ impl Reader<'_> {
             first,
             header,
             last,
+            span,
             signature,
             bases,
             is_header: false,
@@ -1080,7 +1181,7 @@ impl Reader<'_> {
     /// The brace that opens the body of a type, whose header goes on at `i`.
     fn end_of_header(&self, i: usize) -> Option<usize> {
         let mut at = i;
-        loop {
+        while self.text.step() {
             match self.text.kind(at)? {
                 Kind::Mark('{') => return Some(at),
                 Kind::Mark('<') => at = self.text.past_angle(at)?,
@@ -1089,6 +1190,7 @@ impl Reader<'_> {
                 _ => at += 1,
             }
         }
+        None
     }
 
     /// The types that a header from `i` up to `open` extends or implements.
@@ -1132,9 +1234,10 @@ impl Reader<'_> {
 
     /// The methods in the body of a class, or in an object, that opens at `open`.
     fn members(&mut self, open: usize, of: &[String], is_class: bool) {
-        let Some(end) = self.text.closes[open] else {
+        let Some(end) = self.text.closes[open].filter(|_| self.depth < DEEPEST) else {
             return;
         };
+        self.depth += 1;
         let type_key = self.key(of);
         let inside = Around {
             names: of.to_vec(),
@@ -1145,6 +1248,7 @@ impl Reader<'_> {
             let next = self.member(at, end, &inside, &type_key, is_class);
             at = next.unwrap_or(at + 1).max(at + 1);
         }
+        self.depth -= 1;
     }
 
     fn member(
@@ -1541,6 +1645,7 @@ impl AstIndex {
             imports: Vec::new(),
             means: HashMap::new(),
             constants: HashMap::new(),
+            depth: 0,
         };
         reader.read_imports();
         reader.has_runner |= Self::is_test_path_or_file(file_path);
@@ -1574,6 +1679,7 @@ impl AstIndex {
 
         let mentioned = reader.mentioned();
         let Reader {
+            text,
             declared,
             extents,
             imports,
@@ -1592,13 +1698,18 @@ impl AstIndex {
             let used = imports.iter().filter(used);
             used.map(|import| import.written.clone()).collect()
         };
-        for (i, one) in declared.iter().enumerate() {
+        let defined: HashSet<(&[String], &str)> = declared
+            .iter()
+            .filter(|d| !d.is_header)
+            .map(|d| (d.name.as_slice(), d.kind))
+            .collect();
+        let mut headers: HashSet<&[String]> = HashSet::new();
+        for one in &declared {
             // The signatures of an overload say how to call the one that has a
             // body, and are no functions of their own.
-            let same = |other: &Declared| other.name == one.name && other.kind == one.kind;
             if one.is_header
-                && (declared.iter().any(|d| same(d) && !d.is_header)
-                    || declared[..i].iter().any(same))
+                && (defined.contains(&(one.name.as_slice(), one.kind))
+                    || !headers.insert(&one.name))
             {
                 continue;
             }
@@ -1618,7 +1729,8 @@ impl AstIndex {
                 &symbol,
                 if is_test { "test" } else { one.kind },
                 &one.signature,
-                &raw[one.first..=one.last.min(raw.len() - 1)].join("\n"),
+                // Its own text and not its lines, of which a minified file has one.
+                &text.raw[one.span.0..one.span.1].iter().collect::<String>(),
                 imports_of(one),
                 Some((one.first, one.header)),
             );

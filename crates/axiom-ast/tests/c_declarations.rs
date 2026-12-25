@@ -314,3 +314,16 @@ fn the_hash_of_a_function_on_one_line_covers_what_it_does() {
     assert_ne!(hash("1"), hash("2"));
     assert_eq!(hash("1"), hash("1"));
 }
+
+/// No semicolon ends a list of macros, and it can be longer than any header is.
+#[test]
+fn a_long_list_of_macros_does_not_hide_what_follows_it() {
+    let list: String = (0..1_000)
+        .map(|i| format!("OPCODE({i}, name_{i})\n"))
+        .collect();
+    let index = indexed(&[(
+        "a.c",
+        &format!("{list}int after(void) {{\n    return 1;\n}}\n"),
+    )]);
+    assert_eq!(index.symbol_paths(), ["a.c::after"]);
+}

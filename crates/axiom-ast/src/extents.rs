@@ -62,14 +62,22 @@ impl<'a> Open<'a> {
         }
     }
 
+    /// Drop what ended before `line`. One that ended and has another on top of it
+    /// stays until that one ends, and is never the innermost before then.
+    fn close_before(&mut self, line: usize) {
+        while self.around.last().is_some_and(|e| e.last < line) {
+            self.around.pop();
+        }
+    }
+
     /// Who a line belongs to, or `None` when that was not recorded. Lines have to
     /// be asked for in order.
     fn at(&mut self, line: usize) -> Option<Charged<'a>> {
         while let Some(next) = self.waiting.next_if(|e| e.first <= line) {
-            self.around.retain(|e| e.last >= next.first);
+            self.close_before(next.first);
             self.around.push(next);
         }
-        self.around.retain(|e| e.last >= line);
+        self.close_before(line);
 
         let mut charged = Charged::default();
         let mut inside = self.around.iter().rev();

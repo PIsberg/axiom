@@ -1561,9 +1561,12 @@ impl AstIndex {
     /// Narrower than `SOURCE_EXTS` on purpose: `json` and `toml` are walked for
     /// the environment fingerprint and have no parser.
     pub fn indexed_extensions() -> impl Iterator<Item = &'static str> {
-        Self::PARSERS
-            .iter()
-            .flat_map(|(exts, _)| exts.iter().copied())
+        Self::extensions_by_parser().flatten().copied()
+    }
+
+    /// The same, grouped by the parser that reads them.
+    pub fn extensions_by_parser() -> impl Iterator<Item = &'static [&'static str]> {
+        Self::PARSERS.iter().map(|(exts, _)| *exts)
     }
 
     pub const SOURCE_EXTS: &[&str] = &[

@@ -164,6 +164,17 @@ Four rules came with it:
 - **What a bare name means is read from the file's own imports.** `app.get('/', handler)` uses `handler` without
   calling it, and `{ list: listItems }` renames `list`. The reader knows both, which looking for `name(` does not.
 
+### No file takes the server down or keeps it busy
+
+A repository can hold any file. A parser that calls itself for each bracket overflows its stack on a 60 KB file of
+open brackets, and that ends the process; one that reads on from each bracket to the end of the file takes
+minutes over it; one that copies what it has read at each `#if` runs out of memory. `script.rs` and
+`c_family.rs` did all three until an automated security review pointed at the first (2026-12-25). They now stop following
+declarations in declarations at a depth nobody writes, look ahead a number of steps that is proportional to the
+file, and store a declaration's own text and not its line, which in a minified file is all of it.
+`tests/hostile_sources.rs` gives every parser 60,000 levels of each shape. Add the shape there when a parser learns
+one. It hands the text over directly, because through the disk it times the virus scanner.
+
 ### A test is a test by the name of its file or directory, in whole words
 
 `is_test_path_or_file` is the one place that says which files are tests. C and TypeScript looked for "test"

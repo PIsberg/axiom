@@ -551,3 +551,26 @@ export function base(name: string) {
         [polyfill, "import * as path from 'node:path'"]
     );
 }
+
+/// A minifier writes a file as one line. What is stored for each function in it
+/// must not be all of that line.
+#[test]
+fn a_minified_file_does_not_make_the_index_large() {
+    let functions: String = (0..500)
+        .map(|i| format!("function f{i}(a){{return a+{i}}}"))
+        .collect();
+    let index = indexed(&[("src/vendored.min.js", &functions)]);
+    let nodes = index.list_symbols();
+    assert_eq!(nodes.len(), 500);
+    let stored: usize = nodes
+        .iter()
+        .map(|node| node.signature.as_deref().unwrap_or("").len())
+        .sum();
+    assert!(
+        stored < 2 * functions.len(),
+        "{stored} of {}",
+        functions.len()
+    );
+    let hash = |name: &str| index.get_symbol(name).expect(name).hash;
+    assert_ne!(hash("f1"), hash("f2"));
+}
