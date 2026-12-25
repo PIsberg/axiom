@@ -11,8 +11,8 @@
 
 use crate::AstIndex;
 use crate::extents::{Extent, Owner};
+use crate::jvm_uses::{Import, Unit, Uses};
 use crate::tokens::{DEEPEST, Kind, Strings, Text};
-use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Language {
@@ -91,9 +91,13 @@ struct Around {
     /// Whether every brace it is in has another one. If not, one is missing
     /// somewhere, and where anything in it ends is a guess.
     is_closed: bool,
+    /// Where it is in the units, for a type.
+    unit: Option<usize>,
 }
 
 struct Declared {
+    /// Where it is in the units.
+    unit: usize,
     /// The type it is, or the one it is in.
     of: String,
     /// Nothing for a type.
@@ -109,7 +113,6 @@ struct Declared {
     is_closed: bool,
     signature: String,
     bases: Vec<String>,
-    returns: Option<String>,
 }
 
 /// Where the parts of a declaration are, as tokens.
@@ -134,8 +137,13 @@ struct Reader<'a> {
     /// How far each line is indented.
     indents: Vec<usize>,
     package: String,
-    imports: Vec<String>,
+    imports: Vec<Import>,
     declared: Vec<Declared>,
+    /// All that a declaration in the file can use by a name, or that runs for it.
+    units: Vec<Unit>,
+    /// A type, the name of a method or a field in it, and a type that this gives to who
+    /// calls or reads it.
+    gives: Vec<(String, String, String)>,
     /// A type, and what is given to it by a framework.
     injected: Vec<(String, String)>,
     depth: usize,
@@ -233,6 +241,8 @@ impl Reader<'_> {
         let mut annotations: Vec<String> = Vec::new();
         // What is in no brackets, and where the first annotation is not.
         let mut head: Vec<usize> = Vec::new();
+        // The names after the first in `int a = 1, b = 2;`.
+        let mut more: Vec<String> = Vec::new();
         let (mut is_value, mut has_list) = (false, false);
         let mut at = start;
         while at < to {
@@ -261,6 +271,7 @@ impl Reader<'_> {
                 Some(Kind::Mark('=')) => is_value = true,
                 // `int size() default 1;` in an annotation.
                 Some(Kind::Word) if has_list && text.is_word(at, "default") => is_value = true,
+                Some(Kind::Word) if is_value && text.is(at - 1, ',') => more.extend(self.name(at)),
                 _ => {}
             }
             if !is_value || text.is(at, '=') {
@@ -271,15 +282,19 @@ impl Reader<'_> {
 
         let has_body = at < to && text.is(at, '{');
         let end = if has_body { self.past(at, to) } else { at + 1 };
-        let Some(&declared) = head.first() else {
-            return end;
-        };
+        let declared = head.first().copied();
         let parts = Parts {
             start,
-            declared,
+            declared: declared.unwrap_or(start),
             header: at,
             end: end.min(to),
             is_closed: !has_body || text.past(at).is_some(),
+        };
+        let Some(declared) = declared else {
+            if has_body {
+                self.add_unit(around, Vec::new(), &parts, true, false);
+            }
+            return end;
         };
         if text.is_word(declared, "package") {
             self.package = self.dotted(declared + 1, at);
@@ -287,7 +302,7 @@ impl Reader<'_> {
         }
         if text.is_word(declared, "import") {
             let first = declared + 1 + usize::from(text.is_word(declared + 1, "static"));
-            self.imports.push(self.dotted(first, at));
+            self.import(first, at);
             return end;
         }
 
@@ -305,12 +320,19 @@ impl Reader<'_> {
                 is_type: true,
                 is_managed: annotations.iter().any(|a| MANAGED.contains(&a.as_str())),
                 is_closed: around.is_closed && parts.is_closed,
+                unit: Some(self.units.len()),
                 name,
             };
             let is_abstract = before
                 .iter()
                 .any(|&i| self.is_named(i, &["abstract", "interface"]));
-            self.declare_type(&inside, &parts, bases, is_abstract);
+            self.declare_type(around, &inside, &parts, bases, is_abstract);
+            // What a record holds is read by its name.
+            if text.is_word(head[keyword], "record")
+                && let Some(open) = first_open
+            {
+                self.give_parameters(&inside, head[open]);
+            }
             self.walk(at + 1, end.saturating_sub(1), &inside);
             return end;
         }
@@ -318,10 +340,25 @@ impl Reader<'_> {
         let is_injected = annotations.iter().any(|a| INJECTED.contains(&a.as_str()));
         let assigned = head.iter().position(|i| text.is(*i, '='));
         let Some(open) = first_open.filter(|open| assigned.is_none_or(|at| at > *open)) else {
+            let named = &head[..assigned.unwrap_or(head.len())];
             if is_injected {
-                let named = &head[..assigned.unwrap_or(head.len())];
                 self.inject(around, named);
             }
+            // A field, or a block and what else has a body and no parameters.
+            let ends_name = |i: usize| i + 1 == named.len() || text.is(named[i + 1], ',');
+            let mut names = more;
+            if !has_body {
+                names.extend(
+                    (0..named.len())
+                        .filter(|i| ends_name(*i))
+                        .filter_map(|i| self.name(named[i])),
+                );
+            }
+            if let Some(first) = (0..named.len()).find(|i| ends_name(*i)) {
+                self.give(around, &names, declared, named[first]);
+            }
+            let runs_first = has_body || is_value || !annotations.is_empty();
+            self.add_unit(around, names, &parts, runs_first, false);
             return end;
         };
         // What an enum lists, `LOW(1), HIGH(2) {`, has no type in front of it.
@@ -332,23 +369,109 @@ impl Reader<'_> {
             })
             .flatten();
         let name = open.checked_sub(1).and_then(|i| self.name(head[i]));
-        let Some(name) = name.filter(|_| around.is_type) else {
+        let is_constructor = returns.is_none() && has_body && name.as_ref() == Some(&around.name);
+        let Some(name) = name.filter(|_| around.is_type && (returns.is_some() || is_constructor))
+        else {
+            // The constants of an enum.
+            self.add_unit(around, Vec::new(), &parts, true, false);
             return end;
         };
-        let is_constructor = returns.is_none() && has_body && name == around.name;
-        if returns.is_none() && !is_constructor {
-            return end;
-        }
         if is_injected || (is_constructor && around.is_managed) {
             self.inject_parameters(around, head[open]);
         }
         let is_test = self.is_test(&annotations, &name);
         // `<T extends Gate> void add(T it)` returns nothing.
-        let returns = returns
-            .filter(|i| text.word(*i).is_none_or(|word| is_upper(&word)))
-            .and_then(|_| self.last_type(declared, head[open - 1]));
-        self.declare_member(around, name, &parts, is_test, returns);
+        if returns.is_some_and(|i| text.word(i).is_none_or(|word| is_upper(&word))) {
+            self.give(
+                around,
+                std::slice::from_ref(&name),
+                declared,
+                head[open - 1],
+            );
+        }
+        let runs_first = is_constructor || self.is_set_up(&annotations, &name);
+        self.declare_member(around, name, &parts, is_test, runs_first);
         end
+    }
+
+    /// Whether a method is run for each test beside it, or can be: what overrides a
+    /// method is called by the class that has it.
+    fn is_set_up(&self, annotations: &[String], name: &str) -> bool {
+        annotations
+            .iter()
+            .any(|a| a.starts_with("Before") || a.starts_with("After") || a == "Override")
+            || (self.in_test_file
+                && [
+                    "setUp",
+                    "setup",
+                    "tearDown",
+                    "teardown",
+                    "beforeAll",
+                    "beforeEach",
+                    "afterEach",
+                    "afterAll",
+                ]
+                .iter()
+                .any(|start| name.starts_with(start)))
+    }
+
+    fn add_unit(
+        &mut self,
+        around: &Around,
+        names: Vec<String>,
+        parts: &Parts,
+        runs_first: bool,
+        is_test: bool,
+    ) -> usize {
+        let tokens = &self.text.tokens;
+        let end = parts.end.max(parts.declared + 1).min(tokens.len());
+        self.units.push(Unit {
+            names,
+            of: around.unit,
+            body: None,
+            runs_first,
+            is_test,
+            span: (tokens[parts.start].start, tokens[end - 1].end),
+            declared: tokens[parts.declared].start,
+        });
+        self.units.len() - 1
+    }
+
+    /// Record what is imported from token `from` up to `to`: a path, or in Scala
+    /// several with one start, any of which can get another name.
+    fn import(&mut self, from: usize, to: usize) {
+        let text = self.text;
+        let renames = |i: usize| text.is_word(i, "as") || text.kind(i) == Some(Kind::Arrow);
+        let mut start = String::new();
+        let mut path = String::new();
+        let mut name = None;
+        let mut at = from;
+        while at <= to {
+            let is_end = at == to || text.is(at, ',') || text.is(at, '}');
+            if is_end && !path.is_empty() {
+                let last = path.rsplit('.').next().unwrap_or(&path);
+                let is_all = matches!(last, "*" | "_" | "given");
+                self.imports.push(Import {
+                    name: name.take().or_else(|| (!is_all).then(|| last.to_string())),
+                    path: std::mem::take(&mut path),
+                });
+            }
+            if at == to {
+                break;
+            }
+            if text.is(at, '{') {
+                start = std::mem::take(&mut path);
+            } else if renames(at) {
+                name = self.name(at + 1);
+                at += 1;
+            } else if !is_end {
+                if path.is_empty() {
+                    path.clone_from(&start);
+                }
+                path.push_str(&text.written(at, at + 1));
+            }
+            at += 1;
+        }
     }
 
     fn is_test(&self, annotations: &[String], name: &str) -> bool {
@@ -459,7 +582,7 @@ impl Reader<'_> {
                 let end = self.end_of_statement(at + 1, to, indent);
                 let named = self.dotted(at + 1, end);
                 if word == "import" {
-                    self.imports.push(named);
+                    self.import(at + 1, end);
                 } else if self.package.is_empty() {
                     self.package = named;
                 } else {
@@ -501,12 +624,53 @@ impl Reader<'_> {
             }
             "val" | "var" | "typealias" | "type" | "given" | "constructor" => {
                 let end = self.end_of_statement(at + 1, to, indent);
+                let value = (at..end).find(|i| text.is(*i, '=') || text.is_word(*i, "by"));
                 if annotations.iter().any(|a| INJECTED.contains(&a.as_str())) {
-                    let value = (at..end).find(|i| text.is(*i, '=')).unwrap_or(end);
-                    let named: Vec<usize> = (at..value).collect();
+                    let named: Vec<usize> = (at..value.unwrap_or(end)).collect();
                     self.inject(around, &named);
                 }
+                // `val <T> List<T>.half: Int`, and `val (a, b) = pair`.
+                let mut name = at + 1;
+                if text.is(name, '<') {
+                    name = self.past_angle(name);
+                }
+                let names: Vec<String> = if text.is(name, '(') {
+                    (name..self.past(name, end))
+                        .filter_map(|i| self.name(i))
+                        .collect()
+                } else {
+                    while text.is(name + 1, '.') || text.is(name + 1, '<') {
+                        name = match text.kind(name + 1) {
+                            Some(Kind::Mark('.')) => name + 2,
+                            _ => self.past_angle(name + 1),
+                        };
+                    }
+                    self.name(name).into_iter().collect()
+                };
+                // `val gate = Gate()` says what it is as well as `val gate: Gate`.
+                self.give(around, &names, name + 1, end);
+                let runs_first =
+                    value.is_some() || !annotations.is_empty() || word == "constructor";
+                let parts = Parts {
+                    start,
+                    declared,
+                    header: at,
+                    end,
+                    is_closed: true,
+                };
+                self.add_unit(around, names, &parts, runs_first, false);
                 end
+            }
+            "init" if text.is(at + 1, '{') => {
+                let parts = Parts {
+                    start,
+                    declared,
+                    header: at,
+                    end: self.past(at + 1, to),
+                    is_closed: true,
+                };
+                self.add_unit(around, Vec::new(), &parts, true, false);
+                parts.end
             }
             _ => at + 1,
         }
@@ -627,12 +791,14 @@ impl Reader<'_> {
             is_type: true,
             is_managed: asks,
             is_closed: around.is_closed && is_closed,
+            unit: Some(self.units.len()),
         };
         parts.header = body.map_or(at, |(first, _, _)| first - 1);
         parts.end = end;
-        self.declare_type(&inside, &parts, bases, is_abstract);
-        if asks {
-            for open in given {
+        self.declare_type(around, &inside, &parts, bases, is_abstract);
+        for open in given {
+            self.give_parameters(&inside, open);
+            if asks {
                 self.inject_parameters(&inside, open);
             }
         }
@@ -674,7 +840,6 @@ impl Reader<'_> {
             at = self.past(at, to);
         }
         let of = at;
-        let mut returns = None;
         if text.is(at, ':') {
             at += 1;
             while at < to
@@ -686,8 +851,8 @@ impl Reader<'_> {
                     _ => at + 1,
                 };
             }
-            returns = self.last_type(of, at);
         }
+        let typed = at;
         parts.header = at;
         parts.is_closed = !text.is(at, '{') || text.past(at).is_some();
         parts.end = if text.is(at, '{') {
@@ -706,8 +871,15 @@ impl Reader<'_> {
         {
             self.inject_parameters(around, open);
         }
+        // `fun open() = Gate()` does not say what it returns in any other way.
+        let says = if typed > of { typed } else { end };
+        if typed > of || text.is(typed, '=') {
+            self.give(around, std::slice::from_ref(&name), of, says);
+        }
         let is_test = self.is_test(annotations, &name);
-        self.declare_member(around, name, &parts, is_test, returns);
+        let runs_first = self.is_set_up(annotations, &name)
+            || (parts.declared..keyword).any(|i| text.is_word(i, "override"));
+        self.declare_member(around, name, &parts, is_test, runs_first);
         end.max(at)
     }
 
@@ -753,13 +925,54 @@ impl Reader<'_> {
         bases
     }
 
-    /// The last type that is named from token `from` up to `to`: `Gate` in
-    /// `Map<String, List<Gate>>`.
-    fn last_type(&self, from: usize, to: usize) -> Option<String> {
-        (from..to)
-            .rev()
-            .filter_map(|i| self.text.name(i))
-            .find(|word| is_upper(word) && AstIndex::is_valid_identifier(word))
+    /// Record that `names`, in the type around them, give the types that are named from
+    /// token `from` up to `to`: `Door` and `Gate` for `Map<Door, List<Gate>>`.
+    fn give(&mut self, around: &Around, names: &[String], from: usize, to: usize) {
+        for i in from..to.min(self.text.tokens.len()) {
+            let Some(given) = self.text.name(i).filter(|word| is_upper(word)) else {
+                continue;
+            };
+            for name in names {
+                let one = (around.name.clone(), name.clone(), given.clone());
+                self.gives.push(one);
+            }
+        }
+    }
+
+    /// The same for each of what a type is made from, `Report report` or
+    /// `val report: Report`, in the brackets that open at `open`.
+    fn give_parameters(&mut self, around: &Around, open: usize) {
+        let text = self.text;
+        let Some(past) = text.past(open) else {
+            return;
+        };
+        let last = past - 1;
+        let mut from = open + 1;
+        let mut at = from;
+        let mut colon = None;
+        while at <= last {
+            match text.kind(at) {
+                Some(Kind::Mark('(' | '[' | '{')) => at = self.past(at, last),
+                Some(Kind::Mark('<')) => at = self.past_angle(at),
+                Some(Kind::Mark(':')) if colon.is_none() => {
+                    colon = Some(at);
+                    at += 1;
+                }
+                _ if at == last || text.is(at, ',') => {
+                    let name = colon.unwrap_or(at).checked_sub(1);
+                    if let Some((at_name, name)) = name.and_then(|i| Some((i, self.name(i)?))) {
+                        let types = match colon {
+                            Some(colon) => (colon, at),
+                            None => (from, at_name),
+                        };
+                        self.give(around, &[name], types.0, types.1);
+                    }
+                    at += 1;
+                    (from, colon) = (at, None);
+                }
+                _ => at += 1,
+            }
+        }
     }
 
     /// Record the types that these tokens name as given to the type around them.
@@ -790,17 +1003,30 @@ impl Reader<'_> {
         }
     }
 
-    fn declare_type(&mut self, it: &Around, parts: &Parts, bases: Vec<String>, is_abstract: bool) {
+    fn declare_type(
+        &mut self,
+        around: &Around,
+        it: &Around,
+        parts: &Parts,
+        bases: Vec<String>,
+        is_abstract: bool,
+    ) {
         let ends = |names: &[&str]| names.iter().any(|end| it.name.ends_with(end));
         let is_test = self.in_test_file
             && (ends(&["Test", "Tests", "TestCase"])
                 || (!is_abstract && ends(&["Spec", "Specs", "Suite", "IT"])));
+        let unit = self.add_unit(around, vec![it.name.clone()], parts, false, false);
+        let tokens = &self.text.tokens;
+        let body = tokens
+            .get(parts.header)
+            .map_or(self.text.raw.len(), |t| t.start);
+        self.units[unit].body = Some(body);
         let one = Declared {
+            unit,
             of: it.name.clone(),
             member: None,
             is_test,
             bases,
-            returns: None,
             is_closed: it.is_closed,
             ..self.placed(parts)
         };
@@ -813,13 +1039,13 @@ impl Reader<'_> {
         name: String,
         parts: &Parts,
         is_test: bool,
-        returns: Option<String>,
+        runs_first: bool,
     ) {
         let one = Declared {
+            unit: self.add_unit(around, vec![name.clone()], parts, runs_first, is_test),
             of: around.name.clone(),
             member: Some(name),
             is_test,
-            returns,
             is_closed: around.is_closed && parts.is_closed,
             ..self.placed(parts)
         };
@@ -838,6 +1064,7 @@ impl Reader<'_> {
         // `fun isOpen() = depth > 0` says more than what is before the `=`.
         let is_whole = text.is(header, '=') && text.is_short(shown, end);
         Declared {
+            unit: 0,
             of: String::new(),
             member: None,
             is_test: false,
@@ -848,7 +1075,6 @@ impl Reader<'_> {
             is_closed: parts.is_closed,
             signature: text.written(shown, if is_whole { end } else { header }),
             bases: Vec::new(),
-            returns: None,
         }
     }
 }
@@ -883,7 +1109,9 @@ impl AstIndex {
             package: String::new(),
             imports: Vec::new(),
             declared: Vec::new(),
+            gives: Vec::new(),
             injected: Vec::new(),
+            units: Vec::new(),
             depth: 0,
         };
         // A function outside any type is the file's, close to what Kotlin does
@@ -899,13 +1127,16 @@ impl AstIndex {
             is_type: false,
             is_managed: false,
             is_closed: true,
+            unit: None,
         };
         reader.walk(0, text.tokens.len(), &file);
         let Reader {
             package,
             imports,
             declared,
+            gives,
             injected,
+            units,
             ..
         } = reader;
         let in_package = |name: &str| match package.as_str() {
@@ -913,47 +1144,17 @@ impl AstIndex {
             package => format!("{package}.{name}"),
         };
 
-        // Scan stripped code for referenced type identifiers (same-package, imported, FQN, and .class literals)
-        let mut referenced_types: HashSet<String> = HashSet::new();
-        for word in clean_code.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '_') {
-            if !word.is_empty() {
-                if word.contains('.') {
-                    let parts: Vec<&str> = word.split('.').collect();
-                    for (idx, &part) in parts.iter().enumerate() {
-                        if !part.is_empty()
-                            && part.chars().next().unwrap().is_uppercase()
-                            && Self::is_valid_identifier(part)
-                        {
-                            referenced_types.insert(part.to_string());
-                            let prefix = parts[..=idx].join(".");
-                            referenced_types.insert(prefix);
-                        }
-                    }
-                } else if word.chars().next().unwrap().is_uppercase()
-                    && Self::is_valid_identifier(word)
-                {
-                    referenced_types.insert(word.to_string());
-                    if !package.is_empty() {
-                        referenced_types.insert(format!("{}.{}", package, word));
-                    }
-                }
-            }
-        }
-
-        // Sorted, because a node's hash covers its dependencies in the order they
-        // are listed, and a hash set gives a new order every time.
-        let mut referenced_types: Vec<String> = referenced_types.into_iter().collect();
-        referenced_types.sort();
-
-        // Record which methods this file calls, for accessor resolution.
-        self.file_call_names
-            .write()
-            .unwrap()
-            .insert(file_path.to_string(), Self::extract_call_names(&clean_code));
+        let mut uses = Uses::of(&text, &units, &imports, language != Language::Java);
 
         for (consumer, given) in &injected {
             self.register_di_binding(&in_package(consumer), given);
             self.register_di_binding(consumer, given);
+        }
+        {
+            let mut all = self.gives.write().unwrap();
+            for (of, name, given) in gives {
+                all.entry(of).or_default().push((name, given));
+            }
         }
         let mut extents = Vec::new();
         for one in declared {
@@ -965,19 +1166,17 @@ impl AstIndex {
                 Some(member) => format!("{of}::{member}"),
                 None => of,
             };
-            if let (Some(member), Some(returns)) = (&one.member, &one.returns) {
-                let mut known = self.method_return_types.write().unwrap();
-                known.insert(member.clone(), returns.clone());
-                if !package.is_empty() {
-                    known.insert(in_package(member), returns.clone());
-                }
+            let mut deps = uses.by(one.unit);
+            if uses.was_cut
+                && let Some(around) = uses.outermost(one.unit)
+            {
+                deps.push(format!("{}::", in_package(around)));
             }
-
-            let mut deps = imports.clone();
-            let is_itself = |name: &str| name == key || (one.member.is_none() && name == one.of);
-            for name in &referenced_types {
-                if !deps.contains(name) && !is_itself(name) {
-                    deps.push(name.clone());
+            if one.member.is_none() {
+                for import in &imports {
+                    if !deps.contains(&import.path) {
+                        deps.push(import.path.clone());
+                    }
                 }
             }
             for base in &one.bases {
@@ -993,6 +1192,8 @@ impl AstIndex {
 
             let kind = match (one.is_test, &one.member) {
                 (true, _) => "test",
+                // The file's, and called by its own name and no other.
+                (false, Some(_)) if units[one.unit].of.is_none() => "function",
                 (false, Some(_)) => "method",
                 (false, None) => "class",
             };

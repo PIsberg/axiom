@@ -1,0 +1,542 @@
+//! What a declaration in a Java, Kotlin or Scala file uses, as far as the file says.
+//!
+//! A method that calls a helper beside it uses what the helper does, and a test
+//! uses what is run before it. So the pieces of a file are followed by the names
+//! they have in it, and what they mention of other files is what a declaration
+//! depends on. A name that more than one piece has means all of them: a type too
+//! many costs a test run, and one too few hides a test.
+
+use crate::tokens::Text;
+use crate::{AstIndex, in_key_order};
+use axiom_proto::AstNode;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// A type, a method, a field or a block.
+#[derive(Default)]
+pub(crate) struct Unit {
+    /// What the file calls it. Nothing for what is only run.
+    pub(crate) names: Vec<String>,
+    /// The type it is in, as a place in the list of units.
+    pub(crate) of: Option<usize>,
+    /// For a type, where its body starts.
+    pub(crate) body: Option<usize>,
+    /// Whether it runs for each test of its type, whatever the test mentions.
+    pub(crate) runs_first: bool,
+    pub(crate) is_test: bool,
+    /// Where it is in the text, and where in that its annotations end.
+    pub(crate) span: (usize, usize),
+    pub(crate) declared: usize,
+}
+
+/// What a file calls something that another one declares.
+#[derive(Default)]
+pub(crate) struct Import {
+    /// `a.Gate`, `a.Gate.open` or `a.*`.
+    pub(crate) path: String,
+    /// The last part of that, or what the file calls it instead. Nothing for `*`.
+    pub(crate) name: Option<String>,
+}
+
+impl Import {
+    /// What it stands for: each type in its path, in short and in full, and the
+    /// function that it ends in.
+    fn means(&self) -> Vec<String> {
+        let parts: Vec<&str> = self.path.split('.').collect();
+        let mut found = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            let is_last = i + 1 == parts.len();
+            if part.starts_with(char::is_uppercase) || (is_last && *part != "*") {
+                found.push(part.to_string());
+                found.push(parts[..=i].join("."));
+            }
+        }
+        found
+    }
+}
+
+pub(crate) struct Uses<'a> {
+    units: &'a [Unit],
+    /// The names in the file that can matter, by where they are.
+    words: Vec<(usize, usize)>,
+    names: Vec<String>,
+    ids: HashMap<String, usize>,
+    /// Which units each of the names means.
+    named: Vec<Vec<usize>>,
+    /// What each type runs for its tests.
+    first: HashMap<usize, Vec<usize>>,
+    imported: HashMap<&'a str, Vec<String>>,
+    /// What `import static a.Gate.*` brings, which can be used by any name.
+    everywhere: Vec<String>,
+    text: &'a Text,
+    /// How many more words may be looked at. A file in which everything uses
+    /// everything would take the square of its size.
+    steps: usize,
+    /// Whether the last declaration asked about would have taken more than were left.
+    pub(crate) was_cut: bool,
+    found: Marked,
+    seen: Marked,
+}
+
+/// Some of the numbers up to a limit. Emptying it costs nothing, and there is one
+/// for every method of a file.
+#[derive(Default)]
+struct Marked {
+    /// In which round each number was added last.
+    rounds: Vec<u32>,
+    round: u32,
+    all: Vec<usize>,
+}
+
+impl Marked {
+    fn up_to(limit: usize) -> Self {
+        Self {
+            rounds: vec![0; limit],
+            round: 1,
+            all: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.round += 1;
+        self.all.clear();
+    }
+
+    fn insert(&mut self, one: usize) -> bool {
+        let is_new = self.rounds[one] != self.round;
+        if is_new {
+            self.rounds[one] = self.round;
+            self.all.push(one);
+        }
+        is_new
+    }
+}
+
+/// What a name ends in that is called or read, whatever it is that has it. It is for
+/// `known_names` to say what type comes out of that.
+const CALLED: &str = "()";
+
+/// The most words that are looked at for one file, which takes under a second.
+const MOST_STEPS: usize = 50_000_000;
+
+fn in_name(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The words of a text, with where they start.
+fn words(text: &[char]) -> impl Iterator<Item = (usize, &[char])> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while at < text.len() && !in_name(text[at]) {
+            at += 1;
+        }
+        let start = at;
+        while at < text.len() && in_name(text[at]) {
+            at += 1;
+        }
+        (start < at).then(|| (start, &text[start..at]))
+    })
+}
+
+impl<'a> Uses<'a> {
+    /// `calls` is whether a function can be declared outside a type, and then be
+    /// called by nothing but its name.
+    pub(crate) fn of(
+        text: &'a Text,
+        units: &'a [Unit],
+        imports: &'a [Import],
+        calls: bool,
+    ) -> Self {
+        let mut imported: HashMap<&str, Vec<String>> = HashMap::new();
+        let mut everywhere = Vec::new();
+        for import in imports {
+            match &import.name {
+                Some(name) => imported.entry(name).or_default().extend(import.means()),
+                None => everywhere.extend(import.means()),
+            }
+        }
+        let known: HashSet<&str> = units
+            .iter()
+            .flat_map(|unit| unit.names.iter().map(String::as_str))
+            .chain(imported.keys().copied())
+            .collect();
+
+        let mut ids: HashMap<String, usize> = HashMap::new();
+        let mut names = Vec::new();
+        let mut found = Vec::new();
+        let mut add = |at: usize, word: String| {
+            let id = *ids.entry(word).or_insert_with_key(|word| {
+                names.push(word.clone());
+                names.len() - 1
+            });
+            found.push((at, id));
+        };
+        for (at, word) in words(&text.code) {
+            let end = at + word.len();
+            let next = text.code[end..].iter().find(|c| **c != ' ');
+            let is_called = text.code[..at].ends_with(&[':', ':'])
+                || matches!(next, Some('('))
+                || (calls && matches!(next, Some('{' | '<')));
+            let word: String = word.iter().collect();
+            if word.starts_with(char::is_uppercase) {
+                add(at, word);
+                continue;
+            }
+            if is_called || text.code[..at].ends_with(&['.']) {
+                add(at, format!("{word}{CALLED}"));
+            }
+            if known.contains(word.as_str()) || (calls && is_called) {
+                add(at, word);
+            }
+        }
+
+        let mut named: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
+        let mut first: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (i, unit) in units.iter().enumerate() {
+            for name in &unit.names {
+                if let Some(id) = ids.get(name) {
+                    named[*id].push(i);
+                }
+            }
+            if let Some(of) = unit.of.filter(|_| unit.runs_first) {
+                first.entry(of).or_default().push(i);
+            }
+        }
+        Self {
+            steps: (found.len() * 200).min(MOST_STEPS),
+            was_cut: false,
+            found: Marked::up_to(names.len()),
+            seen: Marked::up_to(units.len()),
+            units,
+            words: found,
+            names,
+            ids,
+            named,
+            first,
+            imported,
+            everywhere,
+            text,
+        }
+    }
+
+    /// What one of the units depends on, in order.
+    pub(crate) fn by(&mut self, unit: usize) -> Vec<String> {
+        let one = &self.units[unit];
+        let mut deps: BTreeSet<String> = self.everywhere.iter().cloned().collect();
+        self.was_cut = false;
+        self.found.clear();
+        self.seen.clear();
+        if one.body.is_some() {
+            // A type stands for all that is in it.
+            for at in self.between(one.span) {
+                self.found.insert(self.words[at].1);
+            }
+        } else {
+            // Its own type is no detour to all that is in it.
+            let mut around = one.of;
+            while let Some(i) = around {
+                self.seen.insert(i);
+                deps.extend(self.units[i].names.iter().cloned());
+                around = self.units[i].of;
+            }
+            self.follow(unit);
+        }
+
+        for id in &self.found.all {
+            let name = &self.names[*id];
+            match self.imported.get(name.as_str()) {
+                Some(means) => deps.extend(means.iter().cloned()),
+                None => {
+                    deps.insert(name.clone());
+                }
+            }
+        }
+        if one.body.is_some() {
+            for name in &one.names {
+                deps.remove(name);
+            }
+        }
+        deps.into_iter().collect()
+    }
+
+    /// The type around all that is around one of the units.
+    pub(crate) fn outermost(&self, unit: usize) -> Option<&str> {
+        let mut around = self.units[unit].of?;
+        while let Some(of) = self.units[around].of {
+            around = of;
+        }
+        self.units[around].names.first().map(String::as_str)
+    }
+
+    /// Which of the words are between two places in the text.
+    fn between(&self, (from, to): (usize, usize)) -> std::ops::Range<usize> {
+        let first = self.words.partition_point(|(at, _)| *at < from);
+        first..self.words.partition_point(|(at, _)| *at < to).max(first)
+    }
+
+    /// Whether `count` more things may be looked at.
+    ///
+    /// When they may not, a method has only what it says itself, and the caller has to
+    /// take all that its type has for what is missing.
+    fn step(&mut self, count: usize) -> bool {
+        let is_left = self.steps > count;
+        self.was_cut |= !is_left;
+        self.steps = self.steps.saturating_sub(count + 1);
+        is_left
+    }
+
+    /// Find what a method mentions, what the headers around it do, and what the units
+    /// that any of it means mention.
+    fn follow(&mut self, unit: usize) {
+        let one = &self.units[unit];
+        // What it says itself is the first to be read, and read in any case: no two
+        // methods share a line, so that takes no longer than the file.
+        let own = one.span;
+        let mut ranges = Vec::new();
+        let mut waiting: Vec<usize> = Vec::new();
+        let mut around = one.of;
+        while let Some(i) = around {
+            let of = &self.units[i];
+            ranges.push((of.span.0, of.body.unwrap_or(of.span.1)));
+            let count = self.first.get(&i).map_or(0, Vec::len);
+            if one.is_test && self.step(count) {
+                waiting.extend(self.first.get(&i).into_iter().flatten());
+            }
+            around = of.of;
+        }
+        if one.is_test {
+            waiting.extend(self.named_in_annotations(one));
+        }
+        self.seen.insert(unit);
+        ranges.push(own);
+        loop {
+            while let Some(range) = ranges.pop() {
+                let words = self.between(range);
+                if !self.step(words.len()) && range != own {
+                    return;
+                }
+                for at in words {
+                    let id = self.words[at].1;
+                    if !self.found.insert(id) {
+                        continue;
+                    }
+                    let count = self.named[id].len();
+                    if count > 0 && self.step(count) {
+                        waiting.extend(&self.named[id]);
+                    }
+                }
+            }
+            let Some(next) = waiting.pop() else {
+                return;
+            };
+            if self.seen.insert(next) {
+                ranges.push(self.units[next].span);
+            }
+        }
+    }
+
+    /// The units that the annotations of a test name in a string, as
+    /// `@MethodSource("cases")` does, and those with the name of the test itself, which
+    /// is where the cases come from when no string says so.
+    fn named_in_annotations(&self, test: &Unit) -> Vec<usize> {
+        let raw = &self.text.raw[test.span.0..test.declared.max(test.span.0)];
+        words(raw)
+            .map(|(_, word)| word.iter().collect::<String>())
+            .chain(test.names.iter().cloned())
+            .filter_map(|word| Some(&self.named[*self.ids.get(&word)?]))
+            // A name that many units have says little, and there can be many tests.
+            .flat_map(|units| units.iter().take(100))
+            .copied()
+            .collect()
+    }
+}
+
+/// What the declarations of a whole tree say about a name.
+pub(crate) struct Tree<'a> {
+    pub(crate) nodes: &'a HashMap<String, AstNode>,
+    /// The short name of every symbol.
+    pub(crate) known: &'a HashSet<&'a str>,
+    /// The functions that are in no type, by their names.
+    functions: HashMap<&'a str, Vec<&'a str>>,
+    /// What the methods and fields of a type give: type, name, types.
+    gives: HashMap<&'a str, BTreeMap<&'a str, Vec<&'a str>>>,
+    above: &'a HashMap<String, Vec<String>>,
+}
+
+/// How many calls of a declaration are looked for in the types it mentions. Nobody
+/// writes one with so many, and a file that was made to be slow could.
+const LOOKUPS: usize = 50_000;
+
+impl<'a> Tree<'a> {
+    pub(crate) fn of(
+        nodes: &'a HashMap<String, AstNode>,
+        known: &'a HashSet<&'a str>,
+        gives: &'a HashMap<String, Vec<(String, String)>>,
+        above: &'a HashMap<String, Vec<String>>,
+    ) -> Self {
+        let mut functions: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (key, node) in in_key_order(nodes) {
+            if let Some((owner, name)) = key.split_once("::")
+                && node.kind == "function"
+                && !AstIndex::is_file_keyed(owner)
+            {
+                functions.entry(name).or_default().push(key);
+            }
+        }
+        let mut by_type: HashMap<&str, BTreeMap<&str, Vec<&str>>> = HashMap::new();
+        for (of, members) in gives {
+            let of = by_type.entry(of).or_default();
+            for (name, given) in members {
+                if known.contains(given.as_str()) {
+                    of.entry(name).or_default().push(given);
+                }
+            }
+        }
+        Self {
+            nodes,
+            known,
+            functions,
+            gives: by_type,
+            above,
+        }
+    }
+
+    /// The types that are a test by their name and only hold tests, each of which is
+    /// in the index. They would stand for all of them.
+    ///
+    /// One that extends a type with tests in it runs those too, under its own name, and
+    /// nothing else in the index says so.
+    pub(crate) fn only_hold_tests(&self) -> Vec<String> {
+        let mut with_tests: HashSet<&str> = HashSet::new();
+        for (key, node) in self.nodes {
+            if let Some((owner, _)) = key.split_once("::")
+                && node.kind == "test"
+                && !AstIndex::is_file_keyed(owner)
+            {
+                with_tests.insert(owner);
+                with_tests.insert(owner.rsplit('.').next().unwrap_or(owner));
+            }
+        }
+        let inherits = |key: &str| {
+            let mut waiting = vec![key];
+            let mut seen: HashSet<&str> = HashSet::from([key]);
+            while let Some(of) = waiting.pop() {
+                for parent in self.above.get(of).into_iter().flatten() {
+                    if with_tests.contains(parent.as_str()) {
+                        return true;
+                    }
+                    if seen.insert(parent) {
+                        waiting.push(parent);
+                    }
+                }
+            }
+            false
+        };
+        let types = self.nodes.iter();
+        types
+            .filter(|(key, node)| node.kind == "test" && !key.contains("::"))
+            // What is in it is in what it depends on, and a type in it can have the tests.
+            .filter(|(key, node)| {
+                let package = key.rsplit_once('.').map_or("", |(package, _)| package);
+                let holds = |name: &String| {
+                    !name.contains(['.', ':'])
+                        && with_tests.contains(format!("{package}.{name}").trim_start_matches('.'))
+                };
+                with_tests.contains(key.as_str()) || node.dependencies.iter().any(holds)
+            })
+            .filter(|(key, _)| !inherits(key))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// What a Java, Kotlin or Scala declaration depends on, of what `uses` says: what
+    /// some file here declares, and for a type what its file imports as well.
+    pub(crate) fn known_names(&self, key: &str, uses: &[String]) -> Vec<String> {
+        let is_type = !key.contains("::");
+        let mut kept: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::from([key.to_string()]);
+        let mut keep = |name: &str| {
+            if !seen.contains(name) {
+                seen.insert(name.to_string());
+                kept.push(name.to_string());
+            }
+        };
+        // The types that something here can be called on.
+        let mut types: Vec<&str> = Vec::new();
+        let mut calls: BTreeSet<&str> = BTreeSet::new();
+        for name in uses {
+            if let Some(name) = name.strip_suffix(CALLED) {
+                calls.insert(name);
+                continue;
+            }
+            if name.ends_with("::") {
+                keep(name);
+                continue;
+            }
+            for key in self.functions.get(name.as_str()).into_iter().flatten() {
+                keep(key);
+                types.push(AstIndex::simple_name_of(key));
+            }
+            // Java calls what is in Gate.kt and in no type there `GateKt.open()`.
+            let file = name.strip_suffix("Kt");
+            if let Some(file) = file.filter(|file| self.known.contains(file)) {
+                keep(file);
+                types.push(file);
+            }
+            let is_kept = if name.contains('.') {
+                is_type || self.nodes.contains_key(name)
+            } else {
+                // Any other language here can have a function called `open`.
+                name.starts_with(char::is_uppercase) && self.known.contains(name.as_str())
+            };
+            if is_kept {
+                keep(name);
+                types.push(name);
+            }
+        }
+        for name in self.given_by(&calls, types) {
+            keep(name);
+        }
+        kept
+    }
+
+    /// The types that the calls give, when each is made on any of `types` or on what
+    /// another one gave. `door.check().verdict` mentions neither the report that is
+    /// checked nor its verdict, and depends on both.
+    fn given_by<'b>(&'b self, calls: &BTreeSet<&str>, mut types: Vec<&'b str>) -> Vec<&'b str> {
+        let mut found = Vec::new();
+        let mut seen: HashSet<&str> = types.iter().copied().collect();
+        let mut left = LOOKUPS;
+        while let Some(of) = types.pop() {
+            // It can be declared by any type above.
+            for parent in self.above.get(of).into_iter().flatten() {
+                if seen.insert(parent) {
+                    types.push(parent);
+                }
+            }
+            let Some(members) = self.gives.get(of) else {
+                continue;
+            };
+            let count = calls.len().min(members.len());
+            if left < count {
+                break;
+            }
+            left -= count;
+            let mut give = |given: &Vec<&'b str>| {
+                for one in given {
+                    found.push(*one);
+                    if seen.insert(one) {
+                        types.push(one);
+                    }
+                }
+            };
+            if calls.len() < members.len() {
+                let called = calls.iter().filter_map(|call| members.get(call));
+                called.for_each(&mut give);
+            } else {
+                let called = members.iter().filter(|(name, _)| calls.contains(*name));
+                called.for_each(|(_, given)| give(given));
+            }
+        }
+        found
+    }
+}

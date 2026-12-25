@@ -7,6 +7,7 @@
 //! above it. A parser that knows more records it here.
 
 use crate::AstIndex;
+use crate::jvm_uses::Tree;
 use std::collections::{HashMap, HashSet};
 
 /// Who the code on some lines, from `first` to `last` and counted from zero,
@@ -131,6 +132,7 @@ impl AstIndex {
     pub(crate) fn resolve_reference_edges(&self) {
         let mut pending = std::mem::take(&mut *self.pending_refs.write().unwrap());
         let extents = std::mem::take(&mut *self.extents.write().unwrap());
+        let gives = std::mem::take(&mut *self.gives.write().unwrap());
         for file in extents.keys() {
             pending.entry(file.clone()).or_default();
         }
@@ -208,6 +210,34 @@ impl AstIndex {
                 if let Some(above) = declared.partition_point(|(l, _)| *l <= line).checked_sub(1) {
                     add(declared[above].1, &name);
                 }
+            }
+        }
+
+        let mut kept: Vec<(String, Vec<String>)> = Vec::new();
+        let mut no_tests: Vec<String> = Vec::new();
+        let is_jvm = |file: &str| Self::JVM.contains(&Self::extension_of(file));
+        if extents.keys().any(|file| is_jvm(file)) {
+            let above = self.type_hierarchy.read().unwrap();
+            let tree = Tree::of(&nodes, &known, &gives, &above);
+            no_tests = tree.only_hold_tests();
+            for file in extents.keys().filter(|file| is_jvm(file)) {
+                for key in file_syms.get(file).into_iter().flatten() {
+                    let Some(node) = nodes.get(key) else {
+                        continue;
+                    };
+                    kept.push((key.clone(), tree.known_names(key, &node.dependencies)));
+                }
+            }
+        }
+        for (key, names) in kept {
+            if let Some(node) = nodes.get_mut(&key) {
+                node.dependencies = names;
+            }
+        }
+
+        for key in no_tests {
+            if let Some(node) = nodes.get_mut(&key) {
+                node.kind = "class".to_string();
             }
         }
 

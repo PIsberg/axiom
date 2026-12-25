@@ -84,9 +84,9 @@ flowchart TB
 
 `crates/axiom-ast/src/lib.rs` is the bulk of the system, around 5,400 lines, and
 holds several maps that must stay in agreement: `nodes` (symbol to `AstNode`),
-`reverse_deps` (symbol to dependents), `symbol_to_file`, and the
-`method_return_types` and `clean_file_texts` maps behind accessor inference.
-Anything that inserts into one usually has to update the others.
+`reverse_deps` (symbol to dependents), `symbol_to_file`, the type hierarchy and
+the injection tables. Anything that inserts into one usually has to update the
+others.
 
 **Parsing is heuristics, not Tree-sitter.** `parse_file_content` dispatches on file
 extension: Rust, Python and Go each have their own line parser that walks lines
@@ -145,11 +145,12 @@ radius at all.
 
 ### 2.3 Dependency edges
 
-**Java has three mechanisms and everything else has a fourth.** Java edges come
-from imports, from same-package and fully-qualified references, and from accessor
-return-type inference, because a test calling `ctx.sharedRaceConditionDetector()`
-never names the type. Precision trades against recall in both directions:
-widening re-admits comment noise, narrowing drops real dependents.
+**Java, Kotlin and Scala have a mechanism of their own.** `jvm_uses.rs` follows the
+names within a file: a method depends on what its lines mention and on what the
+helpers, fields and nested types it mentions do in turn, and a test also on what
+runs before it. Once every file is read, the types that its calls and field reads
+give are added, because a test calling `ctx.sharedRaceConditionDetector()` never
+names the type. A type depends on everything in it and on its imports.
 
 Rust, Python, TypeScript, JavaScript, Go, C and C++ go through `record_references`
 and `resolve_reference_edges`. References are collected per line while parsing,

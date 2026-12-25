@@ -42,7 +42,7 @@ pub(crate) struct Token {
 /// A file as tokens. `code` has comments and strings blanked, `raw` does not, and
 /// both are the same length.
 pub(crate) struct Text {
-    code: Vec<char>,
+    pub(crate) code: Vec<char>,
     pub(crate) raw: Vec<char>,
     pub(crate) tokens: Vec<Token>,
     /// For each token that opens a bracket, the one that closes it.

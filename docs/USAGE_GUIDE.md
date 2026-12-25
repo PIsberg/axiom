@@ -188,9 +188,12 @@ check `tests_by_depth` before concluding nothing covers it.
 Two mechanisms, and which one applies depends on the language.
 
 Java, Kotlin and Scala symbols are keyed by package, `pkg.Class::method`, and
-the edges come from imports, from same-package and fully-qualified references,
-and from accessor return-type inference, so a test calling
-`ctx.sharedRaceConditionDetector()` still reaches `RaceConditionDetector`.
+each method has edges of its own: what its code mentions, what the helpers, fields
+and nested types it uses in the same file mention, and the types that its calls
+return, so a test calling `ctx.sharedRaceConditionDetector()` still reaches
+`RaceConditionDetector`. A test also has what runs before and after it. A test
+class is listed only when it runs tests the index does not have one by one: those
+it inherits, or the cases of a ScalaTest or Kotest spec.
 
 Rust, Python, TypeScript, JavaScript, Go, C and C++ symbols are keyed by file
 path, `src/lib.rs::write_atomically`, and the edges come from call sites and type

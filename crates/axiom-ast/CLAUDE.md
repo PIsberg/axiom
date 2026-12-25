@@ -3,8 +3,8 @@
 The indexer: parsers, the symbol graph, blast radius, Zoekt search, disk I/O, SCIP ingestion.
 `src/lib.rs` is 5,388 lines as of 2026-12-24 and holds several indexes that must stay in
 agreement: `nodes` (symbol to `AstNode`), `reverse_deps` (symbol to dependents), and the
-supporting `method_return_types` and `clean_file_texts` maps behind accessor inference. Anything
-that inserts into one usually has to update the others.
+type hierarchy and injection tables. Anything that inserts into one usually has to update the others.
+What only serves to work out edges at the end of a scan (`extents`, `gives`, `pending_refs`) is not saved.
 
 Read this before changing a parser, a symbol key, or the reference-resolution pass. Every entry
 below is an incident that reached main, with the test that now stops it.
@@ -311,16 +311,44 @@ of the file declares. `tests/source_extent.rs` pins the shapes.
 
 ## Dependency edges
 
-### Java has three mechanisms and everything else has a fourth
+### A Java method has what its own code can get to
 
-Java edges come from imports, from same-package and fully-qualified references, and from accessor
-return-type inference, since a test calling an accessor never names the type it returns. Comments
-and string literals are stripped first, because matching raw file text turned every javadoc
-mention into a dependency. `test_e2e_comment_stripping_and_class_literal_dependencies`,
+Every node of a Java, Kotlin or Scala file used to have every import and every type of that file, and the
+return type of an accessor was looked up when a question was asked, in one table for the whole tree that
+held one type per method name. All tests of a file were selected together, and `analyze()` on 90 detectors
+returned whichever was parsed last. Two steps replaced both (#142):
+
+- **`src/jvm_uses.rs` follows the names within the file.** A method has what its lines mention, what the
+  helpers, fields and nested types it mentions do in turn, and what is written on the types around it. A test
+  also has what runs for it without a mention: `@Before...` and `@After...` methods, initialised fields,
+  blocks, constructors, what overrides a method of a class above, and what `@MethodSource` names. A type has
+  everything in it and every import, which is what `closure_hash` needs.
+- **`Tree` works out what a call gives, when all files are read.** `door.check().verdict` names neither type.
+  Each type's methods, fields and record components are kept with the types they give, and looked up for the
+  types a declaration mentions and those above them, until nothing is added.
+
+A class called `...Test` was a test itself and stood for all that is in it, which selected whole classes again.
+It is a class now when its tests are in the index. One that extends a type with tests in it stays a test, since
+those run under its name and no symbol says so. A Kotlin or Scala function outside a type has the kind
+`function` and is reached by its name alone.
+
+Following is limited per file, or one in which every method calls every other takes the square of its size. A
+method that ran out has a dependency `pkg.Type::`, all of that type, and the walk treats it as just as near.
+
+Judge a change here against bytecode and not by the size of the answer. On async-test-lib (2026-12-25), 6,249
+tests reach 18,246 types within their class according to `javap`. The edges held 14,389 of those before, with
+whole classes selected, and 18,230 now, while the tests selected for those types went from 83,369 to 67,771.
+The first version of this passed every fixture and had lost 1,259 real edges, all through types that a call
+returns and nobody writes down. Most of what is still selected in vain shares a short name such as `Builder`.
+The index of that project went from 223 to 41 MB, and of the JDK's 2,766 files from 243 to 68 MB.
+
+`tests/jvm_edges.rs` pins each way a test gets to a type. Comments and string literals are stripped first,
+because matching raw file text turned every javadoc mention into a dependency.
+`test_e2e_comment_stripping_and_class_literal_dependencies`,
 `test_e2e_same_package_dependencies_blast_radius` and
-`test_e2e_accessor_return_type_dependency_resolution` pin the three. Widening any of them
-re-admits comment noise; narrowing drops real dependents. Judge a change by measuring both
-directions against a real repository, not by the size of the result set.
+`test_e2e_accessor_return_type_dependency_resolution` pin that from the outside.
+
+### Everything else is resolved by name
 
 Rust, Python, TypeScript, JavaScript, Go and C/C++ had none of that: their parsers recorded each
 file's import lines verbatim as every node's dependencies, so `reverse_deps` was keyed by strings
@@ -462,9 +490,8 @@ scanned tree records it, and `drift()` reports a tree that another version read 
 file changed. It is a hash and not a number, because a number has to be remembered.
 
 **A tree scanned again must give the index a first scan would.** What is derived from all files at once
-(`method_return_types`, the type hierarchy, the injection tables) starts over on a full scan, and
-`payload_to_update` does the same for what was saved, or a deleted method lends its return type to every
-later call of that name. `forget_file` clears a file's share of the graph, and `drop_file` its text as
+(the type hierarchy, the injection tables) starts over on a full scan, and
+`payload_to_update` does the same for what was saved, or a class goes on extending what it once did. `forget_file` clears a file's share of the graph, and `drop_file` its text as
 well. `tests/drift.rs` compares the two files line by line.
 
 **A symbol an agent recorded without writing it to a file is in no file.** `recorded` marks those, and

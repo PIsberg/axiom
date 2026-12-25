@@ -222,8 +222,6 @@ impl AstIndex {
             reverse_deps,
             cas_cache,
             zoekt_index,
-            method_return_types,
-            file_call_names,
             file_to_symbols,
             type_hierarchy,
             interface_implementors,
@@ -237,6 +235,7 @@ impl AstIndex {
             symbol_lines,
             pending_refs,
             extents,
+            gives,
             sources,
             recorded,
             saved_as,
@@ -245,8 +244,7 @@ impl AstIndex {
         set(&self.reverse_deps, reverse_deps);
         set(&self.cas_cache, cas_cache);
         set(&self.zoekt_index, zoekt_index);
-        set(&self.method_return_types, method_return_types);
-        set(&self.file_call_names, file_call_names);
+        set(&self.gives, gives);
         set(&self.file_to_symbols, file_to_symbols);
         set(&self.type_hierarchy, type_hierarchy);
         set(&self.interface_implementors, interface_implementors);

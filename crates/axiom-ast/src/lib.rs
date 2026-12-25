@@ -27,6 +27,7 @@ mod drift;
 mod edit;
 mod extents;
 mod jvm;
+mod jvm_uses;
 /// Ingesting a precise SCIP index in place of the heuristic parsers.
 pub mod scip_ingest;
 mod script;
@@ -323,19 +324,15 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 const INDEX_FORMAT_VERSION: u32 = 2;
 
 /// What `.axiom/index.json` holds. The nodes alone are not enough: blast radius
-/// resolves accessor calls through `method_return_types` and `file_call_names`,
-/// so an index that persists only nodes silently loses that resolution the
-/// moment it crosses a process boundary.
+/// goes through the type hierarchy and the injection tables, so an index that
+/// persists only nodes silently loses those the moment it crosses a process
+/// boundary.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct PersistedIndex {
     #[serde(default)]
     format_version: u32,
     #[serde(serialize_with = "write_in_key_order")]
     nodes: HashMap<String, AstNode>,
-    #[serde(default, serialize_with = "write_in_key_order")]
-    method_return_types: HashMap<String, String>,
-    #[serde(default, serialize_with = "write_in_key_order")]
-    file_call_names: HashMap<String, Vec<String>>,
     #[serde(default, serialize_with = "write_in_key_order")]
     file_to_symbols: HashMap<String, Vec<String>>,
     #[serde(default, serialize_with = "write_in_key_order")]
@@ -392,12 +389,11 @@ pub struct AstIndex {
     cas_cache: RwLock<HashMap<String, String>>,
     /// Zoekt-style in-memory file text & trigram index
     zoekt_index: RwLock<ZoektIndex>,
-    /// Accessor method return-type map: method_name -> declared return type
-    method_return_types: RwLock<HashMap<String, String>>,
-    /// Method names invoked in each file, taken from comment- and string-stripped
-    /// source. Persisted in place of the raw text: only membership is ever tested,
-    /// and the vocabulary is a small fraction of the source it is derived from.
-    file_call_names: RwLock<HashMap<String, Vec<String>>>,
+    /// What the methods and fields of a type give to who calls or reads them, by the
+    /// short name of the type: each with the name of a type. Nobody writes down what
+    /// a call returns, so `resolve_reference_edges` looks it up here. Scan-scoped,
+    /// like `extents`.
+    gives: RwLock<HashMap<String, Vec<(String, String)>>>,
     /// File path to indexed symbols mapping
     file_to_symbols: RwLock<HashMap<String, Vec<String>>>,
     /// Type inheritance hierarchy (child type -> parent types / interfaces)
@@ -488,8 +484,7 @@ impl AstIndex {
             reverse_deps: RwLock::new(HashMap::new()),
             cas_cache: RwLock::new(HashMap::new()),
             zoekt_index: RwLock::new(ZoektIndex::new()),
-            method_return_types: RwLock::new(HashMap::new()),
-            file_call_names: RwLock::new(HashMap::new()),
+            gives: RwLock::new(HashMap::new()),
             file_to_symbols: RwLock::new(HashMap::new()),
             type_hierarchy: RwLock::new(HashMap::new()),
             interface_implementors: RwLock::new(HashMap::new()),
@@ -1578,7 +1573,6 @@ impl AstIndex {
         "cpp", "cc", "cxx", "h", "hpp", "json", "toml",
     ];
 
-    /// Predictive Blast-Radius Calculation with Accessor Return-Type Resolution
     /// How far the traversal looks beyond what it reports, so a caller can see
     /// which tests widening the depth would add.
     const SURVEY_DEPTH: usize = 3;
@@ -1594,8 +1588,6 @@ impl AstIndex {
 
         let rev = self.reverse_deps.read().unwrap();
         let nodes = self.nodes.read().unwrap();
-        let mrt = self.method_return_types.read().unwrap();
-        let file_calls = self.file_call_names.read().unwrap();
 
         let mut visited = HashSet::new();
         let mut queue: VecDeque<(String, usize, Vec<String>)> = VecDeque::new();
@@ -1649,6 +1641,16 @@ impl AstIndex {
                     causal_paths
                         .entry(curr.clone())
                         .or_insert_with(|| path.clone());
+                }
+            }
+
+            // A method in a file that says more than could be followed has all that its
+            // type has, and is as far away as that is.
+            for caller in rev.get(&format!("{curr}::")).into_iter().flatten() {
+                if visited.insert(caller.to_string()) {
+                    let mut next_path = path.clone();
+                    next_path.push(caller.to_string());
+                    queue.push_front((caller.to_string(), depth, next_path));
                 }
             }
 
@@ -1706,42 +1708,6 @@ impl AstIndex {
                                 let mut next_path = path.clone();
                                 next_path.push(di_consumer.clone());
                                 queue.push_back((di_consumer, depth + 1, next_path));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Accessor Return-Type Inference: Find test files calling accessors returning simple_name
-        // e.g. sharedRaceConditionDetector() -> RaceConditionDetector
-        let mut accessor_names = Vec::new();
-        for (m_name, ret_type) in mrt.iter() {
-            if ret_type == simple_name || ret_type == &canonical_symbol {
-                let short_m = m_name.split('.').next_back().unwrap_or(m_name);
-                accessor_names.push(short_m.to_string());
-            }
-        }
-
-        if !accessor_names.is_empty() {
-            let file_syms = self.file_to_symbols.read().unwrap();
-            for (file_path, calls) in in_key_order(&file_calls) {
-                for acc in &accessor_names {
-                    if calls.iter().any(|c| c == acc)
-                        && let Some(syms) = file_syms.get(file_path)
-                    {
-                        for sym in syms {
-                            if let Some(node) = nodes.get(sym)
-                                && node.kind == "test"
-                                && impacted_set.insert(sym.clone())
-                            {
-                                impacted_tests.push(sym.clone());
-                                causal_paths
-                                    .entry(sym.clone())
-                                    .or_insert_with(|| vec![canonical_symbol.clone(), sym.clone()]);
-                                if tests_recorded.insert(sym.clone()) {
-                                    tests_by_depth.entry(1).or_default().push(sym.clone());
-                                }
                             }
                         }
                     }
@@ -2045,17 +2011,15 @@ impl AstIndex {
             })
             .collect();
         // What is derived from all files together starts over when these are all
-        // there are. A method that is gone would otherwise go on lending its
-        // return type to every call of its name.
+        // there are. A class that no longer extends another would otherwise go
+        // on doing so.
         let only_this = |sources: &Sources<PathBuf>| {
             sources
                 .as_ref()
                 .is_some_and(|all| all.keys().all(|root| *root == abs_root))
         };
         if unread.is_empty() && only_this(&self.sources.read().unwrap()) {
-            self.method_return_types.write().unwrap().clear();
             for derived in [
-                &self.file_call_names,
                 &self.type_hierarchy,
                 &self.interface_implementors,
                 &self.di_consumers,
@@ -2141,10 +2105,7 @@ impl AstIndex {
         append(&self.interface_implementors, part.interface_implementors);
         append(&self.di_consumers, part.di_consumers);
         append(&self.di_providers, part.di_providers);
-        let mut returns = self.method_return_types.write().unwrap();
-        returns.extend(taken(part.method_return_types));
-        let mut calls = self.file_call_names.write().unwrap();
-        calls.extend(taken(part.file_call_names));
+        append(&self.gives, part.gives);
         let mut mentions = self.pending_refs.write().unwrap();
         mentions.extend(taken(part.pending_refs));
         let mut extents = self.extents.write().unwrap();
@@ -2193,7 +2154,6 @@ impl AstIndex {
     /// Remove everything a single file contributed to the graph.
     fn forget_file(&self, file_path: &str) {
         let previous = self.file_to_symbols.write().unwrap().remove(file_path);
-        self.file_call_names.write().unwrap().remove(file_path);
         self.pending_refs.write().unwrap().remove(file_path);
         self.extents.write().unwrap().remove(file_path);
         self.file_roots.write().unwrap().remove(file_path);
@@ -2297,6 +2257,18 @@ impl AstIndex {
         }
     }
 
+    /// Whether what a key has in front of its `::` is a file, and not a package and
+    /// a type.
+    ///
+    /// Keys always use forward slashes: `key_under_root` and `canonical_key` both
+    /// normalise, so a backslash never reaches here whatever host wrote the index.
+    fn is_file_keyed(owner: &str) -> bool {
+        owner.contains('/')
+            || owner.rsplit_once('.').is_some_and(|(_, ext)| {
+                !Self::JVM.contains(&ext) && Self::indexed_extensions().any(|known| known == ext)
+            })
+    }
+
     /// The last identifier in a symbol key: the name a caller writes.
     ///
     /// Two shapes reach here. A package-keyed symbol, `pkg.Class::method`,
@@ -2313,15 +2285,7 @@ impl AstIndex {
     /// this repository was all 49 tests, whatever was asked.
     fn simple_name_of(symbol: &str) -> &str {
         let owner = symbol.split("::").next().unwrap_or(symbol);
-        // Keys always use forward slashes: `key_under_root` and `canonical_key`
-        // both normalise, so a backslash never reaches here whatever host wrote
-        // the index.
-        let file_keyed = owner.contains('/')
-            || owner.rsplit_once('.').is_some_and(|(_, ext)| {
-                !Self::JVM.contains(&ext) && Self::indexed_extensions().any(|known| known == ext)
-            });
-
-        if file_keyed {
+        if Self::is_file_keyed(owner) {
             return symbol.rsplit("::").next().unwrap_or(symbol);
         }
 
@@ -3218,7 +3182,6 @@ impl AstIndex {
             payload.nodes.remove(symbol);
         }
         for file in self.forgotten_files.read().unwrap().iter() {
-            payload.file_call_names.remove(file);
             payload.file_to_symbols.remove(file);
         }
 
@@ -3231,8 +3194,6 @@ impl AstIndex {
                 .map(|root| portable_root(root, &workspace))
                 .collect();
             if theirs.keys().all(|root| known.contains(root)) {
-                payload.method_return_types.clear();
-                payload.file_call_names.clear();
                 payload.type_hierarchy.clear();
                 payload.interface_implementors.clear();
                 payload.di_consumers.clear();
@@ -3242,12 +3203,6 @@ impl AstIndex {
 
         payload.format_version = INDEX_FORMAT_VERSION;
         payload.nodes.extend(self.nodes.read().unwrap().clone());
-        payload
-            .method_return_types
-            .extend(self.method_return_types.read().unwrap().clone());
-        payload
-            .file_call_names
-            .extend(self.file_call_names.read().unwrap().clone());
         payload
             .file_to_symbols
             .extend(self.file_to_symbols.read().unwrap().clone());
@@ -3404,8 +3359,6 @@ impl AstIndex {
             reverse_deps: RwLock::new(HashMap::new()),
             cas_cache: RwLock::new(HashMap::new()),
             zoekt_index: RwLock::new(zoekt),
-            method_return_types: RwLock::new(payload.method_return_types),
-            file_call_names: RwLock::new(payload.file_call_names),
             file_to_symbols: RwLock::new(payload.file_to_symbols),
             type_hierarchy: RwLock::new(payload.type_hierarchy),
             interface_implementors: RwLock::new(interface_implementors),
@@ -3421,6 +3374,7 @@ impl AstIndex {
             symbol_lines: RwLock::new(HashMap::new()),
             pending_refs: RwLock::new(HashMap::new()),
             extents: RwLock::new(HashMap::new()),
+            gives: RwLock::new(HashMap::new()),
             sources: RwLock::new(sources),
             recorded: RwLock::new(payload.recorded.into_iter().collect()),
             saved_as: RwLock::new(saved_as),
@@ -3820,7 +3774,8 @@ impl AstIndex {
             }
 
             for dependency in &node.dependencies {
-                let name = dependency.trim();
+                // `a.Large::` stands for all of `a.Large`.
+                let name = dependency.trim().trim_end_matches("::");
                 if name.is_empty() {
                     continue;
                 }

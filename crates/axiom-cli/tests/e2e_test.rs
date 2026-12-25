@@ -610,10 +610,11 @@ async fn test_e2e_java_production_vs_test_classification() -> Result<()> {
     let ast_index = axiom_ast::AstIndex::new();
     ast_index.scan_directory(&temp_dir)?;
 
-    // Assert total test count is exactly 2 (the test class and test method), not production classes
+    // The test method, and neither the production class nor the test class, which
+    // only holds it.
     let total_tests = ast_index.total_tests_count();
     assert_eq!(
-        total_tests, 2,
+        total_tests, 1,
         "Only test files/methods should be classified as kind='test'"
     );
 
@@ -764,7 +765,7 @@ public class ConcurrencyRunnerTest {
     let br = ast_index
         .compute_blast_radius("se.deversity.asynctest.runner.ConcurrencyRunner", 5)
         .expect("Expected blast radius");
-    assert_eq!(br.total_tests_in_repo, 2); // ConcurrencyRunnerTest class and testRunExecution method
+    assert_eq!(br.total_tests_in_repo, 1); // testRunExecution, and not the class that holds it
     assert!(
         !br.impacted_tests.is_empty(),
         "Blast radius must find ConcurrencyRunnerTest"
@@ -1156,8 +1157,8 @@ async fn test_e2e_swarm_50_agents_concurrency() -> Result<()> {
 
 /// Accessor resolution has to survive `.axiom/index.json`, not just live in the
 /// index that did the scanning. `scan` and `serve` are separate processes, so an
-/// index that persists only its nodes loses `method_return_types` and
-/// `file_call_names` on the way to disk, and every test that reaches a class
+/// edge that is worked out when a question is asked, from tables that are not
+/// saved, is lost on the way to disk, and every test that reaches a class
 /// through an accessor silently drops out of the blast radius. An in-process
 /// scan-then-query assertion passes throughout that failure, which is why this
 /// one reloads from disk before asking.
