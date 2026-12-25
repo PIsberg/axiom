@@ -233,7 +233,7 @@ fn a_symbol_leads_with_its_own_attributes_and_comments() {
             "G.java",
             "class G {\n    int x;\n\n",
             "    /**\n     * Doc.\n     */\n    @Override\n",
-            "    public int target() {\n        return 1;\n    }\n",
+            "    public int target() {\n        return 1;\n    }\n}\n",
         ),
     ];
     for (name, before, own, declaration) in cases {

@@ -257,7 +257,7 @@ finds the index on its own.
 
 #### Precise indexing with SCIP, recommended where a build exists
 
-`axiom scan` without a SCIP index uses fast, build-free line parsers, which
+`axiom scan` without a SCIP index uses fast, build-free parsers, which
 index any tree instantly, including partial trees and mid-edit code. If your
 project has a build, you can hand axiom a **SCIP** index instead, produced by
 the language's own indexer running the real compiler, and the symbol graph, and

@@ -149,7 +149,7 @@ that touches one.
    which is what makes the index committable and a Merkle root comparable across machines.
    → `axiom-ast/CLAUDE.md`
 
-8. **The parsers are line-based heuristics and fail in known ways.** Comments and string literals
+8. **The parsers are heuristics and fail in known ways.** Comments and string literals
    are stripped before a declaration is decided; the stripper must never move a line. Adding a
    language or loosening a match re-admits a documented failure. → `axiom-ast/CLAUDE.md`
 

@@ -122,8 +122,8 @@ Every indexed node is BLAKE3-hashed over its declaration and body, and the tree
 has a Merkle root that moves when any node's hash moves. A mutation produces a
 new root rather than overwriting the old one.
 
-Two limits worth stating plainly. Parsing is line-based heuristics per language,
-not Tree-sitter, unless you supply a SCIP index. And `.axiom/index.json` and
+Two limits worth stating plainly. Parsing is heuristics per language, not Tree-sitter,
+and resolves no names, unless you supply a SCIP index. And `.axiom/index.json` and
 `.axiom/attestations.json` are ordinary files: anything with write access to the
 workspace can edit them. What stops an edit going unnoticed is the seal and the
 chain, described next, not the filesystem.

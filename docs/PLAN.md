@@ -16,7 +16,7 @@
 >
 > * **Tier 2 MicroVM adapter.** No `micro-init`, no `AF_VSOCK`, no `userfaultfd`.
 >   Evaluation is `rustc` and `wasmtime` in process.
-> * **High-fidelity AST parsing.** Parsing is line-based heuristics per language,
+> * **High-fidelity AST parsing.** Parsing is heuristics per language,
 >   not a parser. It handles the shapes it was tested against and misses others.
 >
 > Overstated rather than absent:

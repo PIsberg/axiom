@@ -204,7 +204,9 @@ it: `src/cart.test.ts::cart::adds up` for `it('adds up')` in `describe('cart')`,
 `tests/gate.cc::GateTest.Opens` for `TEST(GateTest, Opens)`. What a `beforeEach`, a
 `describe` or the top of the file does is charged to every test it is done for. A
 title does not stand in for a symbol: `sum` means the function, also where a test
-is called `sum`.
+is called `sum`. A Kotlin test is keyed by the name between its backticks,
+`com.example.GateTest::opens when it is deep`, and a ScalaTest or Kotest spec is one
+test, its class.
 
 Measured on this repository on 2026-12-24 with
 `.github/scripts/blast_radius_stats.py`, 790 non-test symbols against 484 tests at

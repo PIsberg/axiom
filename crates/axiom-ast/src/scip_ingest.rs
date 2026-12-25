@@ -1,6 +1,6 @@
 //! Ingesting a SCIP index into the symbol graph.
 //!
-//! The line-based parsers are heuristics: they guess a symbol's owner and its
+//! The other parsers are heuristics: they guess a symbol's owner and its
 //! dependencies from the shape of the text, and the invariants file records the
 //! long list of ways that has been wrong. A SCIP index is the opposite. It is
 //! produced by a language's own indexer, `scip-java`, `rust-analyzer scip` and

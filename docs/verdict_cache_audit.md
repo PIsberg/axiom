@@ -119,7 +119,7 @@ symbols answer to these, so resolution picks none:
 
 Something in this tree satisfies each of them and the graph cannot say what, so
 nothing covers a change behind them. Resolving a bare method name to one
-definition needs the receiver's type, which the line-based parsers do not have.
+definition needs the receiver's type, which the parsers do not have.
 On a Rust tree most files declare a `new`, which is why this alone keeps almost
 every test unkeyable.
 
@@ -162,7 +162,7 @@ a test reaches a symbol, the forward walk from that test will reach it too. So
 zero says the two mechanisms agree, not that either is right about the real
 dependency graph. A call the parsers never recorded is invisible to both, and
 this measurement cannot see it. That is the residual risk, and it is not small
-on line-based parsers.
+on parsers that resolve no names.
 
 **It currently saves nothing over selection.** Across 284 symbols and 51 tests,
 the blast radius selects about 2.4 tests per symbol, and about 16 tests per

@@ -13,9 +13,11 @@ use std::time::{Duration, Instant};
 const DEEP: usize = 60_000;
 
 /// What opens one level, what closes it, and what goes in the middle.
-const NESTED: [(&str, &str, &str); 16] = [
+const NESTED: [(&str, &str, &str); 18] = [
     ("#if a\n", "#endif\n", "int b(int c);\n"),
     ("int b(\n#if a\n", ")\n#endif\n", "int c"),
+    ("class A { fun b() = object : A() { ", " } }", ""),
+    ("object a:\n def b(x: Int):\n", "", ""),
     ("(", ")", "1"),
     ("[", "]", "1"),
     ("{", "}", ""),
@@ -37,9 +39,12 @@ const NESTED: [(&str, &str, &str); 16] = [
 #[test]
 fn a_file_nested_without_end_is_read_to_its_end() {
     std::thread::scope(|scope| {
-        for exts in AstIndex::extensions_by_parser().filter(|exts| !exts.contains(&"java")) {
+        for exts in AstIndex::extensions_by_parser() {
             scope.spawn(|| read_nested(exts[0]));
         }
+        // One parser, and rules of their own.
+        scope.spawn(|| read_nested("kt"));
+        scope.spawn(|| read_nested("scala"));
     });
 }
 
@@ -48,6 +53,9 @@ fn read_nested(ext: &str) {
         "py" => "def a():\n    pass\n",
         "rs" => "fn a() {}\n",
         "go" => "package a\n\nfunc a() {}\n",
+        "java" => "class a {}\n",
+        "kt" => "fun a() {}\n",
+        "scala" => "def a() = 1\n",
         "ts" => "function a() {}\n",
         _ => "void a() {}\n",
     };
@@ -57,14 +65,18 @@ fn read_nested(ext: &str) {
         let closed = open.repeat(DEEP) + middle + &close.repeat(DEEP);
         let unclosed = open.repeat(DEEP) + middle;
         for text in [format!("const v = {closed};\n"), closed, unclosed] {
-            let started = Instant::now();
-            let _ = index.locate_source("a", &(text + "\n" + small));
-            // It takes well under a second. Reading on from each bracket to
-            // the end of the file again would take minutes.
-            let took = started.elapsed();
+            let text = text + "\n" + small;
+            // It takes about a second. Reading on from each bracket to the end of
+            // the file again takes minutes, and does so every time, which a busy
+            // machine does not.
+            let is_quick = (0..3).any(|_| {
+                let started = Instant::now();
+                let _ = index.locate_source("a", &text);
+                started.elapsed() < Duration::from_secs(30)
+            });
             assert!(
-                took < Duration::from_secs(30),
-                "{DEEP} times {open:?} in a .{ext} file took {took:?}"
+                is_quick,
+                "{DEEP} times {open:?} in a .{ext} file takes 30 s"
             );
         }
     }

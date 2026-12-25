@@ -9,9 +9,11 @@ that inserts into one usually has to update the others.
 Read this before changing a parser, a symbol key, or the reference-resolution pass. Every entry
 below is an incident that reached main, with the test that now stops it.
 
-## Parsers are line-based heuristics, not ASTs
+## Parsers are heuristics, not compilers
 
-`parse_java_content` and its siblings walk lines and match on shape. That approach has already
+Rust, Python and Go are read line by line and matched on shape. C, JavaScript and the JVM languages are read as
+tokens with their brackets matched, through `src/tokens.rs` for the latter two, after the line parsers they had were
+measured against a compiler. Neither resolves a name. Going by lines has already
 produced: javadoc lines containing the words "the class Javadoc" hijacking the enclosing class
 name; methods filed under the last nested type because brace depth was not tracked; wrapped
 parameter lists dropping a method entirely; construction sites and `catch` clauses indexed as
@@ -78,22 +80,32 @@ adding a language or a literal:
 `tests/strings_are_not_code.rs` holds a file per shape, and Python's own half: that parser matched the
 raw line after the others had stopped, so an example in a docstring was a declaration.
 
-### The Java parser reads three languages, and the extras are gated on the extension
+### Java, Kotlin and Scala are read by where a declaration can be
 
-It matched only Java's shapes, so a Scala `object` indexed nothing at all and a `fun` or `def` was
-never a symbol: a Kotlin or Scala symbol was always a type. `object` and `trait` are now type
-keywords and `fun` and `def` declare methods, but only for `.kt`, `.kts`, `.scala` and `.sc`. Java
-never sees the extra keywords, which matters because `fun` and `def` are ordinary identifiers
-there and loosening a match in this parser has form.
+`src/jvm.rs` replaced a parser that went by single lines and wanted a modifier, an annotation it knew and a brace on
+the same line. A package-private method, a parameterized test whose table takes several lines, a Kotlin test with a
+sentence for a name, a `data class` and every method of a class with its brace on the next line were not in the
+index. The other way round, what an anonymous class overrides was a method of the class around it.
 
-`declares_fun_or_def` looks at the tokens before the parameter list rather than at the whole line,
-so a call passing an argument named `fun_arg` does not match, and it cannot key on a brace because
-the commonest shape in both languages has none: a Kotlin `fun` with an expression body and no
-braces at all. A definition with no enclosing type, which Java cannot have, is owned by the file
-stem, close to what Kotlin does itself in compiling a top-level `fun` in Gate.kt into `GateKt`.
-The stem is validated as an identifier first: an empty owner is exactly the condition under which
-this parser once wrote machine-absolute paths into symbol names. `tests/jvm_symbols.rs` pins all
-of that, and pins the four failure modes alongside it.
+It reads tokens, only in a file and in a type, and passes over the body of a method. Java is told by shape, up to a
+brace or a semicolon; Kotlin and Scala by keyword, where lines and their indentation end what has no brace, Scala 3
+included. The keywords of the two are never looked for in Java, in which `fun` and `def` are ordinary names;
+`tests/jvm_symbols.rs` pins that, and `tests/jvm_layouts.rs` the shapes.
+
+Checked against javac's own parser (2026-12-25), on 2,766 files of JDK 21 and the 3,288 of a project with many
+tests. JDK: 28,251 of 43,745 methods before and 43,743 now, and 1,801 symbols that do not exist before and none now.
+The project: 8,596 of 8,679 tests before and all now. What is still missing is the compact constructor of a record,
+which is part of the record.
+
+- **A definition outside a type is the file's.** The name of the file is the owner, close to what Kotlin does itself
+  in compiling a top-level `fun` in Gate.kt into `GateKt`. It is checked to be a name first: an empty owner is
+  exactly the condition under which this parser once wrote machine-absolute paths into symbol names.
+- **An annotation makes a test when the last part of its name ends in `Test`**, as `@AsyncTest` and
+  `@org.junit.jupiter.api.Test` do. A class called `...Spec`, `...Suite` or `...IT` is a test as a whole, since what
+  is in it for ScalaTest and Kotest are calls.
+- **The hash of a method covers its annotations**, because a test is what it is given as well.
+- **A type that does not close has nothing in it that a write may replace.** With one brace missing, every method
+  below ends at the wrong one.
 
 ### A Rust test is marked by its attribute, not by its name
 

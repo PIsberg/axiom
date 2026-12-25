@@ -88,13 +88,12 @@ holds several maps that must stay in agreement: `nodes` (symbol to `AstNode`),
 `method_return_types` and `clean_file_texts` maps behind accessor inference.
 Anything that inserts into one usually has to update the others.
 
-**Parsing is line-based heuristics, not Tree-sitter.** `parse_file_content`
-dispatches on file extension: Java (shared with Kotlin and Scala), Rust, Python,
-and Go each have their own line parser that walks lines and matches on shape.
-C and C++ (`c_family.rs`) and TypeScript and JavaScript (`script.rs`) are read with
-their brackets matched, since a call and a prototype, or a test and any other call,
-look alike on a line. There is no Tree-sitter dependency in the workspace.
-That approach has already produced javadoc text hijacking a class name, methods
+**Parsing is heuristics, not Tree-sitter.** `parse_file_content` dispatches on file
+extension: Rust, Python and Go each have their own line parser that walks lines
+and matches on shape. C and C++ (`c_family.rs`), TypeScript and JavaScript
+(`script.rs`) and Java, Kotlin and Scala (`jvm.rs`) are read with their brackets
+matched, since a call and a prototype, or a test and any other call, look alike on
+a line. There is no Tree-sitter dependency in the workspace. Going by lines has already produced javadoc text hijacking a class name, methods
 filed under the wrong nested type, `catch` clauses indexed as methods, and
 machine-absolute paths written into symbol names. Each of those is now pinned by
 a test, and each is one loosened match away from returning.

@@ -26,11 +26,13 @@ mod c_family;
 mod drift;
 mod edit;
 mod extents;
+mod jvm;
 /// Ingesting a precise SCIP index in place of the heuristic parsers.
 pub mod scip_ingest;
 mod script;
 mod sources;
 mod strip;
+mod tokens;
 mod trigram;
 
 pub use drift::Drift;
@@ -1183,7 +1185,8 @@ impl AstIndex {
 
         let clean = Self::strip_comments_and_strings(content, ext);
         let structure: Vec<&str> = clean.lines().collect();
-        // The parser may have said. Otherwise it is read off the brackets.
+        // The parser may have said. Otherwise it is read off the brackets, except in
+        // Java and the like, whose parser says nothing only when it cannot tell.
         let read = now.extents.read().unwrap();
         let read = read.get(&file).into_iter().flatten().find(|extent| {
             let is_it = |key: &str| {
@@ -1193,9 +1196,10 @@ impl AstIndex {
             extent.first == start
                 && matches!(&extent.owner, extents::Owner::Symbol { key, .. } if is_it(key))
         });
+        let is_said = Self::JVM.contains(&ext);
         let mut end = read
             .map(|extent| extent.last + 1)
-            .or_else(|| Self::source_span(&structure, start, ext == "py"))
+            .or_else(|| Self::source_span(&structure, start, ext == "py").filter(|_| !is_said))
             .ok_or_else(|| {
                 format!(
                     "cannot tell where {canonical} ends in {file}: its brackets do not close the way a declaration's do"
@@ -1540,7 +1544,7 @@ impl AstIndex {
     /// the invariant it is named after was false. A guard that mirrors the list it
     /// guards is not a guard.
     const PARSERS: &[(&[&str], LineParser)] = &[
-        (Self::JVM, Self::parse_java_content),
+        (Self::JVM, Self::parse_jvm_content),
         (&["rs"], Self::parse_rust_content),
         (&["py"], Self::parse_python_content),
         (Self::SCRIPT, Self::parse_ts_js_content),
@@ -2321,13 +2325,8 @@ impl AstIndex {
             return symbol.rsplit("::").next().unwrap_or(symbol);
         }
 
-        symbol
-            .split('.')
-            .next_back()
-            .unwrap_or(symbol)
-            .split("::")
-            .next()
-            .unwrap_or(symbol)
+        // Of the owner, since a Kotlin test can have a dot in its name.
+        owner.rsplit('.').next().unwrap_or(owner)
     }
 
     /// Rebuild the reverse graph from the nodes that remain. Purging by file
@@ -2367,7 +2366,7 @@ impl AstIndex {
 
     /// Record every name a file mentions, with the line it was mentioned on.
     ///
-    /// Java is excluded: `parse_java_content` already collects referenced type
+    /// Java is excluded: `parse_jvm_content` already collects referenced type
     /// names and attaches them to its nodes, and doing it twice would double
     /// the edges the Java tests pin.
     ///
@@ -2427,28 +2426,6 @@ impl AstIndex {
         }
     }
 
-    /// Does this line declare a Kotlin `fun` or a Scala `def`?
-    ///
-    /// Checked against the tokens before the parameter list rather than against
-    /// the whole line, so `foo(fun_arg)` and a string mentioning `def` do not
-    /// match. Modifiers are allowed before it: `private`, `override`, `suspend`,
-    /// `inline`, `@main` and the rest all sit to the left of the keyword.
-    ///
-    /// Expression bodies are the reason this cannot simply look for a brace.
-    /// `fun isOpen(depth: Int): Boolean = depth > 0` opens none, and it is the
-    /// commonest shape in both languages.
-    fn declares_fun_or_def(trimmed: &str) -> bool {
-        if !trimmed.contains('(') {
-            return false;
-        }
-        trimmed
-            .split('(')
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .any(|t| t == "fun" || t == "def")
-    }
-
     /// Whether a file is a test's, by what its name and its directories are called.
     ///
     /// By whole words of them. `src/latest.c` has "test" in it, and so do
@@ -2505,585 +2482,10 @@ impl AstIndex {
         }
     }
 
-    fn is_java_keyword(word: &str) -> bool {
-        matches!(
-            word,
-            "catch"
-                | "return"
-                | "super"
-                | "this"
-                | "synchronized"
-                | "try"
-                | "if"
-                | "while"
-                | "for"
-                | "switch"
-                | "throw"
-                | "new"
-                | "else"
-                | "finally"
-                | "assert"
-                | "case"
-                | "default"
-                | "import"
-                | "package"
-                | "class"
-                | "interface"
-                | "enum"
-                | "record"
-                | "break"
-                | "continue"
-                | "instanceof"
-                | "do"
-                | "goto"
-                | "const"
-                | "throws"
-                | "public"
-                | "private"
-                | "protected"
-                | "static"
-                | "final"
-                | "abstract"
-        )
-    }
-
     /// `content` with comments and string literals blanked, line for line, read
     /// as the language files with the extension `ext` are written in.
     pub fn strip_comments_and_strings(content: &str, ext: &str) -> String {
         strip::strip(content, ext)
-    }
-
-    fn extract_di_field_type(line: &str) -> Option<String> {
-        let clean = line
-            .replace("@Inject", "")
-            .replace("@Autowired", "")
-            .replace("@Resource", "")
-            .replace(';', "");
-        let tokens: Vec<&str> = clean.split_whitespace().collect();
-        for &tok in &tokens {
-            if [
-                "private",
-                "protected",
-                "public",
-                "final",
-                "static",
-                "transient",
-                "volatile",
-                "val",
-                "var",
-            ]
-            .contains(&tok)
-            {
-                continue;
-            }
-            if tok.starts_with('@') {
-                continue;
-            }
-            let raw_type = tok.split('<').next().unwrap_or(tok).trim();
-            let simple = raw_type.split('.').next_back().unwrap_or(raw_type).trim();
-            if Self::is_valid_identifier(simple)
-                && simple.chars().next().is_some_and(|c| c.is_uppercase())
-            {
-                return Some(simple.to_string());
-            }
-        }
-        None
-    }
-
-    fn parse_java_content(&self, file_path: &str, content: &str, nodes_count: &mut usize) {
-        let is_test_file = Self::is_test_path_or_file(file_path);
-
-        // This parser reads Java, Kotlin and Scala. `object` and `trait` declare
-        // a type in the last two and nothing in Java, so they are recognised
-        // only for the extensions that have them.
-        //
-        // Gated on the extension rather than added to the list for everyone,
-        // because loosening a match here has form: a javadoc mention once
-        // hijacked an enclosing class name, and `new Foo(...)` was once indexed
-        // as a method. Java's behaviour cannot change if Java never sees the
-        // extra keywords.
-        //
-        // Without this a Scala file indexed nothing at all: `object ScalaGate`
-        // matched no type keyword, so no symbol existed to ask about and the
-        // Scala evaluator could not be reached through one.
-        let scala_or_kotlin = matches!(
-            std::path::Path::new(file_path)
-                .extension()
-                .and_then(|e| e.to_str()),
-            Some("scala") | Some("sc") | Some("kt") | Some("kts")
-        );
-        // Kotlin and Scala allow a definition with no enclosing type. Java does
-        // not, so the existing path simply skips anything with an empty
-        // `enclosing_class`, and every top-level `fun` and `def` went unindexed.
-        //
-        // The file stem stands in as the owner, which is close to what Kotlin
-        // does itself: a top-level `fun` in Gate.kt compiles into `GateKt`. It
-        // is validated as an identifier first, because the failure this parser
-        // has actually had is writing a machine-absolute path into a symbol
-        // name when the owner was empty.
-        let file_stem = std::path::Path::new(file_path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| Self::is_valid_identifier(s))
-            .unwrap_or("")
-            .to_string();
-
-        let type_keywords: &[&str] = if scala_or_kotlin {
-            &["class", "interface", "enum", "record", "object", "trait"]
-        } else {
-            &["class", "interface", "enum", "record"]
-        };
-        let mut imports = Vec::new();
-        let mut class_stack: Vec<(String, usize, bool)> = Vec::new(); // (class_name, open_brace_depth, is_managed_component)
-        let mut current_brace_depth: usize = 0;
-
-        // Extract package first
-        let mut package = String::new();
-        for line in content.lines() {
-            let tr = line.trim();
-            if tr.starts_with("package ") {
-                package = tr
-                    .replace("package ", "")
-                    .replace(';', "")
-                    .trim()
-                    .to_string();
-                break;
-            }
-        }
-
-        // Strip comments and string literals to eliminate false edges from prose/javadoc
-        let clean_code = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
-
-        // Scan stripped code for referenced type identifiers (same-package, imported, FQN, and .class literals)
-        let mut referenced_types: HashSet<String> = HashSet::new();
-        for word in clean_code.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '_') {
-            if !word.is_empty() {
-                if word.contains('.') {
-                    let parts: Vec<&str> = word.split('.').collect();
-                    for (idx, &part) in parts.iter().enumerate() {
-                        if !part.is_empty()
-                            && part.chars().next().unwrap().is_uppercase()
-                            && Self::is_valid_identifier(part)
-                        {
-                            referenced_types.insert(part.to_string());
-                            let prefix = parts[..=idx].join(".");
-                            referenced_types.insert(prefix);
-                        }
-                    }
-                } else if word.chars().next().unwrap().is_uppercase()
-                    && Self::is_valid_identifier(word)
-                {
-                    referenced_types.insert(word.to_string());
-                    if !package.is_empty() {
-                        referenced_types.insert(format!("{}.{}", package, word));
-                    }
-                }
-            }
-        }
-
-        // Sorted, because a node's hash covers its dependencies in the order they
-        // are listed, and a hash set gives a new order every time.
-        let mut referenced_types: Vec<String> = referenced_types.into_iter().collect();
-        referenced_types.sort();
-
-        // Record which methods this file calls, for accessor resolution.
-        self.file_call_names
-            .write()
-            .unwrap()
-            .insert(file_path.to_string(), Self::extract_call_names(&clean_code));
-
-        let lines: Vec<&str> = content.lines().collect();
-        let structure: Vec<&str> = clean_code.lines().collect();
-        let mut i = 0;
-        let mut pending_di_annotation = false;
-
-        while i < lines.len() {
-            let line = lines[i];
-            let trimmed = line.trim();
-
-            if trimmed.is_empty()
-                || trimmed.starts_with("//")
-                || trimmed.starts_with("/*")
-                || trimmed.starts_with('*')
-                || trimmed.starts_with("*/")
-            {
-                i += 1;
-                continue;
-            }
-
-            let is_di_annotation = trimmed == "@Inject"
-                || trimmed == "@Autowired"
-                || trimmed == "@Resource"
-                || trimmed.starts_with("@Inject ")
-                || trimmed.starts_with("@Inject(")
-                || trimmed.starts_with("@Autowired ")
-                || trimmed.starts_with("@Autowired(")
-                || trimmed.starts_with("@Resource ")
-                || trimmed.starts_with("@Resource(");
-
-            if (is_di_annotation || pending_di_annotation)
-                && let Some((class_name, _, _)) = class_stack.last()
-            {
-                let full_class = if package.is_empty() {
-                    class_name.to_string()
-                } else {
-                    format!("{}.{}", package, class_name)
-                };
-                if let Some(injected_type) = Self::extract_di_field_type(trimmed) {
-                    self.register_di_binding(&full_class, &injected_type);
-                    self.register_di_binding(class_name, &injected_type);
-                    pending_di_annotation = false;
-                } else if is_di_annotation {
-                    pending_di_annotation = true;
-                }
-            }
-
-            if trimmed.starts_with("import ") {
-                let imp = trimmed
-                    .replace("import ", "")
-                    .replace("static ", "")
-                    .replace(';', "")
-                    .trim()
-                    .to_string();
-                imports.push(imp);
-            } else if type_keywords
-                .iter()
-                .any(|k| trimmed.contains(&format!("{k} ")))
-                && (trimmed.starts_with("public ")
-                    || trimmed.starts_with("private ")
-                    || trimmed.starts_with("protected ")
-                    || trimmed.starts_with("abstract ")
-                    || trimmed.starts_with("final ")
-                    || trimmed.starts_with("static ")
-                    || trimmed.starts_with("sealed ")
-                    || trimmed.starts_with("non-sealed ")
-                    || trimmed.starts_with("@interface ")
-                    || type_keywords
-                        .iter()
-                        .any(|k| trimmed.starts_with(&format!("{k} "))))
-            {
-                let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-                if let Some(pos) = tokens.iter().position(|t| type_keywords.contains(t))
-                    && pos + 1 < tokens.len()
-                {
-                    let raw_name = tokens[pos + 1]
-                        .split('<')
-                        .next()
-                        .unwrap_or("")
-                        .split('(')
-                        .next()
-                        .unwrap_or("")
-                        .replace('{', "");
-                    let class_name = raw_name.trim();
-                    if Self::is_valid_identifier(class_name) {
-                        let open_c = trimmed.chars().filter(|&c| c == '{').count();
-                        let decl_depth = current_brace_depth + open_c.max(1);
-                        let mut is_managed = false;
-                        let mut p_idx = i;
-                        while p_idx > 0 {
-                            p_idx -= 1;
-                            let p = lines[p_idx].trim();
-                            if p.starts_with('@') {
-                                if p.starts_with("@Component")
-                                    || p.starts_with("@Service")
-                                    || p.starts_with("@Repository")
-                                    || p.starts_with("@Controller")
-                                    || p.starts_with("@RestController")
-                                    || p.starts_with("@Configuration")
-                                    || p.starts_with("@Bean")
-                                {
-                                    is_managed = true;
-                                    break;
-                                }
-                            } else if !p.is_empty() {
-                                break;
-                            }
-                        }
-                        class_stack.push((class_name.to_string(), decl_depth, is_managed));
-
-                        let full_symbol = if package.is_empty() {
-                            class_name.to_string()
-                        } else {
-                            format!("{}.{}", package, class_name)
-                        };
-
-                        let kind = if is_test_file
-                            && (class_name.ends_with("Test")
-                                || class_name.ends_with("Tests")
-                                || class_name.ends_with("TestCase"))
-                        {
-                            "test"
-                        } else {
-                            "class"
-                        };
-
-                        let mut node_deps = imports.clone();
-                        for ref_t in &referenced_types {
-                            if !node_deps.contains(ref_t)
-                                && ref_t != &full_symbol
-                                && ref_t != class_name
-                            {
-                                node_deps.push(ref_t.clone());
-                            }
-                        }
-
-                        // Extract OOP inheritance & interface implementations
-                        let mut in_ext_or_impl = false;
-                        for &token in &tokens[pos + 2..] {
-                            let clean = token.trim_matches(|c: char| {
-                                c == '{' || c == ',' || c == ';' || c == '(' || c == ')'
-                            });
-                            let base = clean.split('<').next().unwrap_or(clean).trim();
-                            let base_ident = base.split('.').next_back().unwrap_or(base).trim();
-                            if token == "extends"
-                                || token == "implements"
-                                || token == "with"
-                                || token == ":"
-                            {
-                                in_ext_or_impl = true;
-                            } else if in_ext_or_impl && Self::is_valid_identifier(base_ident) {
-                                self.register_inheritance(&full_symbol, base);
-                                self.register_inheritance(&full_symbol, base_ident);
-                                self.register_inheritance(class_name, base);
-                                self.register_inheritance(class_name, base_ident);
-                                if !node_deps.contains(&base.to_string()) {
-                                    node_deps.push(base.to_string());
-                                }
-                                if base_ident != base
-                                    && !node_deps.contains(&base_ident.to_string())
-                                {
-                                    node_deps.push(base_ident.to_string());
-                                }
-                            }
-                        }
-
-                        self.index_node_at(
-                            &full_symbol,
-                            kind,
-                            trimmed,
-                            &Self::body_of(&lines, &structure, i),
-                            node_deps,
-                            Some((i, i)),
-                        );
-                        self.file_to_symbols
-                            .write()
-                            .unwrap()
-                            .entry(file_path.to_string())
-                            .or_default()
-                            .push(full_symbol.clone());
-                        *nodes_count += 1;
-                    }
-                }
-            } else if ((scala_or_kotlin && Self::declares_fun_or_def(trimmed))
-                || trimmed.starts_with("public ")
-                || trimmed.starts_with("private ")
-                || trimmed.starts_with("protected ")
-                || trimmed.starts_with("static ")
-                || trimmed.starts_with("default ")
-                || trimmed.starts_with("@Test")
-                || trimmed.starts_with("@Override")
-                || trimmed.starts_with("@ParameterizedTest")
-                || trimmed.starts_with("@RepeatedTest")
-                || trimmed.starts_with("@TestFactory")
-                || trimmed.starts_with("@BeforeEach")
-                || trimmed.starts_with("@AfterEach")
-                || trimmed.starts_with("void ")
-                || trimmed.starts_with("boolean ")
-                || trimmed.starts_with("int ")
-                || trimmed.starts_with("long ")
-                || trimmed.starts_with("double ")
-                || trimmed.starts_with("float ")
-                || trimmed.starts_with("byte ")
-                || trimmed.starts_with("short ")
-                || trimmed.starts_with("char ")
-                || trimmed.starts_with("String ")
-                || trimmed.starts_with("CompletableFuture"))
-                && trimmed.contains('(')
-            {
-                // Where the declaration starts, before the join below walks
-                // `i` to the end of a wrapped parameter list. Reporting the
-                // last line as the position would point a caller at the line
-                // the parameters happen to close on.
-                let decl_start = i;
-                let mut full_sig = trimmed.to_string();
-                let mut is_annotated_test = full_sig.contains("@Test")
-                    || full_sig.contains("@ParameterizedTest")
-                    || full_sig.contains("@RepeatedTest")
-                    || full_sig.contains("@TestFactory");
-
-                if !is_annotated_test {
-                    let mut prev_idx = decl_start;
-                    while prev_idx > 0 {
-                        prev_idx -= 1;
-                        let prev_line = lines[prev_idx].trim();
-                        if prev_line.starts_with('@') {
-                            if prev_line.starts_with("@Test")
-                                || prev_line.starts_with("@ParameterizedTest")
-                                || prev_line.starts_with("@RepeatedTest")
-                                || prev_line.starts_with("@TestFactory")
-                            {
-                                is_annotated_test = true;
-                                break;
-                            }
-                        } else if !prev_line.is_empty() {
-                            break;
-                        }
-                    }
-                }
-
-                // A wrapped parameter list once dropped a method entirely, so
-                // the signature is joined until the list closes.
-                while !full_sig.contains(')') && i + 1 < lines.len() {
-                    i += 1;
-                    full_sig.push(' ');
-                    full_sig.push_str(lines[i].trim());
-                }
-
-                let signature_clean = full_sig.split('{').next().unwrap_or(&full_sig).trim();
-                let sig_tokens: Vec<&str> = signature_clean
-                    .split('(')
-                    .next()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .collect();
-
-                let method_name = signature_clean
-                    .split('(')
-                    .next()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .last()
-                    .unwrap_or("")
-                    .trim();
-
-                let (enclosing_class, is_managed_component) =
-                    match class_stack.last().map(|(c, _, m)| (c.as_str(), *m)) {
-                        Some((class, m)) => (class, m),
-                        // Only Kotlin and Scala reach the fallback: for Java an
-                        // empty owner still means the line was not a method, and
-                        // inventing one would resurrect the symbols this parser used
-                        // to produce from `new Foo(...)` and `catch` clauses.
-                        None if scala_or_kotlin => (file_stem.as_str(), false),
-                        None => ("", false),
-                    };
-                let is_valid_name = Self::is_valid_identifier(method_name)
-                    && !Self::is_java_keyword(method_name)
-                    && (method_name
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_lowercase() || c == '_' || c == '$')
-                        || (!enclosing_class.is_empty() && enclosing_class == method_name));
-
-                if !enclosing_class.is_empty() && is_valid_name {
-                    // Record return type for accessor resolution
-                    if sig_tokens.len() >= 2 {
-                        let raw_ret = sig_tokens[sig_tokens.len() - 2];
-                        let ret_clean = raw_ret
-                            .split('<')
-                            .next_back()
-                            .unwrap_or(raw_ret)
-                            .split(',')
-                            .next_back()
-                            .unwrap_or(raw_ret)
-                            .replace('>', "")
-                            .replace("[]", "");
-                        let ret_ident = ret_clean.trim();
-                        if Self::is_valid_identifier(ret_ident)
-                            && ret_ident.chars().next().is_some_and(|c| c.is_uppercase())
-                        {
-                            let mut mrt = self.method_return_types.write().unwrap();
-                            mrt.insert(method_name.to_string(), ret_ident.to_string());
-                            if !package.is_empty() {
-                                mrt.insert(
-                                    format!("{}.{}", package, method_name),
-                                    ret_ident.to_string(),
-                                );
-                            }
-                        }
-                    }
-
-                    let full_symbol = if !package.is_empty() {
-                        format!("{}.{}::{}", package, enclosing_class, method_name)
-                    } else {
-                        format!("{}::{}", enclosing_class, method_name)
-                    };
-
-                    let is_test_method =
-                        is_annotated_test || (is_test_file && method_name.starts_with("test"));
-                    let kind = if is_test_method { "test" } else { "method" };
-
-                    let mut node_deps = imports.clone();
-                    for ref_t in &referenced_types {
-                        if !node_deps.contains(ref_t) && ref_t != &full_symbol {
-                            node_deps.push(ref_t.clone());
-                        }
-                    }
-
-                    // Where the declaration itself starts, below annotations.
-                    let declared = (decl_start..i)
-                        .find(|&l| {
-                            structure
-                                .get(l)
-                                .is_some_and(|s| !Self::is_only_attributes(s))
-                        })
-                        .unwrap_or(i);
-
-                    let is_constructor = method_name == enclosing_class;
-                    if (full_sig.contains("@Autowired")
-                        || full_sig.contains("@Inject")
-                        || (is_constructor && is_managed_component))
-                        && let Some(params_part) =
-                            full_sig.split('(').nth(1).and_then(|s| s.split(')').next())
-                    {
-                        for param in params_part.split(',') {
-                            if let Some(injected) = Self::extract_di_field_type(param) {
-                                let full_class = if !package.is_empty() {
-                                    format!("{}.{}", package, enclosing_class)
-                                } else {
-                                    enclosing_class.to_string()
-                                };
-                                self.register_di_binding(&full_class, &injected);
-                                self.register_di_binding(enclosing_class, &injected);
-                            }
-                        }
-                    }
-
-                    self.index_node_at(
-                        &full_symbol,
-                        kind,
-                        signature_clean,
-                        &Self::body_of(&lines, &structure, declared),
-                        node_deps,
-                        Some((decl_start, i)),
-                    );
-                    self.file_to_symbols
-                        .write()
-                        .unwrap()
-                        .entry(file_path.to_string())
-                        .or_default()
-                        .push(full_symbol.clone());
-                    *nodes_count += 1;
-                }
-            }
-
-            // Count braces on the current line (or the last line of a multiline signature)
-            let curr_line = structure.get(i).copied().unwrap_or("");
-            let open_count = curr_line.chars().filter(|&c| c == '{').count();
-            let close_count = curr_line.chars().filter(|&c| c == '}').count();
-
-            current_brace_depth += open_count;
-            current_brace_depth = current_brace_depth.saturating_sub(close_count);
-
-            while let Some((_, depth, _)) = class_stack.last() {
-                if current_brace_depth < *depth {
-                    class_stack.pop();
-                } else {
-                    break;
-                }
-            }
-
-            i += 1;
-        }
     }
 
     /// A Rust symbol carries the type it is declared under.

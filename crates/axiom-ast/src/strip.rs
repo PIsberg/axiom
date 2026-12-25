@@ -340,6 +340,14 @@ impl Stripper {
             (Language::Kotlin | Language::Scala, '"') => {
                 self.literal(1, &line("\"", Holes::Dollar))
             }
+            // A name between backticks can hold a quote or a bracket.
+            (Language::Kotlin | Language::Scala, '`') => self.literal(
+                1,
+                &Literal {
+                    escapes: false,
+                    ..line("`", Holes::None)
+                },
+            ),
             (_, '"') => self.literal(1, &line("\"", Holes::None)),
             (_, '\'') => self.character(),
             _ => false,
