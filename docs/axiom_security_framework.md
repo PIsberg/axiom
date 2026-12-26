@@ -174,7 +174,8 @@ Signing is optional and separates two claims. The seal shows a record has not
 been altered, and says nothing about who wrote it: anyone can recompute it. An Ed25519
 signature over the same fields says a particular key issued it, and cannot be
 moved onto a different record or taken off this one unseen.
-`axiom verify --trusted-key <pub>` requires a signature from the key you name; an
+`axiom verify --trusted-key <pub>` requires a signature from the key you name, given as
+its 64 hex digits or as the path of a file that holds them; an
 unsigned record does not satisfy it, because producing an unsigned record takes
 no key at all.
 

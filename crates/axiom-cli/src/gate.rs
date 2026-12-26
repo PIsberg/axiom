@@ -56,12 +56,7 @@ pub fn verify(ledger: &Path, options: &Options) -> anyhow::Result<()> {
     axiom_proto::verify_chain(&records)
         .map_err(|e| anyhow::anyhow!("Attestation ledger chain verification failed: {e}"))?;
 
-    let trusted_key = options.trusted_key.as_ref().map(|key| {
-        std::fs::read_to_string(key)
-            .unwrap_or_else(|_| key.clone())
-            .trim()
-            .to_string()
-    });
+    let trusted_key = options.trusted_key.as_deref().map(public_key).transpose()?;
 
     // Records in the first format, whose seals and signatures need their prompts. An
     // edited record can be made to look like one, so a gate that was asked for more than
@@ -127,23 +122,44 @@ pub fn verify(ledger: &Path, options: &Options) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The key that `--trusted-key` names. What is a key is not looked for as a file: whoever can
+/// add one to the workspace could give it that name, and their own key as its content.
+pub fn public_key(given: &str) -> anyhow::Result<String> {
+    let is_key = |text: &str| text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit());
+    let given = given.trim();
+    if is_key(given) {
+        return Ok(given.to_ascii_lowercase());
+    }
+    let held = std::fs::read_to_string(given)
+        .map_err(|e| anyhow::anyhow!("{given} is no public key, nor a file with one: {e}"))?;
+    let held = held.trim();
+    anyhow::ensure!(is_key(held), "The file {given} holds no public key.");
+    Ok(held.to_ascii_lowercase())
+}
+
 enum Earlier {
     Ledger(String, Vec<ProvenanceAttestation>),
     /// There is none, and why.
     None(String),
 }
 
+/// A name as a file system may compare it that does not tell case apart.
+fn folded(name: &str) -> String {
+    name.to_uppercase().to_lowercase()
+}
+
+/// Where a workspace has its ledger, for git.
+const PATH: &str = "./.axiom/attestations.json";
+
 /// The ledger as a commit has it. Most ledgers are in no commit, and that is no error. Not
 /// to know whether this one is, or not to have the revision that was asked for, is.
 fn earlier(ledger: &Path, since: Option<&str>) -> anyhow::Result<Earlier> {
     let rev = since.unwrap_or("HEAD");
-    // It may be gone with its directory, so git is asked from the nearest one there is.
+    // Git is asked from the workspace. The `.axiom` in it may be gone, or lead elsewhere.
     let ledger = std::path::absolute(ledger)?;
-    let Some(dir) = ledger.ancestors().skip(1).find(|dir| dir.is_dir()) else {
-        anyhow::bail!("{} is in no directory", ledger.display());
+    let Some(dir) = ledger.ancestors().nth(2) else {
+        anyhow::bail!("{} is in no workspace", ledger.display());
     };
-    let path = ledger.strip_prefix(dir)?.to_string_lossy();
-    let path = format!("./{}", path.replace('\\', "/"));
 
     // A file in a linked worktree. A directory with nothing in it is no repository.
     let is_repository = |dir: &Path| dir.join(".git").is_file() || dir.join(".git/HEAD").exists();
@@ -160,20 +176,39 @@ fn earlier(ledger: &Path, since: Option<&str>) -> anyhow::Result<Earlier> {
         Ok(commit) => commit.trim().to_string(),
         Err(why) => {
             // A repository with no commit has a branch all the same.
-            let is_new = since.is_none() && git(dir, &["symbolic-ref", "-q", "HEAD"]).is_ok();
-            let is_new =
-                is_new && git(dir, &["rev-list", "-n1", "--all"]).is_ok_and(|c| c.is_empty());
+            let is_new = since.is_none()
+                && git(dir, &["symbolic-ref", "-q", "HEAD"]).is_ok()
+                && git(dir, &["rev-list", "-n1", "--all"]).is_ok_and(|commits| commits.is_empty());
             anyhow::ensure!(is_new, "git does not know what {rev} is: {why}");
             return Ok(Earlier::None("the repository has no commit yet".into()));
         }
     };
-    let listed = git(dir, &["ls-tree", "--name-only", &commit, "--", &path]);
-    let listed = listed.map_err(|why| anyhow::anyhow!("git cannot read {rev}: {why}"))?;
-    if listed.is_empty() {
+    let ask = |args: &[&str]| {
+        git(dir, args).map_err(|why| anyhow::anyhow!("git cannot read {rev}: {why}"))
+    };
+    if ask(&["ls-tree", &commit, "--", PATH])?.is_empty() {
+        // Not there, or there as what git does not follow: a link or a submodule in place of
+        // a directory, or a name in another case, which the system may open all the same.
+        let ledger = ask(&["rev-parse", "--show-prefix"])?.trim_end().to_string() + &PATH[2..];
+        let entries = ask(&["ls-tree", "-r", "-t", "-z", "--full-tree", &commit])?;
+        for entry in entries.split('\0') {
+            let path = entry.split_once('\t').map_or(entry, |(_, path)| path);
+            let leads_to_it = |path: &str, ledger: &str| {
+                let rest = ledger.strip_prefix(path);
+                !path.is_empty()
+                    && rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            };
+            let is_directory = entry.starts_with("040000") && leads_to_it(path, &ledger);
+            if leads_to_it(&folded(path), &folded(&ledger)) && !is_directory {
+                anyhow::bail!(
+                    "{rev} may have the ledger under another name or behind a link or a submodule, and cannot be compared with: {entry}"
+                );
+            }
+        }
         return Ok(Earlier::None(format!("{rev} has no ledger")));
     }
     // The bytes that were committed. `git show` may run a program that a repository names.
-    let text = git(dir, &["cat-file", "blob", &format!("{commit}:{path}")]);
+    let text = git(dir, &["cat-file", "blob", &format!("{commit}:{PATH}")]);
     let text = text.map_err(|why| anyhow::anyhow!("git cannot read {rev}: {why}"))?;
     match axiom_core::mcp::parse_attestations(&text) {
         Some(records) => Ok(Earlier::Ledger(rev.to_string(), records)),

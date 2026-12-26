@@ -301,6 +301,45 @@ fn test_git_hook_verify_trusted_key_validation() {
     );
 }
 
+/// Whoever can add a file could name it like the key that is trusted, and put their own in
+/// it: a value was read as a file whenever there was one.
+#[test]
+fn a_file_with_the_name_of_the_trusted_key_is_not_that_key() {
+    let dir = TempDir::new("shadow");
+    let (_, trusted) = axiom_proto::signing::generate_keypair();
+    let (own, own_public) = axiom_proto::signing::generate_keypair();
+    let mut records = chain(1);
+    records[0]
+        .sign_with("auth::step_0", "prompt", &own)
+        .unwrap();
+    write_ledger(dir.path(), &records);
+    std::fs::write(dir.path().join(&trusted), &own_public).unwrap();
+    let verify = |key: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .current_dir(dir.path())
+            .args(["verify", "--symbol", "auth::step_0", "--prompt", "prompt"])
+            .args(["--trusted-key", key])
+            .output()
+            .expect("run verify");
+        out.status.success()
+    };
+    let (ok, said) = gate(dir.path(), &["--trusted-key", &trusted]);
+    assert!(!ok && said.contains("signer mismatch"), "{said}");
+    assert!(!verify(&trusted));
+
+    // A file is given by its path, and has to hold a key.
+    std::fs::write(dir.path().join("agent.pub"), format!("{own_public}\n")).unwrap();
+    let (ok, said) = gate(dir.path(), &["--trusted-key", "agent.pub"]);
+    assert!(ok, "{said}");
+    assert!(verify("agent.pub"));
+    std::fs::write(dir.path().join("agent.pub"), "").unwrap();
+    for no_key in ["agent.pub", "nosuch.pub"] {
+        let (ok, said) = gate(dir.path(), &["--trusted-key", no_key]);
+        assert!(!ok && said.contains(no_key), "{said}");
+        assert!(!verify(no_key));
+    }
+}
+
 /// The hook compared the key a record names with the one it was given, and said
 /// that it had verified the signatures. The key is public, so anybody can name it.
 #[test]
@@ -536,6 +575,81 @@ fn records_that_an_earlier_commit_has_cannot_be_removed() {
     std::fs::write(root.join(".git/HEAD"), "nonsense").unwrap();
     let (ok, said) = gate(root, &["--strict"]);
     assert!(!ok && said.contains("git"), "{said}");
+}
+
+/// The revision has the ledger under its name. A link in that place leads to another file,
+/// of which the revision may know nothing.
+#[cfg(unix)]
+#[test]
+fn a_link_does_not_stand_in_for_the_ledger() {
+    let dir = TempDir::new("link");
+    let root = dir.path();
+    let records = chain(2);
+    git(root, &["init", "-q"]);
+    write_ledger(root, &records);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "two"]);
+    std::fs::rename(root.join(".axiom"), root.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", root.join(".axiom")).unwrap();
+    let cut = serde_json::to_string(&records[0]).unwrap();
+    std::fs::write(root.join("elsewhere/attestations.json"), cut).unwrap();
+    let (ok, said) = gate(root, &[]);
+    assert!(!ok && said.contains("auth::step_1"), "{said}");
+
+    // Once the link is committed, the revision has no ledger to compare with.
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "link"]);
+    let (ok, said) = gate(root, &[]);
+    assert!(
+        !ok && said.contains("behind a link or a submodule"),
+        "{said}"
+    );
+}
+
+/// Where names differ by more than their case, git does not find a ledger that the system
+/// opens.
+#[test]
+fn a_ledger_under_another_case_is_not_one_that_is_not_there() {
+    for (from, to) in [
+        ("part", "Part"),
+        ("part/.axiom", "part/.Axiom"),
+        (
+            "part/.axiom/attestations.json",
+            "part/.axiom/Attestations.json",
+        ),
+    ] {
+        let dir = TempDir::new("case");
+        let root = dir.path();
+        let part = root.join("part");
+        git(root, &["init", "-q"]);
+        write_ledger(&part, &chain(2));
+        std::fs::rename(root.join(from), root.join(to)).unwrap();
+        git(root, &["-c", "core.ignorecase=false", "add", "-A"]);
+        git(root, &["commit", "-q", "-m", "two"]);
+        write_ledger(&part, &chain(1));
+        let (ok, said) = gate(&part, &[]);
+        assert!(!ok && !said.contains("Not compared"), "{said}");
+    }
+}
+
+/// Nor does a repository in that place, of which the commit around it has a hash.
+#[test]
+fn a_submodule_does_not_stand_in_for_the_ledger() {
+    let dir = TempDir::new("submodule");
+    let root = dir.path();
+    let inner = root.join(".axiom");
+    git(root, &["init", "-q"]);
+    write_ledger(root, &chain(2));
+    git(&inner, &["init", "-q"]);
+    git(&inner, &["add", "-A"]);
+    git(&inner, &["commit", "-q", "-m", "two"]);
+    git(root, &["add", ".axiom"]);
+    git(root, &["commit", "-q", "-m", "around it"]);
+    let (ok, said) = gate(root, &[]);
+    assert!(
+        !ok && said.contains("behind a link or a submodule"),
+        "{said}"
+    );
 }
 
 /// The change that adds the ledger is checked against a commit that has none.

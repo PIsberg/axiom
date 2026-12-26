@@ -74,10 +74,14 @@ stale, so re-run the script in the same change.
 `gate.rs` is `git-hook --verify`. A ledger that lost its last records is a whole chain, so it is
 compared with the one in `HEAD`, or in `--since`, or with a seal somebody kept (#140). A ledger in no
 commit is common and passes with "Not compared". Not to know is an error: git that fails in a
-repository, or a revision that is not there. One that is the same as in `HEAD` shows nothing about what it
+repository, or a revision that is not there, or a commit that has a link, a submodule or a name in another case where the
+ledger or a directory above it would be. One that is the same as in `HEAD` shows nothing about what it
 lost before, and the gate says so. Git is asked without the `GIT_DIR` a hook has: in a linked worktree that made it answer that the
 file is not there, and the gate passed a ledger with a record cut off. `tests/git_hook_test.rs` commits in
 such a worktree.
+
+`gate::public_key` reads `--trusted-key` for `verify` as well. 64 hex digits are a key and never looked for as
+a file: a file of that name in the workspace used to be read, and whoever added it chose whom to trust.
 
 ## `serve` always answers
 

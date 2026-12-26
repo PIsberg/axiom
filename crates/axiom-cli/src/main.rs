@@ -1077,11 +1077,7 @@ async fn main() -> Result<()> {
 
             // Resolve the anchor before choosing a record, because which
             // record counts depends on it.
-            let expected = trusted_key.as_ref().map(|k| {
-                std::fs::read_to_string(k)
-                    .map(|c| c.trim().to_string())
-                    .unwrap_or_else(|_| k.trim().to_string())
-            });
+            let expected = trusted_key.as_deref().map(gate::public_key).transpose()?;
 
             // A record can be genuine and the ledger still be wrong, if one of
             // its neighbours has been removed. Report that before reporting the
