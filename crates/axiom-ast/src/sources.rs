@@ -105,11 +105,40 @@ pub(crate) fn files_named<'a>(
     files
 }
 
+/// Directories that a tool writes, or that others wrote, and that can be somebody's own
+/// module or package as well.
+const OUTPUT_DIRS: &[&str] = &["build", "dist", "target", "vendor"];
+
+/// Whether a directory with such a name has source in it: it is in a directory of source,
+/// and there is nothing beside it that a tool goes by.
+fn is_module(root: &Path, path: &Path) -> bool {
+    const MANIFESTS: &[&str] = &[
+        "build.gradle",
+        "build.gradle.kts",
+        "Cargo.toml",
+        "CMakeLists.txt",
+        "composer.json",
+        "go.mod",
+        "Makefile",
+        "package.json",
+        "pom.xml",
+        "pyproject.toml",
+        "setup.py",
+    ];
+    let above = path.strip_prefix(root).ok().and_then(Path::parent);
+    let mut names = above.into_iter().flatten();
+    let is_in_source = names.any(|name| name == "src" || name == "test" || name == "tests");
+    is_in_source
+        && !MANIFESTS
+            .iter()
+            .any(|name| path.with_file_name(name).exists())
+}
+
 /// Every source file under `root`. The one walk there is: a scan,
 /// the fingerprint `axiom watch` polls and the check for a stale index have to
 /// mean the same files.
 ///
-/// `SKIP_DIRS`, hidden directories and whatever the project's own `.gitignore`
+/// `SKIP_DIRS`, `OUTPUT_DIRS`, hidden directories and whatever the project's own `.gitignore`
 /// and `.ignore` files name are left out, with `.ignore` deciding where the two
 /// disagree. They hold when the tree is not a git checkout too, so that a copy
 /// of it has the same index. The user's global git excludes are not read: they
@@ -138,6 +167,7 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
             out
         }
     };
+    let below = root.to_path_buf();
     let walk = ignore::WalkBuilder::new(root)
         .standard_filters(false)
         .parents(true)
@@ -152,7 +182,9 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
             }
             let name = entry.file_name().to_string_lossy();
             let skipped = entry.file_type().is_some_and(|kind| kind.is_dir())
-                && (name.starts_with('.') || AstIndex::SKIP_DIRS.contains(&name.as_ref()));
+                && (name.starts_with('.')
+                    || AstIndex::SKIP_DIRS.contains(&name.as_ref())
+                    || OUTPUT_DIRS.contains(&name.as_ref()) && !is_module(&below, entry.path()));
             !skipped && !leads_out(entry)
         })
         .build_parallel();

@@ -121,7 +121,8 @@ again leaves a committed index without a diff.
 **One walk decides what the source is.** `source_files` lists it for a scan and
 for the fingerprint `axiom watch` polls: every file with a source extension that
 the tree's own `.gitignore` and `.ignore` files do not name, outside hidden,
-vendored and build directories. The user's global git excludes are not read, since
+vendored and build directories. A `src/build` with no manifest beside it is a module
+and not such a directory. The user's global git excludes are not read, since
 they would make the index depend on the machine.
 
 $$\text{NodeHash}(N) = \text{BLAKE3}\big(\text{declaration}(N) \,\|\, \text{body}(N)\big)$$

@@ -36,7 +36,9 @@ tree's `.gitignore` names: reading past it made a repository of 709 source files
 343 MB of generated JSON in the trigram index. It never reads the user's global excludes, because the
 index has to be the same on every machine. A root that is not a directory is an error, since zero
 files from a mistyped path reads as an empty project, and a file that cannot be read is named in the
-summary and keeps what was known about it. `tests/scan_skips_vendor_dirs.rs` pins all of it.
+summary and keeps what was known about it. `build`, `dist`, `target` and `vendor` are left out by their names,
+and that hid `src/build/elf.rs` of the `object` crate and would hide a Java package `com.dist`. In `src` or
+`tests` one is source unless a manifest is beside it. `tests/scan_skips_vendor_dirs.rs` pins all of it.
 
 **Nothing outside the tree is read.** A repository can hold a link to anywhere on the machine it is
 cloned to, and an agent that may not open `~/.ssh` may still search the index. The walk follows a link to
@@ -292,8 +294,8 @@ aliases, macros and what is declared in a function were not in the index, so not
   given that no upgrade of a library moves. A glob or a trait from outside has no name to write down, so what is
   unexplained beside one depends on the `use` itself.
 
-Checked against `syn` (2026-12-26) on 384 crates, 11,728 files: 566,039 of 566,339 declarations, and 2 that are not
-there. All of the 300 but one are in directories called `build`, `target` or `vendor`, which are not read. The parser before had
+Checked against `syn` (2026-12-26) on 384 crates, 11,728 files: 566,322 of 566,339 declarations, and 2 that are not
+there. All that are missing but one are in a directory called `build` beside a manifest. The parser before had
 191,047 of them, one constant among 280,268 included, and 31,537 that do not exist.
 
 Judged against rust-analyzer's references in this repository: 5,476 of 5,509 uses of one declaration by another are

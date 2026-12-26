@@ -99,6 +99,44 @@ fn what_the_project_ignores_is_not_indexed() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// `build` in `src` is a module or a package. What a tool writes there is beside the file
+/// that it was told by.
+#[test]
+fn a_source_directory_can_have_the_name_of_an_output_directory() {
+    let root = tmp("named");
+    for source in [
+        "src/build/a.rs",
+        "src/target/b.rs",
+        "crates/one/src/vendor/c.rs",
+        "src/main/java/com/dist/D.java",
+        "tests/build/e.py",
+    ] {
+        let name = source.rsplit('/').next().unwrap();
+        let (name, ext) = name.split_once('.').unwrap();
+        let text = match ext {
+            "rs" => format!("fn {name}() {{}}\n"),
+            "py" => format!("def {name}(): pass\n"),
+            _ => format!("package com.dist;\nclass {name} {{}}\n"),
+        };
+        write(&root, source, &text);
+    }
+    for made in [
+        "build/x.py",
+        "target/x.py",
+        "web/dist/x.py",
+        "src/node_modules/x.py",
+        "src/build/__pycache__/x.py",
+        "src/tool/target/x.py",
+        "src/web/dist/x.py",
+    ] {
+        write(&root, made, "def made(): pass\n");
+    }
+    write(&root, "src/tool/Cargo.toml", "[package]\n");
+    write(&root, "src/web/package.json", "{}\n");
+    assert_eq!(found(&root), ["a", "b", "c", "com.dist.D", "e"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// `axiom watch` asks the fingerprint whether to scan again.
 #[test]
 fn the_fingerprint_is_of_the_files_a_scan_reads() {

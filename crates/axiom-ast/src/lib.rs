@@ -1541,12 +1541,10 @@ impl AstIndex {
         hasher.finalize().to_hex().to_string()
     }
 
+    /// Directories that nobody has source of their own in. `sources.rs` has those that
+    /// can be either.
     pub const SKIP_DIRS: &[&str] = &[
-        "target",
         "node_modules",
-        "build",
-        "dist",
-        "vendor",
         "venv",
         ".venv",
         "__pycache__",

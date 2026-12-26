@@ -235,9 +235,10 @@ axiom scan --path .
 
 This parses all source files into the Merkle AST store and writes the persistent
 index to `.axiom/index.json`. Files your `.gitignore` names are left out, along
-with hidden directories, `target`, `node_modules` and the like. To index something
-git ignores, generated source for example, put it back with a `!` line in a
-`.ignore` file. A link that leads out of the folder is not followed, and the
+with hidden directories, `node_modules` and the like, and `build`, `dist`,
+`target` and `vendor` unless they are a module in `src` or `tests`. To index
+something git ignores, generated source for example, put it back with a `!` line in
+a `.ignore` file. A link that leads out of the folder is not followed, and the
 summary names it.
 
 **Scan once.** From then on every answer is about the code as it is: before each
