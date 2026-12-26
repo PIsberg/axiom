@@ -224,7 +224,7 @@ Tree-sitter or immutability sense.
 |    |    +-----------------------------------------------------+    |    |
 |    |    |  LAYER 3: MERKLE AST CORE              [PARTLY]     |    |    |
 |    |    |  BLAKE3 content addressing: built                   |    |    |
-|    |    |  Tree-sitter parsing: not built (line heuristics)   |    |    |
+|    |    |  Tree-sitter parsing: not built (token heuristics)  |    |    |
 |    |    |  Immutable store: it is a JSON file                 |    |    |
 |    |    +-----------------------------------------------------+    |    |
 |    +---------------------------------------------------------------+    |

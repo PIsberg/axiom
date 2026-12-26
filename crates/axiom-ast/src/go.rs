@@ -8,7 +8,8 @@
 
 use crate::AstIndex;
 use crate::extents::share;
-use crate::sources::inside;
+use crate::locals::Locals;
+use crate::sources::{above, beside};
 use crate::tokens::{Kind, Strings, Text};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -170,27 +171,21 @@ struct Reader<'a> {
     count: usize,
 }
 
-/// What the names in a function mean that are its own, block by block.
-struct Local {
-    values: Vec<Value>,
-    /// Where each value is in the list above.
-    known: HashMap<Value, usize>,
-    /// Which value each name is, if any that is known, and the innermost last.
-    names: HashMap<String, Vec<Option<usize>>>,
-    /// Those around the place that is read. The first has the parameters.
-    blocks: Vec<Block>,
-    /// The parameters of a function in this one, by the brace that opens its body.
-    closures: HashMap<usize, Vec<Parameter>>,
+/// What the names in a function mean that are its own. A block is a header when it is
+/// of an `if`, a `for` or a `switch`, from its first word to the end of all of it.
+type Local = Locals<Value, bool>;
+
+/// The names of these, and what is known of their values.
+fn named(given: Vec<Parameter>) -> Vec<(String, Option<Value>)> {
+    let named = given.into_iter();
+    named
+        .filter_map(|(name, of)| Some((name?, of.map(Value::Is))))
+        .collect()
 }
 
-#[derive(Default)]
-struct Block {
-    /// Of an `if`, a `for` or a `switch`, from its first word to the end of all of it.
-    is_header: bool,
-    names: Vec<String>,
-    /// Those that the statement declares which is read. They mean what they did
-    /// until it is over.
-    waiting: Vec<(String, Option<Value>)>,
+/// End each `if`, `for` and `switch` that ends here.
+fn end_headers(local: &mut Local) {
+    while local.kind() && local.close() {}
 }
 
 /// How far the body of a function in another is looked for.
@@ -337,90 +332,6 @@ impl Text {
     }
 }
 
-impl Local {
-    fn of(given: Vec<Parameter>) -> Self {
-        let mut local = Self {
-            values: Vec::new(),
-            known: HashMap::new(),
-            names: HashMap::new(),
-            blocks: vec![Block::default()],
-            closures: HashMap::new(),
-        };
-        local.take(given);
-        local
-    }
-
-    fn has(&self, name: &str) -> bool {
-        self.names.get(name).is_some_and(|all| !all.is_empty())
-    }
-
-    /// The value that `name` is here, when it is known.
-    fn value_of(&self, name: &str) -> Option<usize> {
-        self.names.get(name)?.last().copied().flatten()
-    }
-
-    fn block(&mut self) -> &mut Block {
-        self.blocks.last_mut().expect("the first is never closed")
-    }
-
-    fn add(&mut self, name: String, value: Option<Value>) {
-        let value = value.map(|value| {
-            let next = self.values.len();
-            let place = *self.known.entry(value.clone()).or_insert(next);
-            if place == next {
-                self.values.push(value);
-            }
-            place
-        });
-        self.block().names.push(name.clone());
-        self.names.entry(name).or_default().push(value);
-    }
-
-    fn take(&mut self, given: Vec<Parameter>) {
-        for (name, of) in given {
-            if let Some(name) = name {
-                self.add(name, of.map(Value::Is));
-            }
-        }
-    }
-
-    /// The statement is over, so what it declares is there.
-    fn settle(&mut self) {
-        for (name, value) in std::mem::take(&mut self.block().waiting) {
-            self.add(name, value);
-        }
-    }
-
-    fn open(&mut self, is_header: bool) {
-        self.blocks.push(Block {
-            is_header,
-            ..Block::default()
-        });
-    }
-
-    /// Forget what the innermost block has.
-    fn clear(&mut self) {
-        for name in std::mem::take(&mut self.block().names) {
-            if let Some(all) = self.names.get_mut(&name) {
-                all.pop();
-            }
-        }
-    }
-
-    fn close(&mut self) {
-        if self.blocks.len() > 1 {
-            self.clear();
-            self.blocks.pop();
-        }
-    }
-
-    fn end_headers(&mut self) {
-        while self.block().is_header {
-            self.close();
-        }
-    }
-}
-
 impl Reader<'_> {
     fn read(&mut self) {
         let mut at = 0;
@@ -508,7 +419,7 @@ impl Reader<'_> {
             (_, Some(_)) => "method",
             _ => "function",
         };
-        let mut local = Local::of(given);
+        let mut local = Local::of(named(given), false);
         let mentions = self.mentions((start + 1, body.unwrap_or(end), end), &mut local, false);
         let one = Declared {
             key: self.key(of.as_deref(), &name),
@@ -667,7 +578,7 @@ impl Reader<'_> {
                 what: What::Type,
                 values: Vec::new(),
                 gives: Vec::new(),
-                mentions: self.mentions((i + 1, end, end), &mut Local::of(Vec::new()), true),
+                mentions: self.mentions((i + 1, end, end), &mut Local::of(Vec::new(), false), true),
                 with: None,
             };
             self.declare(one, kind, (start, header.min(end), end), place);
@@ -681,7 +592,7 @@ impl Reader<'_> {
             at += 2;
         }
         let has_value = (at..end).any(|at| text.is(at, '='));
-        let mut local = Local::of(Vec::new());
+        let mut local = Local::of(Vec::new(), false);
         let mut mentions = self.mentions((at, at, end), &mut local, false);
         let kind = if word == "const" { "const" } else { "variable" };
         names.retain(|name| name != "_");
@@ -749,8 +660,9 @@ impl Reader<'_> {
                 && let Some(member) = text.name(i + 1)
             {
                 let is_own = i > body && local.has(&name);
+                let value = local.value_of(&name).filter(|_| is_own).cloned();
                 i += 2;
-                found.insert(match local.value_of(&name).filter(|_| is_own) {
+                found.insert(match value.map(|value| local.place_of(value)) {
                     Some(value) => Mention::On(value, member),
                     None if is_own => Mention::Member(member),
                     None => Mention::Of(name, member),
@@ -777,13 +689,13 @@ impl Reader<'_> {
         let text = &self.text;
         let is_over = i > 0 && text.is_fresh(i) && !text.is_open_ended(i - 1);
         if is_over || (text.is(i, ';') && text.is(i - 1, '}')) {
-            local.end_headers();
+            end_headers(local);
         }
         if is_over || text.is(i, ';') {
             local.settle();
         }
         if text.is(i, '{') {
-            if local.block().is_header {
+            if local.kind() {
                 local.settle();
             }
             local.open(false);
@@ -792,14 +704,13 @@ impl Reader<'_> {
             return;
         }
         if text.is(i, '}') {
-            local.end_headers();
+            end_headers(local);
             local.close();
             return;
         }
         if text.binds(i) {
             let (names, _) = text.bound_before(i);
-            let is_header = local.block().is_header;
-            let mut value = self.value(i + 2, local, is_header);
+            let mut value = self.value(i + 2, local, local.kind());
             let many = names.len();
             for (n, name) in names.into_iter().enumerate() {
                 // They are read from the last to the first.
@@ -810,7 +721,7 @@ impl Reader<'_> {
                     }
                     _ => value.clone().filter(|_| many == 1),
                 };
-                local.block().waiting.push((name, value));
+                local.wait(name, value);
             }
             return;
         }
@@ -819,7 +730,7 @@ impl Reader<'_> {
         };
         let starts = is_over || (i > 0 && [';', '{', ':'].iter().any(|c| text.is(i - 1, *c)));
         match word.as_str() {
-            "if" | "for" | "switch" | "select" if starts && !local.block().is_header => {
+            "if" | "for" | "switch" | "select" if starts && !local.kind() => {
                 local.open(true);
             }
             "case" | "default" if starts => local.clear(),
@@ -832,11 +743,16 @@ impl Reader<'_> {
                         if text.is(past, '(') {
                             given.extend(text.parameters(past));
                         }
-                        local.closures.insert(body, given);
+                        local.closures.insert(body, named(given));
                     }
                     Some(_) => {}
                     // From here on they can be these.
-                    None => local.take(given.into_iter().map(|(name, _)| (name, None)).collect()),
+                    None => {
+                        let names = given
+                            .into_iter()
+                            .filter_map(|(name, _)| Some((name?, None)));
+                        local.take(names.collect());
+                    }
                 }
             }
             "var" | "const" | "type" if starts => self.declares(i, &word, local),
@@ -853,27 +769,28 @@ impl Reader<'_> {
             None => (at + 1, at + 2),
         };
         while from < to {
-            let first = local.block().waiting.len();
+            let mut names = Vec::new();
             let mut i = from;
             while let Some(name) = text.name(i) {
-                local.block().waiting.push((name, None));
+                names.push(name);
                 i += 1;
                 if !text.is(i, ',') || word == "type" {
                     break;
                 }
                 i += 1;
             }
+            let mut value = None;
             if word == "var" && i > from {
                 let ends = |i: &usize| "=;)".contains(|c| text.is(*i, c)) || text.is_fresh(*i);
                 let end = (i..i + LONGEST_RESULT).find(ends).unwrap_or(i);
-                let value = match text.is(i, '=') {
+                value = match text.is(i, '=') {
                     true if i == from + 1 => self.value(i + 1, local, false),
                     true => None,
                     false => text.type_named(i, end).map(Value::Is),
                 };
-                for (_, of) in &mut local.block().waiting[first..] {
-                    *of = value.clone();
-                }
+            }
+            for name in names {
+                local.wait(name, value.clone());
             }
             if past.is_none() {
                 break;
@@ -944,11 +861,6 @@ impl Reader<'_> {
     }
 }
 
-/// The directory that a file or a directory is in, which for one at the root is `""`.
-fn above(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(above, _)| above)
-}
-
 /// What an import is called where it is given no name, going by its path alone.
 fn last_name(path: &str) -> &str {
     let mut parts = path.rsplit('/');
@@ -968,27 +880,17 @@ fn last_name(path: &str) -> &str {
 
 /// The modules of a tree: the path that each `go.mod` gives, and the directory it is in.
 fn modules(root: &Path, files: &BTreeMap<&str, &File>) -> BTreeMap<String, String> {
-    let mut directories: BTreeSet<&str> = BTreeSet::new();
-    for file in files.keys() {
-        let mut directory = above(file);
-        while directories.insert(directory) && !directory.is_empty() {
-            directory = above(directory);
-        }
-    }
-    let found = directories.into_par_iter().filter_map(|directory| {
-        let key = format!("{directory}/go.mod");
-        let text = std::fs::read_to_string(inside(root, key.trim_start_matches('/'))?).ok()?;
+    let mut modules = BTreeMap::new();
+    for (directory, text) in beside(root, files.keys().copied(), "go.mod") {
         let mut lines = text.lines();
         let path = lines.find_map(|line| {
             let path = line.trim().strip_prefix("module")?;
             let path = path.split("//").next()?.trim();
             Some(path.trim_matches(['"', '`']).to_string())
         });
-        Some((path?, directory.to_string()))
-    });
-    let mut modules = BTreeMap::new();
-    for (path, directory) in found.collect::<Vec<_>>() {
-        modules.entry(path).or_insert(directory);
+        if let Some(path) = path {
+            modules.entry(path).or_insert(directory);
+        }
     }
     modules
 }
@@ -1009,8 +911,8 @@ enum Import<'a> {
     Here(&'a str),
     /// To C.
     C,
-    /// Out of the tree.
-    Elsewhere,
+    /// Out of the tree, by its path.
+    Elsewhere(&'a str),
 }
 
 /// What the names in a file mean.
@@ -1165,7 +1067,7 @@ impl<'a> Tree<'a> {
             let import = match self.located(path, of.0) {
                 _ if path == "C" => Import::C,
                 Some(directory) => Import::Here(directory),
-                None => Import::Elsewhere,
+                None => Import::Elsewhere(path),
             };
             match (name.as_deref(), import) {
                 (Some("."), Import::Here(directory)) => scope.dots.push(directory),
@@ -1257,7 +1159,7 @@ impl<'a> Tree<'a> {
                         self.offered_by(directory, &function.name)
                     }
                     // What such a function makes is of its own package.
-                    Some(Some(Import::Elsewhere)) if function.name.starts_with("New") => {
+                    Some(Some(Import::Elsewhere(_))) if function.name.starts_with("New") => {
                         return Some(Vec::new());
                     }
                     _ => return None,
@@ -1284,7 +1186,7 @@ impl<'a> Tree<'a> {
                 Self::method(self.packages_in(directory), &of.name, name)
             }
             // What a pointer leads to is no interface, so it is what it says.
-            Some(Some(Import::Elsewhere))
+            Some(Some(Import::Elsewhere(_)))
                 if is_made || MADE_BY_GO.contains(&(import?, of.name.as_str())) =>
             {
                 Some(Vec::new())
@@ -1312,7 +1214,9 @@ impl<'a> Tree<'a> {
                 Some(Import::C) if self.known.contains(name.as_str()) => {
                     to.insert(name.clone());
                 }
-                Some(_) => {}
+                // As Go writes it, which is no name that anything here can have.
+                Some(Import::Elsewhere(path)) => drop(to.insert(format!("\"{path}\""))),
+                Some(Import::C) => {}
                 None => {
                     Self::any_of(&self.own(scope, first), to);
                     // `Gate.Open` is a method as it is.

@@ -198,9 +198,14 @@ it inherits, or the cases of a ScalaTest or Kotest spec.
 Rust, Python, TypeScript, JavaScript, Go, C and C++ symbols are keyed by file
 path, `src/lib.rs::write_atomically`, and the edges come from call sites and type
 mentions in comment-stripped source, attributed to the function they sit in
-rather than to the file. In Rust that goes by the last declaration above,
-which is wrong for a nested function; the error it makes is charging a sibling
-rather than charging every test in the file.
+rather than to the file.
+
+In Rust a name is looked up the way the compiler does, through `mod`, `use` and
+`Cargo.toml`, so `Vec::new()` leads nowhere and `Gate::new()` to that one. A method
+means the one of the type its value has, where the source says that type, and else each
+that could be called there. Constants, type aliases, macros and what is declared in a
+function are symbols as well, `src/lib.rs::parse::LIMIT`, and a test that starts the
+program depends on its `main`.
 
 In Go a name is looked up in its package and its imports, so `gate.New` means that
 package's `New` and no other. A method means the one of the type its value has, where
@@ -673,7 +678,7 @@ carries a claim.
 | `axiom keygen --out <PATH>` | Generates an Ed25519 keypair for signing provenance records. Keep the private key outside any workspace you index |
 | `axiom mcp-config` | Outputs ready-to-copy JSON configuration for AI IDEs |
 | `axiom scan --path <DIR>` | Scans and indexes a real codebase into the Merkle AST store. Follows the tree's `.gitignore` files; a `.ignore` file overrides them |
-| `axiom scan --scip <FILE> --path <DIR>` | Ingests a precise SCIP index instead of the heuristic line scan |
+| `axiom scan --scip <FILE> --path <DIR>` | Ingests a precise SCIP index instead of the heuristic scan |
 | `axiom search --query <STR> [--mode literal\|regex\|auto]` | Trigram text search across the repository. Literal by default |
 | `axiom watch --path <DIR> [--interval-ms N] [--once]` | Re-indexes the tree when it changes, polling a cheap fingerprint between scans |
 | `axiom git-export` | Writes .axiom/export.md summarising the index. It does not touch git |

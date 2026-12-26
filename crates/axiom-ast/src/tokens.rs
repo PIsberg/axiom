@@ -21,6 +21,8 @@ pub(crate) enum Strings {
     Python,
     /// In Go, where a backslash in backticks is one.
     Go,
+    /// In Rust, with `r#"..."#`, and comments in comments.
+    Rust,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -157,7 +159,7 @@ impl Text {
     /// The end of the comment that starts at `at`, by the rule that blanked it:
     /// comments nest in Kotlin and Scala.
     fn past_comment(&self, at: usize) -> usize {
-        let nests = self.strings == Strings::Template;
+        let nests = matches!(self.strings, Strings::Template | Strings::Rust);
         let mut depth = 1;
         let mut i = at + 2;
         while i < self.raw.len() && depth > 0 {
@@ -180,10 +182,22 @@ impl Text {
     /// The end of the literal that starts at `at`, in `depth` others.
     fn literal_end(&self, at: usize, depth: usize) -> usize {
         let quote = self.raw[at];
+        if self.strings == Strings::Rust && quote == 'r' {
+            let after = self.raw[at + 1..].iter();
+            let hashes = after.take_while(|c| **c == '#').count();
+            let mut i = at + hashes + 2;
+            let is_end = |i: usize| {
+                self.raw[i] == '"' && (1..=hashes).all(|n| self.raw.get(i + n) == Some(&'#'))
+            };
+            while i < self.raw.len() && !is_end(i) {
+                i += 1;
+            }
+            return (i + hashes + 1).min(self.raw.len());
+        }
         // Three quotes open what only three close.
         let is_python = self.strings == Strings::Python;
         let three = (quote == '"' || (is_python && quote == '\''))
-            && self.strings != Strings::Script
+            && !matches!(self.strings, Strings::Script | Strings::Rust)
             && self.raw.get(at + 1) == Some(&quote)
             && self.raw.get(at + 2) == Some(&quote);
         let quotes = if three { 3 } else { 1 };
@@ -195,7 +209,7 @@ impl Text {
         let holes = match self.strings {
             Strings::Script => quote == '`',
             Strings::Template => quote == '"',
-            Strings::Plain | Strings::Go => false,
+            Strings::Plain | Strings::Go | Strings::Rust => false,
             Strings::Python => {
                 let prefix = self.raw[..at].iter().rev().take(2);
                 let mut prefix = prefix.take_while(|c| in_name(**c));
@@ -340,7 +354,8 @@ impl Text {
     pub(crate) fn name(&self, i: usize) -> Option<String> {
         let token = self.tokens.get(i)?;
         // One that no key can have is kept by nobody who refers to it.
-        if self.strings == Strings::Go && token.end - token.start > AstIndex::LONGEST_NAME {
+        let is_settled = matches!(self.strings, Strings::Go | Strings::Rust);
+        if is_settled && token.end - token.start > AstIndex::LONGEST_NAME {
             return None;
         }
         self.word(i).filter(|w| is_name(w))

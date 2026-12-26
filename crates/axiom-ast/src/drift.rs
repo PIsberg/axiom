@@ -238,6 +238,7 @@ impl AstIndex {
             gives,
             modules,
             go_files,
+            rust_files,
             sources,
             recorded,
             saved_as,
@@ -249,6 +250,7 @@ impl AstIndex {
         set(&self.gives, gives);
         set(&self.modules, modules);
         set(&self.go_files, go_files);
+        set(&self.rust_files, rust_files);
         set(&self.file_to_symbols, file_to_symbols);
         set(&self.type_hierarchy, type_hierarchy);
         set(&self.interface_implementors, interface_implementors);

@@ -10,6 +10,7 @@ use crate::AstIndex;
 use crate::go;
 use crate::jvm_uses::Tree;
 use crate::python::{READ, settle};
+use crate::rust;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -215,19 +216,23 @@ impl AstIndex {
         let gives = std::mem::take(&mut *self.gives.write().unwrap());
         let modules = std::mem::take(&mut *self.modules.write().unwrap());
         let go_files = std::mem::take(&mut *self.go_files.write().unwrap());
+        let rust_files = std::mem::take(&mut *self.rust_files.write().unwrap());
         for file in extents.keys() {
             pending.entry(file.clone()).or_default();
         }
-        if pending.is_empty() && go_files.is_empty() {
+        if pending.is_empty() && go_files.is_empty() && rust_files.is_empty() {
             return;
         }
 
         let mut nodes = self.nodes.write().unwrap();
         let mut settled = settle(&mut nodes, &modules);
         let known: HashSet<&str> = nodes.keys().map(|k| Self::simple_name_of(k)).collect();
+        let root = self.scan_root.read().unwrap().clone();
         if !go_files.is_empty() {
-            let root = self.scan_root.read().unwrap().clone();
             settled.extend(go::settle(&go_files, root.as_deref(), &known));
+        }
+        if !rust_files.is_empty() {
+            settled.extend(rust::settle(&rust_files, root.as_deref()));
         }
         let file_syms = self.file_to_symbols.read().unwrap();
         let lines = self.symbol_lines.read().unwrap();

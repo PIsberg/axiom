@@ -11,9 +11,8 @@ below is an incident that reached main, with the test that now stops it.
 
 ## Parsers are heuristics, not compilers
 
-Rust is read line by line and matched on shape. C, JavaScript, Python, Go and the JVM languages are read as
-tokens with their brackets matched, through `src/tokens.rs` for all but C, after the line parsers they had were
-measured against a compiler. Neither resolves a name. Going by lines has already
+Every language is read as tokens with its brackets matched, through `src/tokens.rs` for all but C, after the
+line parsers they had were measured against a compiler. None of them is one. Going by lines has already
 produced: javadoc lines containing the words "the class Javadoc" hijacking the enclosing class
 name; methods filed under the last nested type because brace depth was not tracked; wrapped
 parameter lists dropping a method entirely; construction sites and `catch` clauses indexed as
@@ -116,8 +115,7 @@ which is part of the record.
 
 ### A Rust test is marked by its attribute, not by its name
 
-`is_test` read only the declaration line, so `name.starts_with("test_") || decl.contains("#[test]")`
-was in practice just the name prefix: `#[test]` sits on the line above. This repository mostly
+`is_test` read only the declaration line, and `#[test]` sits on the line above. This repository mostly
 names its tests descriptively, so on 2026-09-11 it held 305 test attributes, 95 of them
 `test_`-prefixed, and indexed 94 tests. 210 of its own tests were filed as ordinary functions.
 
@@ -126,16 +124,11 @@ so a test the parser did not recognise could never be selected, and a change wou
 small, confident impacted set with the tests that actually cover it missing. That is a recall
 failure, and the fifth idea in the root CLAUDE.md is explicit about which direction is unsafe.
 
-`rust_test_attribute_above` reads the attributes `above_start` finds: whole ones, however many lines
-each takes, and nothing past the item before, so a plain function does not inherit the annotation of
-whatever sits above it. An attribute makes a test when the last part of its path is `bench`,
-`quickcheck` or has `test` in it. The list used to be three spellings with their closing bracket, so
-`#[tokio::test(flavor = "multi_thread")]` and `#[rstest]` made ordinary functions. It reads the
-stripped text, like every other decision here, because a fixture in this repository writes `#[test]`
-inside a string literal often enough to matter.
-
-`tests/rust_tests_are_recognised.rs` pins both directions, including the string-literal case and
-that a function following a test is not one.
+An attribute makes a test when the last part of its path is `bench`, `quickcheck` or has `test` in it
+(`makes_test`). The list used to be three spellings with their closing bracket, so
+`#[tokio::test(flavor = "multi_thread")]` and `#[rstest]` made ordinary functions.
+`tests/rust_tests_are_recognised.rs` pins both directions, a fixture in a string literal and a function
+that follows a test included.
 
 ### C and C++ are read by their braces, and a call is not a declaration
 
@@ -279,6 +272,43 @@ where the call is: they had been found by a name that something else shares.
 
 `tests/go_symbols.rs` and `tests/go_edges.rs` pin the two halves.
 
+### In Rust the modules and the `use` lines say what a name means
+
+`src/rust.rs` and `src/rust/names.rs` replaced a parser that went by lines and kept the names it saw. `Vec::new()`
+led to every `new` in the tree, so each test of this repository was selected for most changes, and constants, type
+aliases, macros and what is declared in a function were not in the index, so nothing led through a table such as
+`PARSERS` (#136). `settle` gives keys, as for Go, and `record_references` leaves Rust alone.
+
+- **A path is followed through what `mod`, `use`, globs, aliases and `Cargo.toml` say.** `crate::` is the crate that
+  the file is in, a library goes by the name in its manifest, and a workspace can call a package something else. A
+  `use` that leads nowhere can mean the one thing here that has the name, since a tree can be a part of one.
+- **A method is looked for in the type of the value it is called on**, by `Locals`, block by block, which Go has as
+  well. Where nothing says the type, it is any method that can be called there: one that takes `self`, that is not
+  private to a module elsewhere, and that is in a package this one needs. Those are the compiler's own rules, so
+  none of them loses an edge. `Files` that no `mod` leads to are not held to them.
+- **What nobody calls by name belongs to its type**: `fmt`, `drop` and whatever else a trait from outside asks for.
+- **A test that starts a program** by `CARGO_BIN_EXE_name` or `cargo_bin` depends on its `main`.
+- **A name from outside is a dependency too**, as in Go. The first version of both dropped it, and a verdict key was
+  given that no upgrade of a library moves. A glob or a trait from outside has no name to write down, so what is
+  unexplained beside one depends on the `use` itself.
+
+Checked against `syn` (2026-12-26) on 384 crates, 11,728 files: 566,039 of 566,339 declarations, and 2 that are not
+there. All of the 300 but one are in directories called `build`, `target` or `vendor`, which are not read. The parser before had
+191,047 of them, one constant among 280,268 included, and 31,537 that do not exist.
+
+Judged against rust-analyzer's references in this repository: 5,476 of 5,509 uses of one declaration by another are
+in the graph, and 482 that are not uses, most of them `.as_str()` on something whose type nobody writes. Before
+there were 31,688 edges and 4,292 of them were right.
+
+**Measure the time on real crates and not only on hostile ones.** The first version took 20 seconds for typenum, which
+is 1.2 MB: every mention walked all impls that share a method's name. What is looked up by name is now a table by
+owner and name, and a list goes no further than what shows that there are more than `FEW`.
+
+What still goes by its name alone is what a macro writes, and the parts of a tuple or of a `match` on something whose
+type is not written.
+
+`tests/rust_symbols.rs` and `tests/rust_edges.rs` pin the two halves.
+
 ## Symbol keys
 
 ### A key is relative to the scan root
@@ -300,10 +330,10 @@ to it.
 
 `impl` and `trait` were tracked and `mod` was not, so two modules declaring the same function were
 one key: the second `index_node_at` overwrote the first and the surviving node carried the second
-declaration under a name that reads as either. `rust_symbol_in` joins the whole owner stack, so a
-function inside an `impl` inside a `mod` carries all three. A bare module declaration with no body
-opens no scope and must not become an owner, or every symbol below it is filed under a module
-whose body is in another file.
+declaration under a name that reads as either. A key has everything around it, so a
+function inside an `impl` inside a `mod` carries all three, and so does one inside a function. A bare module
+declaration with no body has nothing in it, or every symbol below it is filed under a module
+whose body is in another file. An `impl` is named by the first name in its type, `unit` when it has none.
 
 Twins guarded by mutually exclusive `cfg` attributes stay one key on purpose: they are one name in
 one scope and only one is ever compiled, so a single node with both declaration lines recorded is
@@ -429,7 +459,7 @@ because matching raw file text turned every javadoc mention into a dependency.
 
 ### Everything else is resolved by name
 
-Rust, Python, TypeScript, JavaScript and C/C++ had none of that: their parsers recorded each
+Python, TypeScript, JavaScript and C/C++ had none of that: their parsers recorded each
 file's import lines verbatim as every node's dependencies, so `reverse_deps` was keyed by strings
 naming crates outside the tree and nothing ever resolved to an indexed symbol. `record_references`
 and `resolve_reference_edges` supply the missing pass: references are collected per line while

@@ -10,11 +10,16 @@ fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=build.rs");
 
-    let mut files: Vec<PathBuf> = std::fs::read_dir("src")
-        .expect("list src")
-        .map(|entry| entry.expect("an entry of src").path())
-        .filter(|path| path.is_file())
-        .collect();
+    let (mut files, mut directories) = (Vec::new(), vec![PathBuf::from("src")]);
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).expect("list src") {
+            let path = entry.expect("an entry of src").path();
+            match path.is_dir() {
+                true => directories.push(path),
+                false => files.push(path),
+            }
+        }
+    }
     files.sort();
 
     // FNV-1a. It has to tell versions apart and withstand nobody.

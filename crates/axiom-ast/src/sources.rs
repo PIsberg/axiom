@@ -4,6 +4,7 @@ use crate::AstIndex;
 use crate::drift::{real_path, stays_below_root, without_prefix};
 use ignore::WalkState;
 use rayon::prelude::*;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -32,6 +33,35 @@ pub struct Listing {
 pub(crate) fn inside(root: &Path, key: &str) -> Option<PathBuf> {
     let path = root.join(key);
     (stays_below_root(key) && resolves_inside(root, &path)).then_some(path)
+}
+
+/// The directory that a file or a directory is in, which for one at the root is `""`.
+pub(crate) fn above(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(above, _)| above)
+}
+
+/// The text of each file called `name` that is in a directory of these files, or in one
+/// above it, by that directory. For what says how a language finds its packages.
+pub(crate) fn beside<'a>(
+    root: &Path,
+    files: impl Iterator<Item = &'a str>,
+    name: &str,
+) -> Vec<(String, String)> {
+    let mut directories: BTreeSet<&str> = BTreeSet::new();
+    for file in files {
+        let mut directory = above(file);
+        while directories.insert(directory) && !directory.is_empty() {
+            directory = above(directory);
+        }
+    }
+    let read = |directory: &str| {
+        let key = format!("{directory}/{name}");
+        let text = std::fs::read_to_string(inside(root, key.trim_start_matches('/'))?).ok()?;
+        Some((directory.to_string(), text))
+    };
+    let mut found: Vec<_> = directories.into_par_iter().filter_map(read).collect();
+    found.sort();
+    found
 }
 
 fn resolves_inside(root: &Path, path: &Path) -> bool {

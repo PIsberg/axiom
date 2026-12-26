@@ -89,10 +89,10 @@ the injection tables. Anything that inserts into one usually has to update the
 others.
 
 **Parsing is heuristics, not Tree-sitter.** `parse_file_content` dispatches on file
-extension: Rust has a line parser that walks lines and matches on shape. C and C++
-(`c_family.rs`), TypeScript and JavaScript (`script.rs`), Python (`python.rs`), Go
-(`go.rs`) and Java, Kotlin and Scala (`jvm.rs`) are read with their brackets matched, since a call and a prototype, or a test and any other
-call, look alike on a line. There is no Tree-sitter dependency in the workspace.
+extension: C and C++ (`c_family.rs`), TypeScript and JavaScript (`script.rs`), Python
+(`python.rs`), Go (`go.rs`), Rust (`rust.rs`) and Java, Kotlin and Scala (`jvm.rs`) are
+read as tokens with their brackets matched, since a call and a prototype, or a test and
+any other call, look alike on a line. There is no Tree-sitter dependency in the workspace.
 Going by lines has already produced javadoc text hijacking a class name, methods
 filed under the wrong nested type, `catch` clauses indexed as methods, and
 machine-absolute paths written into symbol names. Each of those is now pinned by
@@ -157,7 +157,12 @@ behind an import is of that package, so `go.rs` works out which declaration each
 once every file is read. A method is looked for in the type of the value it is called
 on where the source says that type, and by its name alone where it does not.
 
-Rust, Python, TypeScript, JavaScript, C and C++ go through `record_references`
+**So is Rust**, by its modules, `use` lines and manifests (`rust/names.rs`). A method of a
+value whose type is not written is any that could be called there: one that takes
+`self`, is visible, and is in a package this one needs. Checked against rust-analyzer on
+this repository, 5,476 of 5,509 real uses are edges, and 482 edges are none.
+
+Python, TypeScript, JavaScript, C and C++ go through `record_references`
 and `resolve_reference_edges`. References are collected per line while parsing,
 then, once the whole tree has been read, each is charged to the symbol whose code
 it is in and kept only if some indexed symbol answers to that name. Whose code a
@@ -344,7 +349,7 @@ never measured against anything.
 
 | Described | Reality |
 |---|---|
-| Tree-sitter parsing into normalised syntax nodes | Line-based heuristics per language. No Tree-sitter dependency. SCIP ingestion is the precise path instead. |
+| Tree-sitter parsing into normalised syntax nodes | A token reader per language. No Tree-sitter dependency. SCIP ingestion is the precise path instead. |
 | Tier 2 MicroVM snapshot engine: KVM/Firecracker, `<3MB vmlinux`, `userfaultfd` paging, `virtio-fs` DAX, `micro-init` over `AF_VSOCK` port 5200 | Not built. Those languages run as ordinary child processes on the host. |
 | Zero-syscall memory cycling via `MADV_DONTNEED` | Not built. There is no guest RAM to cycle. |
 | `<0.1ms` and `<15ms` sandbox latencies | A snippet is compiled and run. Rust median 220 ms on the development machine, or 125 ms when the compiled artifact is reused; `rustc` dominates. Measure with `axiom bench`. |

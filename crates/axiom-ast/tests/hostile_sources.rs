@@ -40,6 +40,22 @@ const NESTED: [(&str, &str, &str); 21] = [
     ("var (\n", ")\n", "b = 1"),
 ];
 
+/// What only nests in Rust, where a comment does as well.
+const NESTED_IN_RUST: [(&str, &str, &str); 12] = [
+    ("/*", "*/", ""),
+    ("fn() -> ", "", "u8"),
+    ("dyn A + ", "", "B"),
+    ("&'a mut ", "", "u8"),
+    ("use a::{a::{", "}}", "b"),
+    ("match a { a => { ", " } }", ""),
+    ("impl A for B { fn a() { ", " } }", ""),
+    ("macro_rules! a { () => { ", " } }", ""),
+    ("a!(|a| ", ")", "1"),
+    ("#[a(", ")]", ""),
+    ("if let Some(a) = a.a(|a| ", ")", "a"),
+    ("<a as ", ">::a", "b"),
+];
+
 /// The text is given to the parsers directly. Through the disk, this measures how
 /// long a virus scanner takes over such a file, which can be minutes.
 #[test]
@@ -67,7 +83,8 @@ fn read_nested(ext: &str) {
     };
     let index = indexed(&[(&format!("tests/deep.{ext}"), small)]);
     assert!(index.locate_source("a", small).is_ok(), "{ext}");
-    for (open, close, middle) in NESTED {
+    let of_rust = NESTED_IN_RUST.iter().filter(|_| ext == "rs");
+    for (open, close, middle) in NESTED.iter().chain(of_rust) {
         let closed = open.repeat(DEEP) + middle + &close.repeat(DEEP);
         let unclosed = open.repeat(DEEP) + middle;
         for text in [format!("const v = {closed};\n"), closed, unclosed] {
@@ -466,6 +483,175 @@ fn two_long_lists_do_not_multiply() {
                 count(DEEP, "\ta#.b()", "\n")
             ),
         ),
+        // Names in Rust: by `use`, by a glob of a glob, by an alias of an alias.
+        (
+            "rs",
+            format!(
+                "use {}::{{{}}};\n{}",
+                list("a#", "::"),
+                list("b#", ", "),
+                list("fn f#() { b#(); }", "\n")
+            ),
+        ),
+        (
+            "rs",
+            format!(
+                "{}\n{}",
+                list("use a#::*;", "\n"),
+                list("fn f#() { b#(); }", "\n")
+            ),
+        ),
+        (
+            "rs",
+            format!(
+                "{}\n{}",
+                (0..MANY)
+                    .map(|i| format!("mod m{i} {{ pub use super::m{}::*; }}\n", i + 1))
+                    .collect::<String>(),
+                list("fn f#() { m0::b#(); }", "\n")
+            ),
+        ),
+        (
+            "rs",
+            format!(
+                "{}\n{}",
+                (0..MANY)
+                    .map(|i| format!("type A{i} = A{};\n", i + 1))
+                    .collect::<String>(),
+                list("fn f#(a: A0) { a.b(); }", "\n")
+            ),
+        ),
+        (
+            "rs",
+            format!(
+                "{}\nfn f() {{ {} }}",
+                list("use a::b#;", "\n"),
+                count(DEEP, "a", "::")
+            ),
+        ),
+        (
+            "rs",
+            format!(
+                "use a::{long} as b;\nuse a::{} as c;\n{}",
+                format!("{}::", "a".repeat(500)).repeat(15) + "d",
+                list("fn f#() { b(); c(); }", "\n")
+            ),
+        ),
+        // One method of many types, by a trait or by itself, and one of many callers.
+        (
+            "rs",
+            format!(
+                "{}\n{}",
+                list("struct S#; impl S# { fn a(&self) {} }", "\n"),
+                list("fn f#(x: X) { x.a(); }", "\n")
+            ),
+        ),
+        (
+            "rs",
+            format!(
+                "struct S;\n{}\n{}",
+                list("trait T# { fn a(&self) {} } impl T# for S {}", "\n"),
+                list("fn f#(s: S) { s.a(); s.b(); }", "\n")
+            ),
+        ),
+        (
+            "rs",
+            format!(
+                "struct S;\n{}\n{}",
+                list("trait T# { fn a(&self) {} } impl<T> T# for T {}", "\n"),
+                list("fn f#(s: S) { s.a(); }", "\n")
+            ),
+        ),
+        (
+            "rs",
+            format!(
+                "trait T {{ fn a(&self); }}\n{}\n{}",
+                list("struct S#; impl T for S# { fn a(&self) {} }", "\n"),
+                list("fn f#(t: &dyn T) { t.a(); }", "\n")
+            ),
+        ),
+        (
+            "rs",
+            format!(
+                "struct S;\n{}\n{}",
+                list("impl A# for S { fn a#(&self) {} }", "\n"),
+                list("fn f#(s: S) {}", "\n")
+            ),
+        ),
+        (
+            "rs",
+            format!(
+                "{}\n{}",
+                list("#[cfg(a#)] fn a() {}", "\n"),
+                list("fn f#() { a(); }", "\n")
+            ),
+        ),
+        // What a value is, by many steps, in every block another one.
+        (
+            "rs",
+            format!(
+                "{}\nfn f() {{\n{}\n}}",
+                list("fn a() -> T# {}", "\n"),
+                count(DEEP, "if b { let x = a(); x.m#(); }", "\n")
+            ),
+        ),
+        (
+            "rs",
+            format!(
+                "{}\nfn f(s: S0) {{ s{}.a(); }}",
+                (0..MANY)
+                    .map(|i| format!("struct S{i} {{ n: S{} }}\n", i + 1))
+                    .collect::<String>(),
+                ".n".repeat(DEEP)
+            ),
+        ),
+        ("rs", format!("fn f() {{ a{}; }}", ".b(|x| x)".repeat(DEEP))),
+        (
+            "rs",
+            format!(
+                "fn f({}) {{ let ({}) = g(); {} }}",
+                count(DEEP, "a#: T#", ", "),
+                count(DEEP, "b#", ", "),
+                count(DEEP, "a#.c(); b#.c();", " ")
+            ),
+        ),
+        (
+            "rs",
+            format!(
+                "fn f() {{ match a {{ {} }} }}",
+                count(DEEP, "A#(x) | B#(x) => x.a(),", " ")
+            ),
+        ),
+        // All that is written above one thing or in it.
+        (
+            "rs",
+            format!("{} fn f() {{}}", count(DEEP, "#[a#(b = \"c#\")]", " ")),
+        ),
+        (
+            "rs",
+            format!(
+                "struct S<{}>;\n{}",
+                list("T#: A#", ", "),
+                list("impl S { fn f#(&self) -> Self { S } }", "\n")
+            ),
+        ),
+        (
+            "rs",
+            format!(
+                "macro_rules! m {{ () => {{ {} }} }}\n{}",
+                list("a#();", " "),
+                list("fn a#() { m!(); }", "\n")
+            ),
+        ),
+        ("rs", format!("const A: &str = r{}\";", "#".repeat(DEEP))),
+        (
+            "rs",
+            format!(
+                "struct S {{ {}: T }}\nfn f(s: S) {{ let x = s.{0}; {} }}",
+                "a".repeat(500),
+                list("x.b#();", " ")
+            ),
+        ),
         // What a class inherits.
         (
             "py",
@@ -516,4 +702,37 @@ fn two_long_lists_do_not_multiply() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// So many packages with so many dependencies are not followed one by one, and then a
+/// method of any of them can be meant.
+#[test]
+fn packages_that_all_need_each_other_come_to_an_end() {
+    const PACKAGES: usize = 700;
+    let needs: String = (0..PACKAGES).map(|i| format!("p{i} = \"1\"\n")).collect();
+    let mut files = Vec::new();
+    for i in 0..PACKAGES {
+        let toml = format!("[package]\nname = \"p{i}\"\n[dependencies]\n{needs}");
+        files.push((format!("p{i}/Cargo.toml"), toml));
+        let text = format!(
+            "pub struct S; impl S {{ pub fn a{i}(&self) {{}} }}\nfn f(x: X) {{ x.a0(); }}\n"
+        );
+        files.push((format!("p{i}/src/lib.rs"), text));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, text)| (&**name, &**text))
+        .collect();
+    let started = Instant::now();
+    let index = indexed(&files);
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        started.elapsed()
+    );
+    let node = index.get_symbol("p699/src/lib.rs::f").expect("it is there");
+    assert!(
+        node.dependencies
+            .contains(&"p0/src/lib.rs::S::a0".to_string())
+    );
 }

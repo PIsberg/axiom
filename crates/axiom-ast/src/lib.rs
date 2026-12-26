@@ -29,7 +29,9 @@ mod extents;
 mod go;
 mod jvm;
 mod jvm_uses;
+mod locals;
 mod python;
+mod rust;
 /// Ingesting a precise SCIP index in place of the heuristic parsers.
 pub mod scip_ingest;
 mod script;
@@ -399,6 +401,8 @@ pub struct AstIndex {
     modules: RwLock<HashMap<String, python::Module>>,
     /// The same for each Go file.
     go_files: RwLock<HashMap<String, go::File>>,
+    /// And for each Rust file.
+    rust_files: RwLock<HashMap<String, rust::File>>,
     /// File path to indexed symbols mapping
     file_to_symbols: RwLock<HashMap<String, Vec<String>>>,
     /// Type inheritance hierarchy (child type -> parent types / interfaces)
@@ -492,6 +496,7 @@ impl AstIndex {
             gives: RwLock::new(HashMap::new()),
             modules: RwLock::new(HashMap::new()),
             go_files: RwLock::new(HashMap::new()),
+            rust_files: RwLock::new(HashMap::new()),
             file_to_symbols: RwLock::new(HashMap::new()),
             type_hierarchy: RwLock::new(HashMap::new()),
             interface_implementors: RwLock::new(HashMap::new()),
@@ -2149,6 +2154,8 @@ impl AstIndex {
         modules.extend(taken(part.modules));
         let mut go_files = self.go_files.write().unwrap();
         go_files.extend(taken(part.go_files));
+        let mut rust_files = self.rust_files.write().unwrap();
+        rust_files.extend(taken(part.rust_files));
         let mut mentions = self.pending_refs.write().unwrap();
         mentions.extend(taken(part.pending_refs));
         let mut extents = self.extents.write().unwrap();
@@ -2375,12 +2382,12 @@ impl AstIndex {
     ///
     /// Java is excluded: `parse_jvm_content` already collects referenced type
     /// names and attaches them to its nodes, and doing it twice would double
-    /// the edges the Java tests pin. Go says itself which one a name means.
+    /// the edges the Java tests pin. Go and Rust say themselves which one a name means.
     ///
     /// Comments and string literals are stripped first. Matching raw text made
     /// every doc comment that named a function into a call of it.
     fn record_references(&self, file_path: &str, ext: &str, content: &str) {
-        if matches!(ext, "java" | "kt" | "scala" | "go") {
+        if matches!(ext, "java" | "kt" | "scala" | "go" | "rs") {
             return;
         }
 
@@ -2504,354 +2511,6 @@ impl AstIndex {
     /// as the language files with the extension `ext` are written in.
     pub fn strip_comments_and_strings(content: &str, ext: &str) -> String {
         strip::strip(content, ext)
-    }
-
-    /// A Rust symbol carries the type it is declared under.
-    ///
-    /// Keyed by file and short name alone, two impls in one file collide. This
-    /// repository declares `search` on both `AstIndex` and `ZoektIndex` in
-    /// `lib.rs`: the second overwrote the first, leaving one node holding the
-    /// second's dependencies and hash under a name an agent reads as the first.
-    /// The blast radius then missed a test that really fails, because
-    /// `looks_like_a_pattern` is called from `AstIndex::search` and the edge
-    /// went to a node that no longer existed.
-    ///
-    /// Modules are not tracked, so two same-named functions in two `mod` blocks
-    /// of one file still share a key. `symbol_lines` keeps every declaration
-    /// line for exactly that case, so the calls inside each are still charged
-    /// to the right key even when the key cannot tell them apart.
-    /// Whether a test attribute sits above the declaration on `line_no`.
-    ///
-    /// `#[test]` is conventionally written on its own line, so reading only the
-    /// declaration meant a Rust function counted as a test solely because its
-    /// name began with `test_`. This repository mostly does not name them that
-    /// way: 305 attributes over `crates/`, 95 with that prefix, so 210 of its
-    /// own tests were indexed as ordinary functions. That understated
-    /// `total_tests_in_repo` by a factor of three, and worse, made those tests
-    /// unselectable, because the blast-radius walk only records a node whose
-    /// kind is `test`. A test the selector cannot see is a recall failure, and
-    /// recall is the direction that reports a pass for code that never ran.
-    ///
-    /// The walk stops at the first line that is neither an attribute, a doc
-    /// comment, nor blank, so a function does not inherit the annotation of
-    /// whatever happens to sit above it. `lines` is the comment- and
-    /// string-stripped text, which is what keeps an attribute written inside a
-    /// fixture string from counting; this repository writes a great deal of
-    /// Rust inside string literals.
-    ///
-    /// The JVM parser has read its `@Test` this way all along; this is the same
-    /// rule for Rust.
-    fn rust_test_attribute_above(lines: &[&str], line_no: usize) -> bool {
-        let above = lines[Self::above_start(lines, line_no)..line_no].join(" ");
-        above.split('#').any(|attribute| {
-            // The path of the attribute: `tokio::test` in `[tokio::test(...)]`.
-            let path: String = attribute
-                .trim_start()
-                .trim_start_matches('[')
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | ':'))
-                .collect();
-            let name = path.rsplit("::").next().unwrap_or("");
-            // `test`, and the ones named after it: rstest, test_case,
-            // wasm_bindgen_test, proptest.
-            matches!(name, "bench" | "quickcheck") || name.contains("test")
-        })
-    }
-
-    fn parse_rust_content(&self, file_path: &str, content: &str, nodes_count: &mut usize) {
-        let mut uses = Vec::new();
-
-        // Braces are counted on comment- and string-stripped text: a brace in a
-        // format string would otherwise open a block that never closes, and
-        // every function below it would be filed under the wrong type.
-        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
-        let counted: Vec<&str> = clean.lines().collect();
-        let raw: Vec<&str> = content.lines().collect();
-        let mut owner_stack: Vec<(String, usize)> = Vec::new();
-        let mut depth: usize = 0;
-
-        for (line_no, line) in content.lines().enumerate() {
-            let braces = counted.get(line_no).copied().unwrap_or("");
-            let trimmed = line.trim();
-            // What counts as a declaration is read from the stripped text, not
-            // from the raw line. A repository whose subject is parsing writes
-            // source inside string literals constantly, and matching the raw
-            // line indexed those fixtures: `blast_radius.rs::looks_like_a_pattern`
-            // existed as a symbol because a test writes a Rust fixture as a
-            // string. That is not only a larger index. It made the real
-            // `looks_like_a_pattern` ambiguous, so `axiom symbol` refused a
-            // real function by its real name.
-            //
-            // The raw line is still what gets stored, so a signature keeps the
-            // string a declaration genuinely contains.
-            let decl = braces.trim();
-
-            let opens = braces.matches('{').count();
-            let closes = braces.matches('}').count();
-
-            if !(trimmed.is_empty()
-                || trimmed.starts_with("//")
-                || trimmed.starts_with("/*")
-                || trimmed.starts_with('*')
-                || trimmed.starts_with("*/"))
-            {
-                if let Some(owner) = Self::rust_owner_opened_by(decl) {
-                    if decl.contains("trait ") {
-                        let symbol = Self::rust_symbol_in(file_path, &owner_stack, &owner);
-                        self.index_node_at(
-                            &symbol,
-                            "trait",
-                            trimmed,
-                            &Self::body_of(&raw, &counted, line_no),
-                            uses.clone(),
-                            Some((line_no, line_no)),
-                        );
-                        *nodes_count += 1;
-                    } else if (decl.starts_with("impl ")
-                        || decl.starts_with("impl<")
-                        || decl.contains(" impl ")
-                        || decl.contains(" impl<"))
-                        && decl.contains(" for ")
-                    {
-                        let after_impl = if let Some(pos) = decl.find("impl") {
-                            decl[pos + 4..].trim_start()
-                        } else {
-                            ""
-                        };
-                        let after_gen = Self::skip_angle_group(after_impl);
-                        let parts: Vec<&str> = after_gen.split(" for ").collect();
-                        if parts.len() == 2 {
-                            let tr = parts[0].split('<').next().unwrap_or(parts[0]).trim();
-                            let tr_name = tr.rsplit("::").next().unwrap_or(tr).trim();
-                            let tokens: Vec<&str> = parts[1].split_whitespace().collect();
-                            let mut st_name = "";
-                            let mut raw_st = "";
-                            for tok in tokens {
-                                let clean = tok
-                                    .trim_matches(|c: char| {
-                                        c == '&'
-                                            || c == '*'
-                                            || c == '{'
-                                            || c == '('
-                                            || c == ')'
-                                            || c == ';'
-                                    })
-                                    .split('<')
-                                    .next()
-                                    .unwrap_or(tok)
-                                    .trim();
-                                if clean.starts_with('\'')
-                                    || clean == "mut"
-                                    || clean == "const"
-                                    || clean.is_empty()
-                                {
-                                    continue;
-                                }
-                                let ident = clean.rsplit("::").next().unwrap_or(clean).trim();
-                                if Self::is_valid_identifier(ident) {
-                                    st_name = ident;
-                                    raw_st = clean;
-                                    break;
-                                }
-                            }
-                            if Self::is_valid_identifier(tr_name)
-                                && Self::is_valid_identifier(st_name)
-                            {
-                                self.register_inheritance(st_name, tr_name);
-                                if tr != tr_name || raw_st != st_name {
-                                    self.register_inheritance(raw_st, tr);
-                                }
-                            }
-                        }
-                    }
-                    owner_stack.push((owner, depth + opens.max(1)));
-                } else if decl.starts_with("use ") {
-                    uses.push(decl.replace("use ", "").replace(';', "").trim().to_string());
-                } else if decl.contains("fn ") {
-                    let before_paren = decl
-                        .split('(')
-                        .next()
-                        .unwrap_or("")
-                        .split('{')
-                        .next()
-                        .unwrap_or("");
-                    let before_gen = before_paren.split('<').next().unwrap_or("");
-                    let words: Vec<&str> = before_gen.split_whitespace().collect();
-                    if words.len() >= 2 && words[words.len() - 2] == "fn" {
-                        let name = words[words.len() - 1].trim();
-                        if Self::is_valid_identifier(name) {
-                            let symbol = Self::rust_symbol_in(file_path, &owner_stack, name);
-                            let is_test = name.starts_with("test_")
-                                || Self::rust_test_attribute_above(&counted, line_no);
-                            let kind = if is_test { "test" } else { "function" };
-
-                            self.index_node_at(
-                                &symbol,
-                                kind,
-                                trimmed,
-                                &Self::body_of(&raw, &counted, line_no),
-                                uses.clone(),
-                                Some((line_no, line_no)),
-                            );
-                            *nodes_count += 1;
-                        }
-                    }
-                } else if decl.contains("struct ")
-                    || decl.contains("enum ")
-                    || decl.contains("trait ")
-                {
-                    let before_body = decl
-                        .split('{')
-                        .next()
-                        .unwrap_or("")
-                        .split(';')
-                        .next()
-                        .unwrap_or("");
-                    let before_gen = before_body.split('<').next().unwrap_or("");
-                    let words: Vec<&str> = before_gen.split_whitespace().collect();
-                    if words.len() >= 2 {
-                        let prev = words[words.len() - 2];
-                        if prev == "struct" || prev == "enum" || prev == "trait" {
-                            let name = words[words.len() - 1].trim();
-                            if Self::is_valid_identifier(name) {
-                                let kind = if prev == "trait" {
-                                    "trait"
-                                } else if prev == "enum" {
-                                    "enum"
-                                } else {
-                                    "struct"
-                                };
-                                let symbol = Self::rust_symbol_in(file_path, &owner_stack, name);
-                                self.index_node_at(
-                                    &symbol,
-                                    kind,
-                                    trimmed,
-                                    &Self::body_of(&raw, &counted, line_no),
-                                    uses.clone(),
-                                    Some((line_no, line_no)),
-                                );
-                                *nodes_count += 1;
-                            }
-                        }
-                    }
-                }
-            }
-
-            depth += opens;
-            depth = depth.saturating_sub(closes);
-            while let Some((_, closes_at)) = owner_stack.last() {
-                if depth < *closes_at {
-                    owner_stack.pop();
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    /// The type whose methods a line opens, when it opens one.
-    ///
-    /// `impl Foo`, `impl<T> Foo<T>`, `impl Trait for Foo` and `trait Foo` all
-    /// name the owner of the methods below them. The generic list is skipped
-    /// with a depth counter rather than split on the closing angle, because
-    /// `impl<T: Into<String>> Foo` closes two of them before the type starts.
-    /// A Rust symbol key, scoped by every block it sits inside.
-    ///
-    /// Joining the whole stack rather than taking its top is what makes two
-    /// modules declaring the same function two symbols. Before this, both were
-    /// `file.rs::helper`, the second `index_node_at` overwrote the first, and
-    /// the surviving node carried the second declaration's hash under a name
-    /// that reads as either. A verdict cache keys on that hash, so a change to
-    /// the first would not have moved it: a pass reported for code that changed,
-    /// which is exactly what `closure_hash` returning `Option` exists to
-    /// prevent, arriving by a route where the closure still looks complete.
-    ///
-    /// `#[cfg]`-guarded twins remain one key on purpose. `#[cfg(windows)] fn
-    /// worth_retrying` and its `#[cfg(unix)] `sibling are one name in one scope,
-    /// and only one of them is ever compiled, so a single node with both
-    /// declaration lines recorded is the honest answer rather than a gap.
-    fn rust_symbol_in(file_path: &str, owners: &[(String, usize)], name: &str) -> String {
-        if owners.is_empty() {
-            return format!("{file_path}::{name}");
-        }
-        // More of them than this are too long for a key, however short each is.
-        let owners = owners.iter().take(Self::LONGEST_KEY / "a::".len() + 1);
-        let scope: Vec<&str> = owners.map(|(o, _)| o.as_str()).collect();
-        format!("{}::{}::{}", file_path, scope.join("::"), name)
-    }
-
-    fn rust_owner_opened_by(trimmed: &str) -> Option<String> {
-        // `mod foo;` declares a module in another file and opens no scope here,
-        // so it must not become an owner: doing so would file every symbol
-        // below it under a module whose body is somewhere else.
-        if trimmed.ends_with(';') {
-            return None;
-        }
-
-        let after_keyword = [
-            "impl",
-            "trait",
-            "pub trait",
-            "pub(crate) trait",
-            "mod",
-            "pub mod",
-            "pub(crate) mod",
-        ]
-        .iter()
-        // `implements_something()` also starts with `impl`. A declaration
-        // is followed by a space or by its generic list, never by more
-        // identifier.
-        .filter_map(|kw| trimmed.strip_prefix(*kw))
-        .find(|rest| rest.starts_with(' ') || rest.starts_with('<'))?;
-
-        let rest = Self::skip_angle_group(after_keyword.trim_start()).trim_start();
-        // `impl Trait for Type`: the methods belong to the type, which is what
-        // a caller changing one of them would name.
-        let target = match rest.rfind(" for ") {
-            Some(at) => &rest[at + " for ".len()..],
-            None => rest,
-        };
-
-        let tokens: Vec<&str> = target.split_whitespace().collect();
-        for tok in tokens {
-            let clean = tok
-                .trim_matches(|c: char| {
-                    c == '&' || c == '*' || c == '{' || c == '(' || c == ')' || c == ';'
-                })
-                .split('<')
-                .next()
-                .unwrap_or(tok)
-                .trim();
-            if clean.starts_with('\'') || clean == "mut" || clean == "const" || clean.is_empty() {
-                continue;
-            }
-            let ident = clean.rsplit("::").next().unwrap_or(clean).trim();
-            if Self::is_valid_identifier(ident) {
-                return Some(ident.to_string());
-            }
-        }
-        None
-    }
-
-    /// Everything after a leading generic list, with nesting counted.
-    fn skip_angle_group(s: &str) -> &str {
-        if !s.starts_with('<') {
-            return s;
-        }
-        let mut depth = 0usize;
-        for (i, c) in s.char_indices() {
-            match c {
-                '<' => depth += 1,
-                '>' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return &s[i + 1..];
-                    }
-                }
-                _ => {}
-            }
-        }
-        s
     }
 
     /// Identifiers appearing immediately before an opening parenthesis, i.e. the
@@ -3198,6 +2857,7 @@ impl AstIndex {
             gives: RwLock::new(HashMap::new()),
             modules: RwLock::new(HashMap::new()),
             go_files: RwLock::new(HashMap::new()),
+            rust_files: RwLock::new(HashMap::new()),
             sources: RwLock::new(sources),
             recorded: RwLock::new(payload.recorded.into_iter().collect()),
             saved_as: RwLock::new(saved_as),
@@ -3967,11 +3627,9 @@ mod stripping {
 
     /// Stripping must not move a line.
     ///
-    /// Two things read the result by line number: `record_references` charges a
-    /// call to the last symbol declared above it, and `parse_rust_content`
-    /// counts braces to know which type a method belongs to. A swallowed
-    /// newline files everything below it under the wrong symbol, silently and
-    /// for the rest of the file.
+    /// The result is read by line number: `record_references` charges a call to
+    /// the symbol whose lines it is on. A swallowed newline files everything
+    /// below it under the wrong symbol, silently and for the rest of the file.
     #[test]
     fn stripping_preserves_every_line() {
         let cases: [(&str, &str, &str); 7] = [
