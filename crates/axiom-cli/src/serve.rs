@@ -4,20 +4,63 @@
 //! because an agent that changes a symbol and then asks about it means the
 //! symbol as changed. A ping is the exception. It asks whether anybody is there,
 //! and a client that gets no answer while a test suite runs closes the session.
+//! So is a cancellation, which is about a request that runs or waits.
 
 use axiom_core::AxiomMcpServer;
 use axiom_core::mcp::{JsonRpcRequest, JsonRpcResponse};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+/// The requests that somebody still waits for, by their ids.
+#[derive(Default)]
+struct Wanted {
+    waiting: Vec<Value>,
+    running: Option<Value>,
+}
+
+impl Wanted {
+    /// Whether this one, whose turn it is, is to run. One with no id cannot be cancelled.
+    fn begin(&mut self, id: Option<&Value>) -> bool {
+        axiom_vmm::native::cancel_commands(false);
+        let Some(id) = id else { return true };
+        let Some(at) = self.waiting.iter().position(|waits| waits == id) else {
+            return false;
+        };
+        self.running = Some(self.waiting.remove(at));
+        true
+    }
+
+    /// Whether the one that ran is to be answered.
+    fn end(&mut self) -> bool {
+        self.running.take().is_some()
+    }
+
+    /// The commands of the one that runs are ended, and one that waits never begins. One
+    /// that has been answered, or that never was, is no concern of what runs now.
+    fn cancel(&mut self, id: &Value) {
+        if self.running.as_ref() == Some(id) {
+            self.running = None;
+            axiom_vmm::native::cancel_commands(true);
+        }
+        self.waiting.retain(|waits| waits != id);
+    }
+}
 
 /// Answer what arrives on stdin until it closes, and what arrived before that.
 pub async fn run(server: Arc<AxiomMcpServer>) -> anyhow::Result<()> {
     let (queue, mut requests) = unbounded_channel::<JsonRpcRequest>();
-    let reader = std::thread::spawn(move || read(&queue));
+    let wanted = Arc::new(Mutex::new(Wanted::default()));
+    let reader = std::thread::spawn({
+        let wanted = wanted.clone();
+        move || read(&queue, &wanted)
+    });
 
     while let Some(request) = requests.recv().await {
+        if !wanted.lock().unwrap().begin(request.id.as_ref()) {
+            continue;
+        }
         // A message with no id is a notification, and a notification draws no
         // reply. Answering `notifications/initialized` is a protocol violation
         // that a strict client rejects.
@@ -28,7 +71,7 @@ pub async fn run(server: Arc<AxiomMcpServer>) -> anyhow::Result<()> {
             async move { server.handle_request(request).await },
         );
         let response = response.await;
-        if id.is_some() {
+        if wanted.lock().unwrap().end() {
             send(&response)?;
         }
     }
@@ -36,7 +79,7 @@ pub async fn run(server: Arc<AxiomMcpServer>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn read(queue: &UnboundedSender<JsonRpcRequest>) -> io::Result<()> {
+fn read(queue: &UnboundedSender<JsonRpcRequest>, wanted: &Mutex<Wanted>) -> io::Result<()> {
     for line in io::stdin().lock().split(b'\n') {
         let line = line?;
         if line.trim_ascii().is_empty() {
@@ -56,7 +99,14 @@ fn read(queue: &UnboundedSender<JsonRpcRequest>) -> io::Result<()> {
             Ok(request) if request.method == "ping" && request.id.is_some() => {
                 send(&AxiomMcpServer::pong(id))?;
             }
+            Ok(request) if request.method == "notifications/cancelled" => {
+                let params = request.params.unwrap_or_default();
+                if let Some(id) = params.get("requestId") {
+                    wanted.lock().unwrap().cancel(id);
+                }
+            }
             Ok(request) => {
+                wanted.lock().unwrap().waiting.extend(request.id.clone());
                 if queue.send(request).is_err() {
                     break;
                 }

@@ -130,6 +130,97 @@ fn a_ping_is_answered_while_a_tool_runs() {
     assert_eq!(responses[0]["result"], serde_json::json!({}));
 }
 
+fn run_tests(id: u32, command: &str) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": { "name": "axiom_run_tests", "arguments": { "command": command } }
+    })
+    .to_string()
+}
+
+fn cancelled(id: u32) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": id, "reason": "the user pressed escape" }
+    })
+    .to_string()
+}
+
+/// A client that took back a request got the answer all the same, when the command ended,
+/// and what it asked next waited for that (#144).
+#[test]
+fn a_request_that_is_taken_back_ends_what_it_runs_and_is_not_answered() {
+    let dir = std::env::temp_dir().join(format!("axiom-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".axiom")).expect("create the workspace");
+    let long = if cfg!(windows) {
+        "echo 1> started & ping -n 31 127.0.0.1 & echo 1> ended"
+    } else {
+        "touch started; sleep 30; touch ended"
+    };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .arg("serve")
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn axiom serve");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut say = |line: &str| writeln!(stdin, "{line}").expect("write");
+
+    say(&run_tests(1, long));
+    let waited = std::time::Instant::now();
+    while !dir.join("started").exists() {
+        assert!(waited.elapsed() < Duration::from_secs(20), "it never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let taken_back = std::time::Instant::now();
+    say(&cancelled(1));
+    // One that is over, or that never was, is no reason to end what comes after it.
+    say(&run_tests(2, "echo two"));
+    say(&cancelled(1));
+    say(&cancelled(77));
+    say(&run_tests(3, "echo three"));
+    drop(stdin);
+
+    let out = child.wait_with_output().expect("wait for serve");
+    let took = taken_back.elapsed();
+    let answers: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a response"))
+        .collect();
+    let ids: Vec<_> = answers.iter().map(|r| r["id"].clone()).collect();
+    assert_eq!(ids, [2, 3], "{answers:#?}");
+    for (answer, said) in answers.iter().zip(["two", "three"]) {
+        assert!(answer.to_string().contains(said), "{answer}");
+    }
+    assert!(took < Duration::from_secs(15), "it took {took:?}");
+    assert!(!dir.join("ended").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One that waits for its turn never gets it, so a change that was taken back is not made.
+#[test]
+fn a_request_that_is_taken_back_before_its_turn_does_not_run() {
+    let made = std::env::temp_dir().join(format!("axiom-not-made-{}", std::process::id()));
+    let _ = std::fs::remove_file(&made);
+    let slow = if cfg!(windows) {
+        "ping -n 4 127.0.0.1"
+    } else {
+        "sleep 3"
+    };
+    let responses = serve(&[
+        &run_tests(1, slow),
+        &run_tests(2, &format!("echo 1> \"{}\"", made.display())),
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+        &cancelled(2),
+    ]);
+    let ids: Vec<_> = responses.iter().map(|r| r["id"].clone()).collect();
+    assert_eq!(ids, [1, 3], "{responses:#?}");
+    assert!(!made.exists(), "it ran");
+}
+
 /// A WebAssembly guest runs inside the server, and it inherited the server's
 /// stdout, which is the channel these replies arrive on. It never got as far as
 /// writing there: the WASI call it printed with took the process down first, so

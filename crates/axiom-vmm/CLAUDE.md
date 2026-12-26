@@ -99,6 +99,11 @@ grace after the child exits rather than to EOF, because a surviving grandchild h
 draining to EOF turned a two-second deadline into sixty. `Finished.drained` records when output
 may be short for that reason. `tests/process_tree.rs` pins it.
 
+A cancelled request ends the same way (#144). `cancel_commands` is one switch for the process, because
+`axiom serve` runs one request at a time, and `run_with_timeout` then answers with an error and never with
+`timed_out`, which would say something about the command. A command that does not go through it cannot be
+cancelled; a WebAssembly guest runs to its own deadline.
+
 `tests/eval_deadline.rs` passes its own two-second deadline to `native::evaluate` and never reads
 the environment variable, so raising `AXIOM_EVAL_TIMEOUT_SECS` in CI does not weaken the guard.
 

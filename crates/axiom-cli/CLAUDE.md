@@ -82,8 +82,11 @@ such a worktree.
 ## `serve` always answers
 
 `src/serve.rs` reads on a thread of its own and handles one request at a time in the order they came,
-since a question asked after a change means the code as changed. Only a ping overtakes: a client uses
-it to find out whether the server is alive, and it used to wait behind a running test suite. A request
+since a question asked after a change means the code as changed. A ping overtakes: a client uses
+it to find out whether the server is alive, and it used to wait behind a running test suite. So does
+`notifications/cancelled` (#144): the commands of the request that runs are ended, one that waits is never
+begun, and neither is answered. `Wanted` holds the ids, so that cancelling one that was answered already
+does not end what runs now. A request
 that panics, a line that is not text and a message with no method each get an error with the id they
 came with, if there was one, and the session goes on. `tests/serve_protocol.rs` pins it.
 
