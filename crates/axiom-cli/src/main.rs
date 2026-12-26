@@ -54,12 +54,16 @@ enum Commands {
     CacheValidate {
         #[arg(short, long, default_value = ".")]
         path: String,
-        /// The project's own test command, run once per mutation.
-        #[arg(short, long, default_value = "cargo test")]
+        /// The project's own test command, run once per mutation. It has to go on after a
+        /// failure, or the tests that it did not get to look as if they had passed.
+        #[arg(short, long, default_value = "cargo test --no-fail-fast")]
         test_command: String,
         /// How many symbols to mutate. Each one costs a full test run.
         #[arg(short, long, default_value_t = 5)]
         samples: usize,
+        /// Mutate this one, and no samples. Can be given more than once.
+        #[arg(long)]
+        symbol: Vec<String>,
         #[arg(short, long, default_value_t = 1)]
         depth: usize,
     },
@@ -379,9 +383,10 @@ async fn main() -> Result<()> {
             path,
             test_command,
             samples,
+            symbol,
             depth,
         } => {
-            run_cache_validate(&path, &test_command, samples, depth)?;
+            run_cache_validate(&path, &test_command, samples, &symbol, depth)?;
         }
 
         Commands::CacheAudit { path, depth } => {
@@ -1753,7 +1758,21 @@ enum Outcome {
         missed_by_closure: Vec<String>,
         missed_by_blast_radius: Vec<String>,
         total_failed: usize,
+        /// How many of those are in the index as no test.
+        unknown: usize,
+        by_depth: [Reach; DEEPEST],
     },
+}
+
+/// How far the blast radius is followed to say what each depth would have given.
+const DEEPEST: usize = 8;
+
+/// What a blast radius has at one depth.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Reach {
+    /// The tests in it that failed.
+    failed: usize,
+    selected: usize,
 }
 
 /// Break a symbol, run the project's own tests, and compare what failed against
@@ -1765,6 +1784,7 @@ fn run_cache_validate(
     path: &str,
     test_command: &str,
     samples: usize,
+    named: &[String],
     depth: usize,
 ) -> anyhow::Result<()> {
     let root = std::path::Path::new(path);
@@ -1841,13 +1861,17 @@ fn run_cache_validate(
         return Ok(());
     }
 
-    let stride = (mutable.len() / samples.max(1)).max(1);
-    let chosen: Vec<String> = mutable
-        .iter()
-        .step_by(stride)
-        .take(samples)
-        .cloned()
-        .collect();
+    let mut chosen: Vec<String> = Vec::new();
+    for symbol in named {
+        let Some(node) = index.get_symbol(symbol) else {
+            anyhow::bail!("{symbol} names no symbol of this tree, or more than one");
+        };
+        chosen.push(node.symbol_path);
+    }
+    if chosen.is_empty() {
+        let stride = (mutable.len() / samples.max(1)).max(1);
+        chosen = mutable.into_iter().step_by(stride).take(samples).collect();
+    }
 
     // The suite as it is, before anything is broken. A test that is red already
     // fails under every mutation too, and would be reported each time as one the
@@ -1873,6 +1897,8 @@ fn run_cache_validate(
     let mut skipped = 0usize;
     let mut closure_holes: Vec<(String, String)> = Vec::new();
     let mut radius_holes: Vec<(String, String)> = Vec::new();
+    let (mut all_failed, mut all_unknown) = (0usize, 0usize);
+    let mut all_by_depth = [Reach::default(); DEEPEST];
 
     for (n, symbol) in chosen.iter().enumerate() {
         use std::io::Write;
@@ -1904,8 +1930,16 @@ fn run_cache_validate(
                 missed_by_closure,
                 missed_by_blast_radius,
                 total_failed,
+                unknown,
+                by_depth,
             }) => {
                 produced_failure += 1;
+                all_failed += total_failed;
+                all_unknown += unknown;
+                for (all, one) in all_by_depth.iter_mut().zip(by_depth) {
+                    all.failed += one.failed;
+                    all.selected += one.selected;
+                }
                 println!(
                     "{total_failed} failed, {} missed by closure, {} by blast radius",
                     missed_by_closure.len(),
@@ -1936,6 +1970,25 @@ fn run_cache_validate(
         println!(" code being mutated.");
         return Ok(());
     }
+
+    println!(" What the blast radius has of the {all_failed} tests that failed, by depth:");
+    let last = all_by_depth[DEEPEST - 1];
+    let grows = all_by_depth.iter().position(|reach| *reach == last);
+    for (n, reach) in all_by_depth[..=grows.unwrap_or(0)].iter().enumerate() {
+        let percent = reach.failed * 100 / all_failed;
+        let mean = reach.selected as f64 / produced_failure as f64;
+        println!(
+            "   depth {}: {:>4} of {all_failed} ({percent}%), and {mean:>5.1} of {}{}",
+            n + 1,
+            reach.failed,
+            tests.len(),
+            [" tests to run for a change", ""][n.min(1)]
+        );
+    }
+    if all_unknown > 0 {
+        println!("   {all_unknown} of them are in the index as no test, so no depth has them.");
+    }
+    println!();
 
     if radius_holes.is_empty() {
         println!(" Blast radius: every failing test was selected.");
@@ -2002,13 +2055,20 @@ fn mutate_and_run(
     }
 
     let canonical = node.symbol_path;
-    let selected: std::collections::HashSet<String> = index
-        .compute_blast_radius(&canonical, depth)
-        .map(|r| r.impacted_tests.into_iter().collect())
-        .unwrap_or_default();
+    let radius = |depth: usize| {
+        let radius = index.compute_blast_radius(&canonical, depth);
+        radius.map(|r| r.impacted_tests).unwrap_or_default()
+    };
+    let selected = radius(depth);
+    let survey: Vec<Vec<String>> = (1..=DEEPEST).map(radius).collect();
+    let mut by_depth = [Reach::default(); DEEPEST];
+    for (reach, tests) in by_depth.iter_mut().zip(&survey) {
+        reach.selected = tests.len();
+    }
 
     let mut missed_by_closure = Vec::new();
     let mut missed_by_blast_radius = Vec::new();
+    let mut unknown = 0;
 
     for name in &failed {
         // A failing test is reported by its short name, and several indexed
@@ -2017,14 +2077,12 @@ fn mutate_and_run(
         // the confident wrong answer this tool exists to catch.
         let matching: Vec<&String> = closures
             .keys()
-            .filter(|k| {
-                k.rsplit([':', '#', '.'])
-                    .next()
-                    .map(|s| s == name)
-                    .unwrap_or(false)
-            })
+            .filter(|key| key.rsplit([':', '#', '.']).next() == Some(name))
             .collect();
         if matching.is_empty() {
+            unknown += 1;
+            missed_by_closure.push(name.clone());
+            missed_by_blast_radius.push(name.clone());
             continue;
         }
         if !matching
@@ -2033,15 +2091,19 @@ fn mutate_and_run(
         {
             missed_by_closure.push(name.clone());
         }
-        if !matching.iter().any(|k| {
-            selected.contains(*k)
-                || selected.iter().any(|s| {
-                    s == *k
-                        || s.ends_with(&format!("::{}", name))
-                        || k.starts_with(&format!("{}::", s))
-                })
-        }) {
+        // A type is listed for the tests in it that no symbol stands for.
+        let has_it = |tests: &[String]| {
+            let is_it = |test: &String| {
+                let is_in = |key: &&&String| **key == test || key.starts_with(&format!("{test}::"));
+                matching.iter().any(|key| is_in(&key))
+            };
+            tests.iter().any(is_it)
+        };
+        if !has_it(&selected) {
             missed_by_blast_radius.push(name.clone());
+        }
+        for (reach, tests) in by_depth.iter_mut().zip(&survey) {
+            reach.failed += usize::from(has_it(tests));
         }
     }
 
@@ -2049,6 +2111,8 @@ fn mutate_and_run(
         missed_by_closure,
         missed_by_blast_radius,
         total_failed: failed.len(),
+        unknown,
+        by_depth,
     }))
 }
 

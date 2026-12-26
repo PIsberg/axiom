@@ -19,6 +19,11 @@ is red already is left out, and a project that does not compile is refused.
 `tests/cache_validate_blames_only_what_it_broke.rs` pins the last one, because two red tests were
 reported as 20 holes in the graph.
 
+A test that failed and that the index does not know as a test counts as missed. It used to be passed over,
+which made the graph look best where it was blind. The table of depths at the end is from the same runs, so
+what a deeper radius costs in tests stands beside what it finds. The test command has to have
+`--no-fail-fast` or the like, since a test that did not get to run looks like one that passed.
+
 What it says about this repository is not flattering, and the README says so too. On 2026-12-24,
 `--samples 10 --depth 2` broke 240 tests with nine of its ten mutations and the blast radius had picked
 84 of them. An earlier run found none missing, on six mutations of a tree with 54 tests.
