@@ -127,8 +127,10 @@ small, confident impacted set with the tests that actually cover it missing. Tha
 failure, and the fifth idea in the root CLAUDE.md is explicit about which direction is unsafe.
 
 An attribute makes a test when the last part of its path is `bench`, `quickcheck` or has `test` in it
-(`makes_test`). The list used to be three spellings with their closing bracket, so
-`#[tokio::test(flavor = "multi_thread")]` and `#[rstest]` made ordinary functions.
+(`makes_test`), in a `cfg_attr` too, and `quickcheck! { ... }` makes one of each function in it. The list used to be
+three spellings with their closing bracket, so `#[tokio::test(flavor = "multi_thread")]` and `#[rstest]` made ordinary
+functions. A name that starts with `test_` made a test until 2026-12-27, and three functions of this repository were
+tests that no runner knows. It counts beside an attribute that is not known here, and for nothing else.
 `tests/rust_tests_are_recognised.rs` pins both directions, a fixture in a string literal and a function
 that follows a test included.
 

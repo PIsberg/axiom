@@ -53,6 +53,15 @@ struct Scope {
     one: Option<usize>,
 }
 
+/// Whether the attributes of a function make a test of it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Test {
+    No,
+    /// One of them is not known here and can, so its name has to say.
+    ByName,
+    Yes,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum What {
     Type,
@@ -202,6 +211,8 @@ struct Reader<'a> {
     open: Vec<Open>,
     /// The names of methods that are charged by the value they are called on.
     charged: HashSet<usize>,
+    /// Up to where each function is a test, since `quickcheck!` makes one of it.
+    tests_until: usize,
 }
 
 /// What a number is that does not say it.
@@ -686,14 +697,55 @@ impl Text {
         names
     }
 
-    /// Whether the attribute in the bracket at `open` makes a test of a function.
-    fn makes_test(&self, open: usize) -> bool {
-        let path = self.path(open + 1).map(|(path, ..)| path);
-        let last = path.and_then(|path| path.into_iter().next_back());
+    /// Whether the attribute that is written at `at` makes a test of a function.
+    fn makes_test(&self, at: usize, deep: usize) -> Test {
+        // Those of the compiler.
+        const OWN: &[&str] = &[
+            "allow",
+            "cfg",
+            "cfg_attr",
+            "cold",
+            "deny",
+            "deprecated",
+            "doc",
+            "expect",
+            "export_name",
+            "forbid",
+            "inline",
+            "link_section",
+            "must_use",
+            "no_mangle",
+            "rustfmt",
+            "should_panic",
+            "target_feature",
+            "track_caller",
+            "unsafe",
+            "warn",
+        ];
+        let path = self.path(at).map(|(path, ..)| path).unwrap_or_default();
+        let (Some(first), Some(last)) = (path.first(), path.last()) else {
+            return Test::No;
+        };
+        if first == "cfg_attr" && self.is(at + 1, '(') && deep < 4 {
+            // The condition, and then the attributes that it is for.
+            let end = self.past(at + 1).map_or(0, |past| past - 1);
+            let mut found = Test::No;
+            let mut at = at + 2;
+            while at < end {
+                if self.is(at, ',') {
+                    found = found.max(self.makes_test(at + 1, deep + 1));
+                }
+                at = self.over(at);
+            }
+            return found;
+        }
         // `test`, and the ones named after it: rstest, test_case, wasm_bindgen_test.
-        last.is_some_and(|name| {
-            matches!(name.as_str(), "bench" | "quickcheck") || name.contains("test")
-        })
+        match OWN.contains(&first.as_str()) {
+            true => Test::No,
+            false if last.contains("test") => Test::Yes,
+            false if matches!(last.as_str(), "bench" | "quickcheck") => Test::Yes,
+            false => Test::ByName,
+        }
     }
 
     /// What the literal at `i` holds, without its quotes.
@@ -773,10 +825,13 @@ impl Reader<'_> {
     }
 
     /// What is between items is given to a macro, which can declare what it is given.
-    fn between(&self, at: usize) -> usize {
+    fn between(&mut self, at: usize) -> usize {
         let text = &self.text;
         let bracket = match text.path(at) {
-            Some((_, past, _)) if text.is(past, '!') => {
+            Some((path, past, _)) if text.is(past, '!') => {
+                if path.last().is_some_and(|name| name.contains("quickcheck")) {
+                    self.tests_until = text.over(past + 1);
+                }
                 past + 1 + usize::from(text.name(past + 1).is_some())
             }
             _ => at,
@@ -809,9 +864,9 @@ impl Reader<'_> {
         if self.open.len() > MOST_OPEN {
             return None;
         }
-        let (mut i, mut is_test) = (at, false);
+        let (mut i, mut test) = (at, Test::No);
         while text.is(i, '#') && text.is(i + 1, '[') {
-            is_test |= text.makes_test(i + 1);
+            test = test.max(text.makes_test(i + 2, 0));
             i = text.past(i + 1)?;
         }
         let start = i;
@@ -847,7 +902,7 @@ impl Reader<'_> {
         }
         let here = Here { at, start, word: i };
         match text.word(i)?.as_str() {
-            "fn" => self.function(here, is_test),
+            "fn" => self.function(here, test),
             "struct" | "enum" => self.of_type(here),
             "union" if text.name(i + 1).is_some() => self.of_type(here),
             "trait" => self.of_trait(here),
@@ -948,7 +1003,7 @@ impl Reader<'_> {
         Some((self.text.type_parameters(i + 1, past - 1), past))
     }
 
-    fn function(&mut self, here: Here, is_test: bool) -> Option<usize> {
+    fn function(&mut self, here: Here, test: Test) -> Option<usize> {
         let text = &self.text;
         let (name, at) = text.plain(here.word + 1)?;
         let (open_types, at) = self.parameters(at)?;
@@ -967,9 +1022,12 @@ impl Reader<'_> {
             Some(open) => self.end_of(open),
             None => text.past_semicolon(past),
         };
-        let kind = match is_test || name.starts_with("test_") {
-            true => "test",
-            false => "function",
+        let is_in_code = self.open.last().is_some_and(|open| open.local.is_some());
+        let kind = match test {
+            _ if here.at < self.tests_until && !is_in_code => "test",
+            Test::Yes => "test",
+            Test::ByName if name.starts_with("test_") => "test",
+            _ => "function",
         };
         let header = body.map_or(end, |open| open + 1);
         let what = (What::Function, kind);
@@ -2140,6 +2198,7 @@ impl AstIndex {
             count: 0,
             open: Vec::new(),
             charged: HashSet::new(),
+            tests_until: 0,
         };
         reader.read();
         *count += reader.count;
