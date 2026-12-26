@@ -183,6 +183,7 @@ fn two_long_lists_do_not_multiply() {
         all.join(between)
     };
     let list = |one: &str, between: &str| count(MANY, one, between);
+    let long = "a".repeat(20_000);
     let shapes = [
         (
             "java",
@@ -425,6 +426,26 @@ fn two_long_lists_do_not_multiply() {
                 "package a\nimport (\n{}\n)\n{}",
                 list("\t. \"a/b#\"", "\n"),
                 list("func f#() { g#() }", "\n")
+            ),
+        ),
+        // A long name that others refer to without writing it.
+        (
+            "go",
+            format!(
+                "package a\nconst (\n\t{long} = iota\n{}\n)",
+                list("\ta#", "\n")
+            ),
+        ),
+        (
+            "go",
+            format!("package a\nvar {long}, {} = f()", list("a#", ", ")),
+        ),
+        (
+            "go",
+            format!(
+                "package a\nfunc f({} {long}) {{\n{}\n}}",
+                list("a#", ", "),
+                list("\ta#.b()", "\n")
             ),
         ),
         // One name that is another value in every block, and what they are made by.

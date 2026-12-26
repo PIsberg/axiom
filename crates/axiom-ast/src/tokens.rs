@@ -4,6 +4,7 @@
 //! is anything a repository can hold, so nothing here calls itself for each
 //! bracket or reads to the end of the file for each of them.
 
+use crate::AstIndex;
 use std::cell::{Cell, RefCell};
 
 /// How the strings of a language are written.
@@ -337,6 +338,11 @@ impl Text {
     }
 
     pub(crate) fn name(&self, i: usize) -> Option<String> {
+        let token = self.tokens.get(i)?;
+        // One that no key can have is kept by nobody who refers to it.
+        if self.strings == Strings::Go && token.end - token.start > AstIndex::LONGEST_NAME {
+            return None;
+        }
         self.word(i).filter(|w| is_name(w))
     }
 
