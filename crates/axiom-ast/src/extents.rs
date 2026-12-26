@@ -7,6 +7,7 @@
 //! above it. A parser that knows more records it here.
 
 use crate::AstIndex;
+use crate::go;
 use crate::jvm_uses::Tree;
 use crate::python::{READ, settle};
 use rayon::prelude::*;
@@ -157,16 +158,21 @@ impl<'a> Open<'a> {
 }
 
 /// How many names each of several symbols is given.
-const MOST_SHARED: usize = 1_000;
+pub(crate) const MOST_SHARED: usize = 1_000;
 
-/// Give every one of `takers` all of `taken`. When those are too many the first gets
-/// them, and the others all that the first has.
-pub(crate) fn share(takers: &[&str], taken: &[String], mut add: impl FnMut(&str, &str)) {
+/// Give every one of `takers` all of `taken`. When those are more than `most` the first
+/// gets them, and the others all that the first has.
+pub(crate) fn share(
+    most: usize,
+    takers: &[&str],
+    taken: &[String],
+    mut add: impl FnMut(&str, &str),
+) {
     let Some(first) = takers.iter().min() else {
         return;
     };
     for taker in takers {
-        if taken.len() > MOST_SHARED && taker != first {
+        if taken.len() > most && taker != first {
             add(taker, &format!("{first}::"));
             continue;
         }
@@ -208,16 +214,21 @@ impl AstIndex {
         let extents = std::mem::take(&mut *self.extents.write().unwrap());
         let gives = std::mem::take(&mut *self.gives.write().unwrap());
         let modules = std::mem::take(&mut *self.modules.write().unwrap());
+        let go_files = std::mem::take(&mut *self.go_files.write().unwrap());
         for file in extents.keys() {
             pending.entry(file.clone()).or_default();
         }
-        if pending.is_empty() {
+        if pending.is_empty() && go_files.is_empty() {
             return;
         }
 
         let mut nodes = self.nodes.write().unwrap();
-        let settled = settle(&mut nodes, &modules);
+        let mut settled = settle(&mut nodes, &modules);
         let known: HashSet<&str> = nodes.keys().map(|k| Self::simple_name_of(k)).collect();
+        if !go_files.is_empty() {
+            let root = self.scan_root.read().unwrap().clone();
+            settled.extend(go::settle(&go_files, root.as_deref(), &known));
+        }
         let file_syms = self.file_to_symbols.read().unwrap();
         let lines = self.symbol_lines.read().unwrap();
         type Added = HashMap<String, HashSet<String>>;
@@ -307,7 +318,7 @@ impl AstIndex {
             }
             for (tests, names) in set_up {
                 let names: Vec<String> = names.into_iter().collect();
-                share(&tests_under(tests), &names, &mut add);
+                share(MOST_SHARED, &tests_under(tests), &names, &mut add);
             }
             added
         };

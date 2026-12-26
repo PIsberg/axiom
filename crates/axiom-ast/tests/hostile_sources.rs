@@ -16,7 +16,7 @@ const DEEP: usize = 60_000;
 const MANY: usize = 3_000;
 
 /// What opens one level, what closes it, and what goes in the middle.
-const NESTED: [(&str, &str, &str); 18] = [
+const NESTED: [(&str, &str, &str); 21] = [
     ("#if a\n", "#endif\n", "int b(int c);\n"),
     ("int b(\n#if a\n", ")\n#endif\n", "int c"),
     ("class A { fun b() = object : A() { ", " } }", ""),
@@ -35,6 +35,9 @@ const NESTED: [(&str, &str, &str); 18] = [
     ("class A { m() { ", " } }", ""),
     ("namespace a { ", " }", "int b();"),
     ("`${", "}`", "1"),
+    ("func a() { x := func(b T) c { ", " } }", ""),
+    ("func(b T) ", "", "{}"),
+    ("var (\n", ")\n", "b = 1"),
 ];
 
 /// The text is given to the parsers directly. Through the disk, this measures how
@@ -384,6 +387,64 @@ fn two_long_lists_do_not_multiply() {
                 list("def test_t#(f): pass", "\n")
             ),
         ),
+        // In Go what runs for a test is in the package, in a suite or in what that has in it.
+        (
+            "_test.go",
+            format!(
+                "package a\n{}\n{}\n{}",
+                list("func f#() {}", "\n"),
+                list("var _ = Describe(f#)", "\n"),
+                list("func TestT#(t *testing.T) {}", "\n")
+            ),
+        ),
+        (
+            "_test.go",
+            format!(
+                "package a\n{}\ntype S struct {{ {} }}\n{}",
+                list("type B# struct{}\nfunc (b B#) TestA() {}", "\n"),
+                list("B#", "; "),
+                list("func TestT#(t *testing.T) { Run(t, new(S)) }", "\n")
+            ),
+        ),
+        (
+            "_test.go",
+            format!(
+                "package a\nfunc (b B0) TestA() {{}}\ntype B0 struct {{}}\n{}\n{}",
+                (1..MANY)
+                    .map(|i| format!(
+                        "type B{i} struct {{ B{} }}\nfunc (b B{i}) TestA() {{}}\n",
+                        i - 1
+                    ))
+                    .collect::<String>(),
+                list("func TestT#(t *testing.T) { Run(t, new(B#)) }", "\n")
+            ),
+        ),
+        (
+            "go",
+            format!(
+                "package a\nimport (\n{}\n)\n{}",
+                list("\t. \"a/b#\"", "\n"),
+                list("func f#() { g#() }", "\n")
+            ),
+        ),
+        // One name that is another value in every block, and what they are made by.
+        (
+            "go",
+            format!(
+                "package a\n{}\nfunc b() {{\n{}\n}}",
+                list("func f() T# { return nil }", "\n"),
+                count(DEEP, "\tif true {\n\t\tx := f()\n\t\tx.m#()\n\t}", "\n")
+            ),
+        ),
+        (
+            "go",
+            format!(
+                "package a\nfunc f() ({}) {{ return }}\nfunc b() {{\n\t{} := f()\n{}\n}}",
+                count(DEEP, "T#", ", "),
+                count(DEEP, "a#", ", "),
+                count(DEEP, "\ta#.b()", "\n")
+            ),
+        ),
         // What a class inherits.
         (
             "py",
@@ -418,7 +479,8 @@ fn two_long_lists_do_not_multiply() {
     let mut failed = Vec::new();
     for (i, (ext, text)) in shapes.iter().enumerate() {
         let started = Instant::now();
-        let index = indexed(&[(&format!("a/deep.{ext}"), text)]);
+        let dot = if ext.starts_with('_') { "" } else { "." };
+        let index = indexed(&[(&format!("a/deep{dot}{ext}"), text)]);
         let took = started.elapsed();
         let nodes = index.symbol_paths().into_iter();
         let kept: usize = nodes

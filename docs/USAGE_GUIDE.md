@@ -198,9 +198,15 @@ it inherits, or the cases of a ScalaTest or Kotest spec.
 Rust, Python, TypeScript, JavaScript, Go, C and C++ symbols are keyed by file
 path, `src/lib.rs::write_atomically`, and the edges come from call sites and type
 mentions in comment-stripped source, attributed to the function they sit in
-rather than to the file. In Rust and Go that goes by the last declaration above,
+rather than to the file. In Rust that goes by the last declaration above,
 which is wrong for a nested function; the error it makes is charging a sibling
 rather than charging every test in the file.
+
+In Go a name is looked up in its package and its imports, so `gate.New` means that
+package's `New` and no other. A method means the one of the type its value has, where
+the source says that type. A test is what `go test` runs, benchmarks, fuzz tests and
+examples with an output included, and has `TestMain`, each `init` of its directory
+and the suites it hands over.
 
 A Python test is what pytest or unittest runs, `tests/test_gate.py::TestGate::test_opens`,
 with what runs for it: the `setUp` of its class and of those above, the fixtures it

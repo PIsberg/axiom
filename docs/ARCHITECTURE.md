@@ -89,10 +89,9 @@ the injection tables. Anything that inserts into one usually has to update the
 others.
 
 **Parsing is heuristics, not Tree-sitter.** `parse_file_content` dispatches on file
-extension: Rust and Go each have their own line parser that walks lines
-and matches on shape. C and C++ (`c_family.rs`), TypeScript and JavaScript
-(`script.rs`), Python (`python.rs`) and Java, Kotlin and Scala (`jvm.rs`) are read
-with their brackets matched, since a call and a prototype, or a test and any other
+extension: Rust has a line parser that walks lines and matches on shape. C and C++
+(`c_family.rs`), TypeScript and JavaScript (`script.rs`), Python (`python.rs`), Go
+(`go.rs`) and Java, Kotlin and Scala (`jvm.rs`) are read with their brackets matched, since a call and a prototype, or a test and any other
 call, look alike on a line. There is no Tree-sitter dependency in the workspace.
 Going by lines has already produced javadoc text hijacking a class name, methods
 filed under the wrong nested type, `catch` clauses indexed as methods, and
@@ -153,7 +152,12 @@ runs before it. Once every file is read, the types that its calls and field read
 give are added, because a test calling `ctx.sharedRaceConditionDetector()` never
 names the type. A type depends on everything in it and on its imports.
 
-Rust, Python, TypeScript, JavaScript, Go, C and C++ go through `record_references`
+**Go is resolved, not matched.** A name that stands alone is of the package and one
+behind an import is of that package, so `go.rs` works out which declaration each means
+once every file is read. A method is looked for in the type of the value it is called
+on where the source says that type, and by its name alone where it does not.
+
+Rust, Python, TypeScript, JavaScript, C and C++ go through `record_references`
 and `resolve_reference_edges`. References are collected per line while parsing,
 then, once the whole tree has been read, each is charged to the symbol whose code
 it is in and kept only if some indexed symbol answers to that name. Whose code a

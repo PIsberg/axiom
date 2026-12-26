@@ -11,7 +11,7 @@ below is an incident that reached main, with the test that now stops it.
 
 ## Parsers are heuristics, not compilers
 
-Rust and Go are read line by line and matched on shape. C, JavaScript, Python and the JVM languages are read as
+Rust is read line by line and matched on shape. C, JavaScript, Python, Go and the JVM languages are read as
 tokens with their brackets matched, through `src/tokens.rs` for all but C, after the line parsers they had were
 measured against a compiler. Neither resolves a name. Going by lines has already
 produced: javadoc lines containing the words "the class Javadoc" hijacking the enclosing class
@@ -244,19 +244,40 @@ between two slashes, which `tests/a.rs` at the root does not have. Where a file 
 framework's macro, by GoogleTest, Catch2, doctest or Boost, those are the tests and its functions are helpers.
 The key has the name the framework runs the test by: `Suite.Name` or the title. JavaScript is the same.
 
-### A Go method belongs to its receiver
+### In Go a name says what it means, and an edge is a key
 
-A Go method declaration has no name before the first parenthesis, only the receiver.
-`parse_go_content` took everything before that paren as the name, which for a method is the empty
-string, so every method was skipped and `type` was not matched at all: a Go codebase held
-package-level free functions and nothing else, one symbol from a file declaring three.
-`go_receiver_and_name` reads the receiver out of the parenthesis and treats a pointer receiver as
-the same type as a value one. Structs, interfaces and aliases are all indexed, since matching only
-`struct` leaves the same gap one keyword narrower.
+`src/go.rs` replaced a parser that knew `func` and `type` at the start of a line. A type in `type ( ... )`, every
+constant and variable, benchmarks, fuzz tests and examples were not in the index or not as what they are, and
+`t.Run` in a test led to each method called `Run` in the tree.
 
-`tests/go_symbols.rs` is Go's equivalent of `jvm_symbols.rs`, and its absence is why this
-survived: `every_indexed_language_has_an_evaluator` checks Go is on both lists, and nothing
-checked that the parser finds what a Go file declares.
+Go is the one language here that can be resolved without a compiler: a name that stands alone is of the package,
+which is the directory, and one behind an import is of that package. So `settle` gives keys and not names, once
+every file is read, and `record_references` leaves Go alone. `go.mod` says which directory an import means, and
+without one it is the directory the path ends in.
+
+- **A method is looked for in the type of the value it is called on**, where that is written: a parameter, `var x T`,
+  `T{}`, `&T{}`, `new(T)`, a conversion, or what the function that made it says it returns, read in that function's
+  own file. `Local` keeps this block by block, because `x` in an `if` or a `case` can be something else. A value
+  that does not say it goes by the name of the method, as in the other languages, and that is never narrowed by a
+  guess.
+- **What nobody calls by name belongs to its type.** `String`, `ServeHTTP` and the like are called by Go's own
+  packages, so whoever mentions the type has them.
+- **What runs for a test**: `TestMain` and each `init` of the directory, what `var _ = Describe(...)` holds, and the
+  methods of a suite for the test that hands it over, with those of the types in it.
+- **A test is what `go test` runs**: in a `_test.go` file outside `testdata`, with the right parameter, and an
+  example only when it says what it prints.
+
+Checked against `go/parser` on Go 1.24's own source (2026-12-26), 6,976 files: 56,112 of 56,112 functions, 27,569 of
+27,576 methods, 13,514 of 13,514 types and 113,756 of 113,760 constants and variables, with none invented outside
+files that are wrong on purpose. The parser before had 27,442 methods, 12,452 types and 1,046 that do not exist.
+
+Judged against what ran: 1,113 tests of 23 packages were each run alone with coverage (2026-12-26). All are in the
+index, where 966 were. Of the 32,227 functions they ran, 2 cannot be reached from their test. At depth 1 the answer
+is right for 14.8% of what it selects, where it was 7.0%, and at depth 8 it has 96.8%, where it had 87.6%.
+Knowing the types of values halved what depth 1 selects. The 194 hits that left depth 1 with it are at depth 2 to 4,
+where the call is: they had been found by a name that something else shares.
+
+`tests/go_symbols.rs` and `tests/go_edges.rs` pin the two halves.
 
 ## Symbol keys
 
@@ -408,7 +429,7 @@ because matching raw file text turned every javadoc mention into a dependency.
 
 ### Everything else is resolved by name
 
-Rust, Python, TypeScript, JavaScript, Go and C/C++ had none of that: their parsers recorded each
+Rust, Python, TypeScript, JavaScript and C/C++ had none of that: their parsers recorded each
 file's import lines verbatim as every node's dependencies, so `reverse_deps` was keyed by strings
 naming crates outside the tree and nothing ever resolved to an indexed symbol. `record_references`
 and `resolve_reference_edges` supply the missing pass: references are collected per line while

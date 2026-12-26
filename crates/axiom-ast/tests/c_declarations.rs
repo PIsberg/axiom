@@ -286,7 +286,10 @@ fn a_file_at_the_root_is_no_package_whatever_its_extension() {
                 "fn target() {}\n",
                 "#[test]\nfn test_it() {\n    target();\n}\n",
             ),
-            "go" => ("func target() {\n}\n", "func TestIt() {\n\ttarget()\n}\n"),
+            "go" => (
+                "package a\n\nfunc target() {\n}\n",
+                "package a\n\nfunc TestIt(t *testing.T) {\n\ttarget()\n}\n",
+            ),
             "ts" | "js" | "tsx" | "jsx" | "mjs" | "cjs" => (
                 "function target() {\n}\n",
                 "function testIt() {\n  target();\n}\n",
@@ -297,7 +300,8 @@ fn a_file_at_the_root_is_no_package_whatever_its_extension() {
             ),
         };
         tree.write(&format!("target.{ext}"), target);
-        tree.write(&format!("test_it.{ext}"), caller);
+        let caller_file = if ext == "go" { "it_test" } else { "test_it" };
+        tree.write(&format!("{caller_file}.{ext}"), caller);
         let index = tree.scan();
         assert_eq!(selected(&index, "target", 1).len(), 1, "{ext}");
     }

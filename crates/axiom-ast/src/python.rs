@@ -6,7 +6,7 @@
 //! all of them are read.
 
 use crate::AstIndex;
-use crate::extents::{Extent, Owner, share};
+use crate::extents::{Extent, MOST_SHARED, Owner, share};
 use crate::tokens::{DEEPEST, Kind, Strings, Text, in_name};
 use axiom_proto::AstNode;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1058,7 +1058,9 @@ impl<'a> Edges<'a> {
     }
 
     fn share(&mut self, takers: &[&str], taken: &[String]) {
-        share(takers, taken, |taker, one| self.add(taker, one));
+        share(MOST_SHARED, takers, taken, |taker, one| {
+            self.add(taker, one)
+        });
     }
 }
 

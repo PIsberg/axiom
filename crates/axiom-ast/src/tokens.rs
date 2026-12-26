@@ -18,6 +18,8 @@ pub(crate) enum Strings {
     Template,
     /// In Python, with either quote, and code in the braces of an f-string.
     Python,
+    /// In Go, where a backslash in backticks is one.
+    Go,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -184,11 +186,15 @@ impl Text {
             && self.raw.get(at + 1) == Some(&quote)
             && self.raw.get(at + 2) == Some(&quote);
         let quotes = if three { 3 } else { 1 };
-        let escapes = self.strings != Strings::Template || !(three || quote == '`');
+        let escapes = match self.strings {
+            Strings::Template => !(three || quote == '`'),
+            Strings::Go => quote != '`',
+            _ => true,
+        };
         let holes = match self.strings {
             Strings::Script => quote == '`',
             Strings::Template => quote == '"',
-            Strings::Plain => false,
+            Strings::Plain | Strings::Go => false,
             Strings::Python => {
                 let prefix = self.raw[..at].iter().rev().take(2);
                 let mut prefix = prefix.take_while(|c| in_name(**c));
