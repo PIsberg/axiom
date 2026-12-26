@@ -77,7 +77,7 @@ pub fn rustc_fingerprint() -> String {
 ///
 /// Lives here rather than beside the compile call so a test can locate the
 /// entry a snippet produced without re-deriving the composition.
-pub fn rustc_key(source: &str) -> String {
+pub fn rustc_key(source: &str, edition: &str) -> String {
     key_of(&[
         "rustc",
         if crate::declares_tests(source) {
@@ -85,7 +85,7 @@ pub fn rustc_key(source: &str) -> String {
         } else {
             "-o <bin> --crate-type bin"
         },
-        crate::RUST_EDITION,
+        edition,
         &rustc_fingerprint(),
         std::env::consts::OS,
         std::env::consts::ARCH,

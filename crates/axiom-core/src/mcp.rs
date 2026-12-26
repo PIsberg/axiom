@@ -1833,9 +1833,13 @@ impl AxiomMcpServer {
                     .as_ref()
                     .and_then(|node| self.ast_index.language_of_symbol(&node.symbol_path));
 
+                let edition = indexed
+                    .as_ref()
+                    .and_then(|node| self.ast_index.edition_of_symbol(&node.symbol_path));
+
                 let mut report = self
                     .wasi_engine
-                    .execute_eval_in(symbol, snippet, language.as_deref())
+                    .execute_eval_as(symbol, snippet, language.as_deref(), edition.as_deref())
                     .await?;
 
                 if !matches!(report.status, CtopStatus::Passed) {

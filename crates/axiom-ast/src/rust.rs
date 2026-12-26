@@ -10,6 +10,7 @@ mod names;
 
 use crate::AstIndex;
 use crate::locals::Locals;
+use crate::sources::beside;
 use crate::tokens::{DEEPEST, Kind, Strings, Text};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -2148,4 +2149,76 @@ impl AstIndex {
             .unwrap()
             .insert(file_path.to_string(), file);
     }
+}
+
+impl AstIndex {
+    /// The edition that a Rust symbol is written in, by the manifest of its package. `None`
+    /// when no manifest in the tree says so, or says it in a way that is not read here.
+    pub fn edition_of_symbol(&self, symbol_path: &str) -> Option<String> {
+        let canonical = self.get_symbol(symbol_path)?.symbol_path;
+        let file = self
+            .symbol_to_file
+            .read()
+            .unwrap()
+            .get(&canonical)
+            .cloned()?;
+        if !file.ends_with(".rs") {
+            return None;
+        }
+        let root = {
+            let roots = self.file_roots.read().unwrap();
+            roots
+                .get(&file)
+                .cloned()
+                .or(self.scan_root.read().unwrap().clone())?
+        };
+        // From the outermost to the nearest.
+        let manifests = beside(&root, std::iter::once(file.as_str()), "Cargo.toml");
+        let mut nearest = manifests.iter().rev().map(|(_, text)| text.as_str());
+        match nearest.find_map(|text| edition_in(text, "package"))? {
+            Edition::Named(edition) => Some(edition),
+            // Cargo takes a package that says nothing for one from before there were editions.
+            Edition::Unsaid => Some("2015".to_string()),
+            Edition::Shared => {
+                match nearest.find_map(|text| edition_in(text, "workspace.package"))? {
+                    Edition::Named(edition) => Some(edition),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+enum Edition {
+    Named(String),
+    /// It is that of the workspace.
+    Shared,
+    Unsaid,
+}
+
+/// What a section of a manifest says about the edition, if the manifest has that section.
+fn edition_in(manifest: &str, section: &str) -> Option<Edition> {
+    let mut is_in = false;
+    let mut found = None;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            let name = line.split(']').next()?.trim_start_matches('[').trim();
+            is_in = name == section;
+            if is_in {
+                found = Some(Edition::Unsaid);
+            }
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=').filter(|_| is_in) else {
+            continue;
+        };
+        let year = value.split(['"', '\'']).nth(1).unwrap_or_default();
+        let is_year = year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit());
+        match key.trim() {
+            "edition" if is_year => return Some(Edition::Named(year.to_string())),
+            "edition" | "edition.workspace" => return Some(Edition::Shared),
+            _ => {}
+        }
+    }
+    found
 }

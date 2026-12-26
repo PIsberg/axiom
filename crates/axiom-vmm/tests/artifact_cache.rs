@@ -153,7 +153,10 @@ async fn a_tampered_entry_is_recompiled_never_executed() {
 
     // The snippet is self-contained (`fn main` is present), so what was
     // written to disk is the snippet itself and the key is derivable.
-    let entry = artifact_cache::entry_dir(&artifact_cache::rustc_key(&snippet));
+    let entry = artifact_cache::entry_dir(&artifact_cache::rustc_key(
+        &snippet,
+        axiom_vmm::RUST_EDITION,
+    ));
     let files = entry.join("files");
     assert!(
         files.is_dir(),
@@ -263,7 +266,10 @@ async fn a_corrupted_manifest_is_purged_and_recompiled() {
     let first = eval(&snippet).await;
     assert_eq!(first.compile_cache.as_deref(), Some("miss"), "{first:?}");
 
-    let entry = artifact_cache::entry_dir(&artifact_cache::rustc_key(&snippet));
+    let entry = artifact_cache::entry_dir(&artifact_cache::rustc_key(
+        &snippet,
+        axiom_vmm::RUST_EDITION,
+    ));
     let manifest = entry.join("manifest.json");
     assert!(manifest.is_file(), "manifest must exist");
     std::fs::write(&manifest, b"invalid json content").expect("corrupt manifest");
@@ -290,7 +296,10 @@ async fn a_manifest_with_directory_traversal_is_purged() {
     let first = eval(&snippet).await;
     assert_eq!(first.compile_cache.as_deref(), Some("miss"), "{first:?}");
 
-    let entry = artifact_cache::entry_dir(&artifact_cache::rustc_key(&snippet));
+    let entry = artifact_cache::entry_dir(&artifact_cache::rustc_key(
+        &snippet,
+        axiom_vmm::RUST_EDITION,
+    ));
     let manifest = entry.join("manifest.json");
     assert!(manifest.is_file(), "manifest must exist");
 

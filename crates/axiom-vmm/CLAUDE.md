@@ -130,7 +130,7 @@ repository is developed on.
 ## Compiled artifacts are cached; verdicts never are
 
 `artifact_cache` keys the build step's output on the wrapped source, the shape of the build
-command, the toolchain's reported version and the platform, and on a hit restores the artifact
+command, the edition for Rust, the toolchain's reported version and the platform, and on a hit restores the artifact
 into the work directory and skips the compiler. The artifact still runs, so a failing snippet
 fails again from a hit and a nondeterministic one can still change its answer; a stored verdict
 would be the assertion-substring fallback in a new form.
@@ -193,9 +193,13 @@ declares without parameters is called at the end, because one that only defines 
 otherwise pass having run nothing. Nothing else is added. A `validate_token` helper used to be, which
 made a snippet calling it pass in a codebase with no such function.
 
-**A Rust snippet is compiled as edition 2024**, whatever its package says (`RUST_EDITION`). `rustc` alone
-means 2015, and `async fn`, `u8::try_from` and a let chain came back as `COMPILATION_ERROR`, which tells an
-agent that valid code is wrong. A `rustc` too old for the flag is `EvaluatorUnavailable`.
+**A Rust snippet is compiled as the edition of its symbol's package** (#145), which `edition_of_symbol` in
+axiom-ast reads from the nearest `Cargo.toml` in the tree, `edition.workspace = true` included. One that names no
+edition is 2015, as for cargo, and a snippet of no package is 2024 (`RUST_EDITION`). `rustc` alone means 2015, and
+`async fn`, `u8::try_from` and a let chain came back as `COMPILATION_ERROR`, which tells an agent that valid code
+is wrong; so did a variable called `gen` in a package of 2021. The hint of such an error names the edition, and the
+artifact cache's key has it. A `rustc` too old for the flag is `EvaluatorUnavailable`.
+`axiom-core/tests/snippets_have_the_edition_of_their_package.rs` pins it.
 
 **A TypeScript snippet cannot assume Node's type declarations.** A `node:assert` import runs under
 deno and is TS2591 under `tsc`, which has no Node type package, so the same snippet passes on one

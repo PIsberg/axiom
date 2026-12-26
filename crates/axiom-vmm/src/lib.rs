@@ -26,12 +26,26 @@ pub trait SandboxEngine: Send + Sync {
     /// The extension is not a hint the engine may ignore. Handing a Java symbol
     /// to `rustc` produces a syntax error that reads as though the caller wrote
     /// bad code, when the real answer is that a different toolchain was needed.
+    ///
+    /// `edition` is what the package of a Rust symbol is written in, when that is known.
+    async fn execute_eval_as(
+        &self,
+        symbol_path: &str,
+        code_snippet: &str,
+        language: Option<&str>,
+        edition: Option<&str>,
+    ) -> Result<CtopReport>;
+
+    /// The same, for a snippet of no package.
     async fn execute_eval_in(
         &self,
         symbol_path: &str,
         code_snippet: &str,
         language: Option<&str>,
-    ) -> Result<CtopReport>;
+    ) -> Result<CtopReport> {
+        self.execute_eval_as(symbol_path, code_snippet, language, None)
+            .await
+    }
 
     /// Evaluate a snippet as Rust, for callers that already know it is Rust.
     async fn execute_eval(&self, symbol_path: &str, code_snippet: &str) -> Result<CtopReport> {
@@ -222,11 +236,10 @@ fn unavailable_rustc(
 /// this under "Checked by", so it has to say what ran.
 const RUSTC_ENGINE: &str = "tier1_native_rustc";
 
-/// The edition a Rust snippet is compiled as, whatever its package says.
+/// The edition a Rust snippet of no package is compiled as.
 ///
-/// Named because `rustc` alone means 2015, where `async fn` is an error. It is
-/// part of the artifact cache's key.
-pub(crate) const RUST_EDITION: &str = "2024";
+/// Named because `rustc` alone means 2015, where `async fn` is an error.
+pub const RUST_EDITION: &str = "2024";
 
 #[async_trait]
 impl SandboxEngine for WasiEngine {
@@ -237,11 +250,12 @@ impl SandboxEngine for WasiEngine {
             .await)
     }
 
-    async fn execute_eval_in(
+    async fn execute_eval_as(
         &self,
         symbol_path: &str,
         code_snippet: &str,
         language: Option<&str>,
+        edition: Option<&str>,
     ) -> Result<CtopReport> {
         let start = Instant::now();
         let task_id = crate::native::next_task_id("eval");
@@ -337,6 +351,7 @@ impl SandboxEngine for WasiEngine {
             "eval_main"
         });
 
+        let edition = edition.unwrap_or(RUST_EDITION);
         // Format code into runnable harness
         let source_code = rust_program(code_snippet);
         let runs_tests = declares_tests(&source_code);
@@ -367,7 +382,7 @@ impl SandboxEngine for WasiEngine {
         // fails again and a nondeterministic one can still change its answer.
         let timeout = native::configured_timeout();
         let cache_key = if artifact_cache::enabled() {
-            Some(artifact_cache::rustc_key(&source_code))
+            Some(artifact_cache::rustc_key(&source_code, edition))
         } else {
             None
         };
@@ -384,7 +399,7 @@ impl SandboxEngine for WasiEngine {
         if !have_binary {
             let mut rustc = Command::new("rustc");
             rustc
-                .args(["--edition", RUST_EDITION])
+                .args(["--edition", edition])
                 .arg(&src_file)
                 .arg("-o")
                 .arg(&bin_file)
@@ -423,7 +438,7 @@ impl SandboxEngine for WasiEngine {
                     symbol_path,
                     start.elapsed().as_secs_f64() * 1000.0,
                     format!(
-                        "this rustc does not know edition {RUST_EDITION}, which needs 1.85: {}",
+                        "this rustc does not know edition {edition}: {}",
                         c_out.stderr
                     ),
                 ));
@@ -444,7 +459,9 @@ impl SandboxEngine for WasiEngine {
                         expected: Some("Clean compilation".to_string()),
                         actual: Some(stderr.clone()),
                         stack_trace_ast_nodes: vec![symbol_path.to_string()],
-                        hint: Some("Fix syntax or type error reported by compiler".to_string()),
+                        hint: Some(format!(
+                            "Fix syntax or type error reported by compiler. It was compiled as edition {edition}."
+                        )),
                         diagnostics: diags.clone(),
                     }],
                     passed_checks_count: 0,
