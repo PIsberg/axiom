@@ -19,6 +19,9 @@ is red already is left out, and a project that does not compile is refused.
 `tests/cache_validate_blames_only_what_it_broke.rs` pins the last one, because two red tests were
 reported as 20 holes in the graph.
 
+Whether a mutation compiled is told by whether a test ran, and not by a compiler error in the output
+alone: a failing test here quotes one often, and the mutations that broke the most tests were thrown away.
+
 A test that failed and that the index does not know as a test counts as missed. It used to be passed over,
 which made the graph look best where it was blind. The table of depths at the end is from the same runs, so
 what a deeper radius costs in tests stands beside what it finds. The test command has to have

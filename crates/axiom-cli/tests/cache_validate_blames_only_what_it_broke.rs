@@ -111,6 +111,20 @@ fn what_each_depth_would_have_selected_is_shown() {
     assert!(!said.contains("depth 4:"), "it adds nothing: {said}");
 }
 
+/// A test that says why it failed may quote a compiler, as those of this repository do.
+/// The mutation was then thrown away as one that does not compile, and the more tests it
+/// broke the likelier that was.
+#[test]
+fn a_test_that_quotes_a_compiler_error_has_run() {
+    let project = Project::new(
+        "quotes",
+        "    #[test]\n    fn opens() {\n        assert!(is_open(1), \"error[E0308]: could not compile\");\n    }\n",
+    );
+    let out = project.validate();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("1 failed, 0 missed by closure"), "{said}");
+}
+
 /// Nothing can be learned from breaking what does not work to begin with, and
 /// every mutation would come back as "did not compile, skipped".
 #[test]

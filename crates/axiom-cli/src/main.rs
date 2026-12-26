@@ -1823,8 +1823,13 @@ fn run_test_command(test_command: &str, root: &std::path::Path) -> anyhow::Resul
     Ok(combined)
 }
 
+/// Whether nothing was run because the project does not compile. Cargo builds every test
+/// before it runs the first, so where one has run, the compiler error is one that a test
+/// speaks of.
 fn did_not_compile(output: &str) -> bool {
-    output.contains("error[E") || output.contains("could not compile")
+    let is_a_result = |line: &str| line.trim_start().starts_with("test result: ");
+    (output.contains("error[E") || output.contains("could not compile"))
+        && !output.lines().any(is_a_result)
 }
 
 /// Test names a run reported as failing, in cargo's shape:
