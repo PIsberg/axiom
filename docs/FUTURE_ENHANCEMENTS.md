@@ -75,5 +75,7 @@ This document captures the strategic and architectural roadmap for extending Axi
   - CLI gate flags on `axiom git-hook --verify`:
     - `--strict`: Fails if the attestation ledger is empty or untrusted.
     - `--trusted-key <KEY>`: Validates that all ledger attestations are signed by the specified Ed25519 public key.
+    - `--since <REV>`: Requires every record that the ledger has in that revision, `HEAD` by default.
+    - `--expect-head <SEAL>`: Requires the record with this seal, once the newest.
     - `--slsa <PATH>`: Exports and validates in-toto / SLSA v1.0 provenance statements during the gate verification.
 

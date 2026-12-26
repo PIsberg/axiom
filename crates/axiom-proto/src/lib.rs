@@ -924,7 +924,8 @@ pub mod signing {
 /// This does not detect a ledger truncated at the end. Nothing points at the
 /// last record, so removing it leaves a chain that is internally consistent.
 /// Catching that needs the expected head recorded somewhere the writer of the
-/// ledger cannot reach, which is outside what this file can do for itself.
+/// ledger cannot reach. `axiom git-hook --verify` takes it from the git history or
+/// from its caller.
 pub fn verify_chain(records: &[ProvenanceAttestation]) -> Result<(), String> {
     for (i, record) in records.iter().enumerate() {
         if let RecordState::Altered(how) = record.state() {

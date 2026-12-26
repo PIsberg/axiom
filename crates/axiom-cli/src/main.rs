@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 
 mod dashboard;
 mod export;
+mod gate;
 mod mutate;
 mod serve;
 use std::io::{self, Write};
@@ -182,6 +183,13 @@ enum Commands {
         /// Public key, or a file holding one, that the records must be signed by
         #[arg(long)]
         trusted_key: Option<String>,
+        /// Require every record that the ledger has in this git revision. By default that
+        /// is HEAD, when the ledger is committed
+        #[arg(long)]
+        since: Option<String>,
+        /// Require the record with this seal, which --verify once printed as the newest
+        #[arg(long)]
+        expect_head: Option<String>,
         /// Export verified SLSA v1.0 provenance statements to specified file
         #[arg(long)]
         slsa: Option<String>,
@@ -1572,8 +1580,7 @@ async fn main() -> Result<()> {
         }
 
         Commands::ExportSlsa { symbol, out } => {
-            let ledger_path = server.ledger_path();
-            let records = axiom_core::mcp::load_attestations_from(&ledger_path)?;
+            let records = axiom_core::mcp::load_attestations()?;
             let filtered: Vec<_> = if let Some(sym) = &symbol {
                 records
                     .into_iter()
@@ -1603,6 +1610,8 @@ async fn main() -> Result<()> {
             verify,
             strict,
             trusted_key,
+            since,
+            expect_head,
             slsa,
         } => {
             if install {
@@ -1629,113 +1638,17 @@ async fn main() -> Result<()> {
             }
 
             if verify {
-                let ledger_path = server.ledger_path();
-                let records = match axiom_core::mcp::load_attestations_from(&ledger_path) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        eprintln!(
-                            "Error: Failed to read attestation ledger at {}: {}",
-                            ledger_path.display(),
-                            e
-                        );
-                        std::process::exit(1);
-                    }
+                let ledger = axiom_core::mcp::attestation_ledger_path();
+                let options = gate::Options {
+                    strict,
+                    trusted_key,
+                    since,
+                    expect_head,
+                    slsa,
                 };
-                if records.is_empty() {
-                    if strict {
-                        eprintln!(
-                            "❌ Strict verification failed: attestation ledger at {} is empty.",
-                            ledger_path.display()
-                        );
-                        std::process::exit(1);
-                    }
-                    eprintln!(
-                        "Warning: Attestation ledger at {} is empty.",
-                        ledger_path.display()
-                    );
-                } else {
-                    if let Err(e) = axiom_proto::verify_chain(&records) {
-                        eprintln!("❌ Attestation ledger chain verification failed: {}", e);
-                        std::process::exit(1);
-                    }
-
-                    let expected_key = trusted_key.as_ref().map(|k| {
-                        std::fs::read_to_string(k)
-                            .map(|c| c.trim().to_string())
-                            .unwrap_or_else(|_| k.trim().to_string())
-                    });
-
-                    // Records in the first format, whose seals and signatures need
-                    // their prompts. An edited record can be made to look like one,
-                    // so a gate that was asked for more than the links stops here.
-                    let unchecked = records
-                        .iter()
-                        .filter(|r| r.state() == RecordState::NeedsPrompt)
-                        .count();
-                    if unchecked > 0 && (strict || expected_key.is_some()) {
-                        eprintln!(
-                            "❌ {unchecked} record(s) cannot be checked: they are in the format of an older axiom, which needs their prompts."
-                        );
-                        eprintln!(
-                            "   Check each with 'axiom verify --prompt', then move {} aside: the next record starts a new ledger.",
-                            ledger_path.display()
-                        );
-                        std::process::exit(1);
-                    }
-
-                    if let Some(want_key) = &expected_key {
-                        for (idx, r) in records.iter().enumerate() {
-                            if r.signature.is_empty() {
-                                eprintln!(
-                                    "❌ Record {} ('{}') is unsigned; trusted key required.",
-                                    idx, r.symbol_path
-                                );
-                                std::process::exit(1);
-                            }
-                            if &r.public_key != want_key {
-                                eprintln!(
-                                    "❌ Record {} ('{}') signer mismatch: expected {}, got {}.",
-                                    idx,
-                                    r.symbol_path,
-                                    axiom_proto::signing::fingerprint(want_key),
-                                    axiom_proto::signing::fingerprint(&r.public_key)
-                                );
-                                std::process::exit(1);
-                            }
-                        }
-                        println!(
-                            "Verified signatures of {} record(s) against trusted key {}.",
-                            records.len(),
-                            axiom_proto::signing::fingerprint(want_key)
-                        );
-                    }
-
-                    println!(
-                        "Verified {} cryptographic attestation seal(s) in unbroken ledger chain.",
-                        records.len() - unchecked
-                    );
-                    if unchecked > 0 {
-                        println!(
-                            "Not checked: {unchecked} record(s) from an older axiom, whose seals need their prompts. Only their links were."
-                        );
-                    }
-
-                    if let Some(out_path) = &slsa {
-                        // A statement goes to somebody who sees no more than
-                        // that, so it is made only of what was checked.
-                        let statements: Vec<_> = records
-                            .iter()
-                            .filter(|r| r.state() == RecordState::Intact)
-                            .map(|r| r.to_slsa_statement())
-                            .collect();
-                        let json = serde_json::to_string_pretty(&statements)?;
-                        std::fs::write(out_path, json)?;
-                        println!(
-                            "Exported {} SLSA provenance statement(s) to {}",
-                            statements.len(),
-                            out_path
-                        );
-                    }
+                if let Err(e) = gate::verify(&ledger, &options) {
+                    eprintln!("❌ {e}");
+                    std::process::exit(1);
                 }
                 println!("Git / CI provenance verification passed.");
             }

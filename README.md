@@ -377,7 +377,7 @@ for the other.
 | `axiom watch --path <DIR>` | Polls a cheap fingerprint of the tree and re-scans the tree when it changes |
 | `axiom git-export` | Writes `.axiom/export.md` summarising the index and Merkle root |
 | `axiom export-slsa [--symbol <SYM>] [--out <PATH>]` | Exports cryptographic provenance ledger attestations as in-toto / SLSA v1.0 statement JSON |
-| `axiom git-hook [--install] [--verify] [--strict] [--trusted-key K] [--slsa FILE]` | Installs or executes Git and CI cryptographic attestation provenance verification |
+| `axiom git-hook [--install] [--verify] [--strict] [--trusted-key K] [--since REV] [--expect-head SEAL] [--slsa FILE]` | Installs the pre-commit hook, or checks the ledger of the nearest workspace and that nothing was cut from its end |
 | `axiom dashboard [--symbol <SYM>] [--depth N] [--once] [--color auto\|always\|never]` | Agents' source writes and where they collided, the provenance ledger's chain, and with `--symbol` the paths from that symbol to each test it reaches. Redraws every 2 s in a terminal, prints one frame in a pipe |
 
 ---
@@ -542,6 +542,15 @@ still verify with `axiom verify --prompt`. This command cannot check them, so
 with `--strict` or `--trusted-key` it fails on them, and otherwise counts them as
 not checked and leaves them out of `--slsa`. Check each with its prompt, then
 move the ledger aside to start a new one.
+
+A chain cannot show that its last records were cut off, since nothing points at
+them. When the ledger is committed, the command compares it with the one in
+`HEAD` and fails unless every record there is still in it. In CI, where `HEAD`
+already has the ledger that is checked, name what to compare with:
+`--since origin/main`. The action in `.github/actions/axiom-gate` does that for a
+pull request. Without git, keep the `Newest seal` that the command prints
+where whoever writes the ledger cannot change it, and pass it as `--expect-head`
+the next time.
 
 ---
 

@@ -676,6 +676,7 @@ carries a claim.
 | `axiom swarm --agents <N> --ops <M>` | Runs multi-agent Tree-CRDT swarm simulation |
 | `axiom verify --symbol <SYM> --prompt <P> [--trusted-key K]` | Looks the provenance record up, checks the chain, and checks the signature against a signer you name |
 | `axiom keygen --out <PATH>` | Generates an Ed25519 keypair for signing provenance records. Keep the private key outside any workspace you index |
+| `axiom git-hook --verify [--strict] [--trusted-key K] [--since REV] [--expect-head SEAL] [--slsa FILE]` | Checks every seal, link and signature in the ledger of the nearest workspace and prints which file that was. Fails when a record that `HEAD` (or `--since`) has, or the record with the seal of `--expect-head`, is gone |
 | `axiom mcp-config` | Outputs ready-to-copy JSON configuration for AI IDEs |
 | `axiom scan --path <DIR>` | Scans and indexes a real codebase into the Merkle AST store. Follows the tree's `.gitignore` files; a `.ignore` file overrides them |
 | `axiom scan --scip <FILE> --path <DIR>` | Ingests a precise SCIP index instead of the heuristic scan |

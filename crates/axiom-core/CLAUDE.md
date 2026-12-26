@@ -45,8 +45,10 @@ above it.
 The server records the discovered directory in `axiom_dir` and derives the ledger, the op log and
 the mutation index from it, through `ledger_path`, `op_log_path` and `index_path`. Before that,
 reads walked up to find the index while every write used `<cwd>/.axiom`, so an agent working from
-a subdirectory wrote where the next read would not look. `axiom verify` walks up the same way,
-through `find_axiom_dir`.
+a subdirectory wrote where the next read would not look. `axiom verify`, `git-hook` and `export-slsa`
+read only the ledger, through `attestation_ledger_path`: that of the nearest `.axiom` with a ledger or an
+index in it. `git-hook` read the one beside the nearest index, and passed over a damaged ledger in a
+workspace that was never scanned (#141).
 
 `axiom scan` and `axiom watch` are the exception on purpose: they anchor to the local
 `.axiom/index.json` and nothing above it, because a scan states what one tree contains and must

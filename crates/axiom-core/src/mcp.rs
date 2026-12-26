@@ -133,8 +133,18 @@ pub fn find_axiom_dir() -> PathBuf {
     PathBuf::from(".axiom")
 }
 
+/// The ledger of the workspace around the working directory: the nearest `.axiom` with a
+/// ledger or an index in it. One with an index and no ledger has attested nothing, and the
+/// ledger of a directory further out does not speak for it.
 pub fn attestation_ledger_path() -> PathBuf {
-    find_axiom_dir().join("attestations.json")
+    let is_workspace = |dir: &&std::path::Path| {
+        let holds = |name: &str| dir.join(name).is_file();
+        holds(".axiom/attestations.json") || holds(".axiom/index.json")
+    };
+    let here = std::env::current_dir().unwrap_or_default();
+    let nearest = here.ancestors().find(is_workspace);
+    let dir = nearest.map_or_else(find_axiom_dir, |dir| dir.join(".axiom"));
+    dir.join("attestations.json")
 }
 
 /// Every attestation issued so far. A missing ledger is an empty one: nothing
@@ -147,6 +157,13 @@ pub fn load_attestations() -> Result<Vec<ProvenanceAttestation>> {
 /// touch the working directory, a test above all, can point somewhere else.
 pub fn load_attestations_from(path: &std::path::Path) -> Result<Vec<ProvenanceAttestation>> {
     read_log(path)
+}
+
+/// The records in the text of a ledger, or `None` when it has content and no record can be
+/// read from it.
+pub fn parse_attestations(text: &str) -> Option<Vec<ProvenanceAttestation>> {
+    let records = parse_records(text)?;
+    (!records.is_empty() || text.trim().is_empty()).then_some(records)
 }
 
 /// Every record in a log another process may be appending to. A missing or blank

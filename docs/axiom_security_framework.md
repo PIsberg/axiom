@@ -163,8 +163,12 @@ being forged or edited; it does nothing about one being removed, since what is
 left still verifies and the history simply looks shorter. Each record naming its
 predecessor's seal means a deletion leaves the next record pointing at something
 that is not there, and `verify` reports it. The chain cannot catch truncation at
-the tail, because nothing points at the last record. Catching that needs the
-expected head stored where whoever can write the ledger cannot reach.
+the tail, because nothing points at the last record. `axiom git-hook --verify` has two
+things to compare with: the ledger in `HEAD`, or in the revision that `--since`
+names, whose records all have to be there still, and the seal given as
+`--expect-head`. When it has neither it says that it did not compare. Either is
+worth as much as the place it is kept in: whoever can rewrite the history can
+rewrite the ledger in it.
 
 Signing is optional and separates two claims. The seal shows a record has not
 been altered, and says nothing about who wrote it: anyone can recompute it. An Ed25519
@@ -261,7 +265,7 @@ would change the answer, the last column says so.
 | Reading the signing key out of the evaluation environment | **Contained.** `AXIOM_SIGNING_KEY` and `AXIOM_SIGNING_KEY_FILE` are refused to every child, including the probe. | No change; already enforced. |
 | A snippet that never terminates | **Contained.** Wall-clock deadline, whole process tree killed. | No change; already enforced. |
 | Editing a provenance record after the fact | **Detected, not prevented.** Every stored field is covered by the seal, and the signature covers the seal. Anyone with write access can still edit the file; `verify` fails on it. | No change. |
-| Deleting a provenance record | **Detected, except at the tail.** The chain breaks visibly. Truncating the last record leaves a consistent chain. | No: needs an external anchor for the head, which no layer here provides. |
+| Deleting a provenance record | **Detected.** The chain breaks visibly. At the tail it does not, and there it takes a committed ledger or `--expect-head` for `axiom git-hook --verify` to notice. | No: the anchor for the head is outside, in the git history or where the seal is kept. |
 | Backdoor inserted in code | **Not addressed.** The record says a check was seen to pass. It does not establish that the code is correct or that the check was adequate. | No. |
 | Host OS escape from an evaluation | **Not contained.** There is nothing to escape from: tier 2 already runs on the host. | Yes: that is the microVM's entire purpose. |
 
