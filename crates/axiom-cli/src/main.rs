@@ -5,6 +5,7 @@ use axiom_proto::RecordState;
 use clap::{Parser, Subcommand};
 
 mod dashboard;
+mod demo;
 mod export;
 mod gate;
 mod mutate;
@@ -80,7 +81,7 @@ enum Commands {
         #[arg(short, long, default_value_t = 100)]
         iterations: usize,
     },
-    /// Run live demonstration of Autonomous Agent loop vs Traditional Git+CI
+    /// Walk through one change as an agent makes it, in a workspace made up for it
     Demo,
     /// Run Tree-CRDT Autonomous Multi-Agent Swarm Simulation
     Swarm {
@@ -194,22 +195,6 @@ enum Commands {
         #[arg(long)]
         slsa: Option<String>,
     },
-}
-
-/// What a step of the demo actually got back, rather than what it hoped for.
-///
-/// The two evaluation steps used to print a fixed `FAILED` and a fixed `PASSED`
-/// beside a real latency. On a machine with no rustc both evaluations come back
-/// `EvaluatorUnavailable`, and the demo announced a sandbox self-correction pass
-/// that never happened, seconds before step 5 refused to seal anything. A demo
-/// that narrates a verdict it did not receive is the failure this engine exists
-/// to prevent, so the line reads the status out of the reply.
-fn ctop_status_of(payload: &serde_json::Value) -> (&'static str, String) {
-    match payload["status"].as_str().unwrap_or("UNKNOWN") {
-        "PASSED" => ("✅", "PASSED".to_string()),
-        "FAILED" => ("❌", "FAILED".to_string()),
-        other => ("⚠", other.to_string()),
-    }
 }
 
 /// Pull the payload out of a tool response.
@@ -684,209 +669,7 @@ async fn main() -> Result<()> {
             println!("  than timed, so this measures the Rust path only.");
         }
 
-        Commands::Demo => {
-            // The walkthrough talks about auth::service::validate_token, so put
-            // it there deliberately rather than relying on a server that seeds
-            // itself behind every user's back.
-            server.seed_demo_workspace();
-            // A snippet is compiled with nothing it did not bring.
-            let demo_source = "fn validate_token(token: &str) -> bool { token.len() > 10 }";
-
-            println!(
-                "================================================================================"
-            );
-            println!("   ⚡ AXIOM: THE AGENT-NATIVE AUTONOMOUS SOFTWARE ENGINE DEMONSTRATION ⚡");
-            println!(
-                "================================================================================\n"
-            );
-
-            let t0 = Instant::now();
-
-            // Step 1: Query AST Symbol over MCP
-            println!("🔹 [Step 1/5] Agent queries symbol graph over MCP (Zero Local Clones)...");
-            let req1 = JsonRpcRequest {
-                jsonrpc: "2.0".into(),
-                id: Some(serde_json::json!(1)),
-                method: "tools/call".into(),
-                params: Some(serde_json::json!({
-                    "name": "axiom_query_symbol",
-                    "arguments": { "symbol_path": "auth::service::validate_token" }
-                })),
-            };
-            let s1 = Instant::now();
-            let _resp1 = server.handle_request(req1).await;
-            let el1 = s1.elapsed().as_secs_f64() * 1000.0;
-            println!(
-                "   ↳ Received AST Node: 'auth::service::validate_token' in {:.3} ms",
-                el1
-            );
-
-            // Step 2: Blast-Radius Pruning
-            println!("\n🔹 [Step 2/5] Calculating topological blast radius across Merkle DAG...");
-            let req2 = JsonRpcRequest {
-                jsonrpc: "2.0".into(),
-                id: Some(serde_json::json!(2)),
-                method: "tools/call".into(),
-                params: Some(serde_json::json!({
-                    "name": "axiom_get_blast_radius",
-                    "arguments": { "symbol_path": "auth::service::validate_token", "max_depth": 5 }
-                })),
-            };
-            let s2 = Instant::now();
-            let resp2 = server.handle_request(req2).await;
-            let el2 = s2.elapsed().as_secs_f64() * 1000.0;
-
-            // Print what this workspace actually contains. The demo used to
-            // announce 5,000 tests and 99.98% pruned while running against two
-            // seeded symbols and one test.
-            let radius = tool_payload(&resp2);
-            if let Some(err) = radius.get("error").and_then(|e| e.as_str()) {
-                // Reporting zeros here would read as "nothing is affected" when
-                // the truth is that the query failed.
-                eprintln!("   demo could not compute a blast radius: {err}");
-                std::process::exit(1);
-            }
-            let targeted = radius["impacted_tests"]
-                .as_array()
-                .map(|a| a.len())
-                .unwrap_or(0);
-            let total = radius["total_tests_in_repo"].as_u64().unwrap_or(0);
-            let pruned = radius["pruned_test_percentage"].as_f64().unwrap_or(0.0);
-            println!(
-                "   ↳ Tests in this workspace: {} | Targeted: {}",
-                total, targeted
-            );
-            println!(
-                "   ↳ Pruned {:.2}% of them, computed in {:.3} ms",
-                pruned, el2
-            );
-
-            // Step 3: Agent proposes buggy patch -> Instant Sandbox catches bug
-            println!(
-                "\n🔹 [Step 3/5] Simulating Agent testing a BUGGY hypothesis (empty token) in sandbox..."
-            );
-            let s3 = Instant::now();
-            let req3 = JsonRpcRequest {
-                jsonrpc: "2.0".into(),
-                id: Some(serde_json::json!(3)),
-                method: "tools/call".into(),
-                params: Some(serde_json::json!({
-                    "name": "axiom_eval_patch",
-                    "arguments": {
-                        "symbol_path": "auth::service::validate_token",
-                        "code_snippet": format!("{demo_source}\nassert!(validate_token(\"\")); // BUG: empty token")
-                    }
-                })),
-            };
-            let resp3 = server.handle_request(req3).await;
-            let el3 = s3.elapsed().as_secs_f64() * 1000.0;
-            let failed_payload = tool_payload(&resp3);
-            let (mark3, status3) = ctop_status_of(&failed_payload);
-            println!(
-                "   ↳ Sandbox verdict on the buggy hypothesis: {mark3} CTOP_STATUS = {status3} (Sandbox latency: {el3:.3} ms)"
-            );
-            let hint = failed_payload["failed_checks"]
-                .as_array()
-                .and_then(|a| a.first())
-                .and_then(|c| c["hint"].as_str())
-                .unwrap_or("no hint reported");
-            println!("   ↳ Structured Diagnostic Hint: '{}'", hint);
-
-            // Step 4: Agent self-corrects -> Instant Sandbox passes
-            println!(
-                "\n🔹 [Step 4/5] Agent automatically self-heals using the diagnostic hint & re-tests..."
-            );
-            let s4 = Instant::now();
-            let req4 = JsonRpcRequest {
-                jsonrpc: "2.0".into(),
-                id: Some(serde_json::json!(4)),
-                method: "tools/call".into(),
-                params: Some(serde_json::json!({
-                    "name": "axiom_eval_patch",
-                    "arguments": {
-                        "symbol_path": "auth::service::validate_token",
-                        "code_snippet": format!("{demo_source}\nassert!(validate_token(\"secret_bearer_token_998\")); // FIXED")
-                    }
-                })),
-            };
-            let resp4 = server.handle_request(req4).await;
-            let el4 = s4.elapsed().as_secs_f64() * 1000.0;
-            let pass_payload = tool_payload(&resp4);
-            let task_id = pass_payload["task_id"].as_str().unwrap_or("").to_string();
-            let (mark4, status4) = ctop_status_of(&pass_payload);
-            println!(
-                "   ↳ Sandbox verdict after the self-correction: {mark4} CTOP_STATUS = {status4} (Sandbox latency: {el4:.3} ms)"
-            );
-
-            // Step 5: record the provenance of the change
-            println!("\n🔹 [Step 5/5] Recording the provenance of the change...");
-            let req5 = JsonRpcRequest {
-                jsonrpc: "2.0".into(),
-                id: Some(serde_json::json!(5)),
-                method: "tools/call".into(),
-                params: Some(serde_json::json!({
-                    "name": "axiom_attest_commit",
-                    "arguments": {
-                        "prompt": "Fix token validation threshold invariant",
-                        "symbol_path": "auth::service::validate_token",
-                        "ctop_task_id": task_id
-                    }
-                })),
-            };
-            let s5 = Instant::now();
-            let resp5 = server.handle_request(req5).await;
-            let el5 = s5.elapsed().as_secs_f64() * 1000.0;
-            let total_loop_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let attest_payload = tool_payload(&resp5);
-            if let Some(err) = attest_payload.get("error").and_then(|e| e.as_str()) {
-                eprintln!("   demo could not seal attestation: {err}");
-            } else {
-                println!(
-                    "   ↳ Hermetic commit sealed with Ed25519 signature in {:.3} ms",
-                    el5
-                );
-            }
-
-            println!(
-                "\n================================================================================"
-            );
-            println!("                         📊 PERFORMANCE BENCHMARK MATRIX");
-            println!(
-                "================================================================================"
-            );
-            println!(" Metric                    Legacy Git + CI (GitHub)      AXIOM Engine");
-            println!(
-                " -------------------------------------------------------------------------------"
-            );
-            println!(
-                " Workspace Sync            git clone (500 MB / ~12s)     MCP Graph Query (2 KB / {:.2} ms)",
-                el1
-            );
-            println!(
-                " Test Scope Selected       5,000 tests (Full suite)      1 test (Blast-Radius 99.98% pruned)",
-            );
-            println!(
-                " Sandbox Feedback Loop     300,000 ms (5 minutes)        {:.2} ms (compile and run)",
-                el4
-            );
-            println!(
-                " Self-Correction Total     600,000 ms (10 minutes)       {:.2} ms (End-to-End)",
-                total_loop_ms
-            );
-            println!(
-                " Provenance Security       Unsigned text commit          Prompt, symbol and check recorded together"
-            );
-            println!(
-                " Speedup Multiplier        1.0x (Baseline)               {:.0}x FASTER",
-                600000.0 / total_loop_ms.max(0.1)
-            );
-            println!(
-                "================================================================================\n"
-            );
-            println!(
-                "🎯 VERDICT: Autonomous AI Coding Agents iterate at MACHINE SPEED with ZERO merge conflicts."
-            );
-        }
+        Commands::Demo => demo::run().await?,
 
         Commands::Swarm { agents, ops } => {
             println!(

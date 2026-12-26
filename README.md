@@ -369,7 +369,7 @@ for the other.
 | `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select, and what each depth would have selected. `--symbol <SYM>` breaks that one instead of a sample |
 | `axiom cache-audit --path <DIR>` | Measures what a verdict cache would decide against what the blast radius selects, without caching anything or skipping any test. See [docs/verdict_cache_audit.md](docs/verdict_cache_audit.md) |
 | `axiom bench --iterations <N>` | Measures how long one Rust evaluation takes on this machine: min, median, max, mean |
-| `axiom demo` | Runs an end-to-end demonstration against a seeded fixture workspace |
+| `axiom demo` | Walks through one change as an agent makes it, against a seeded fixture in a temporary workspace, and prints how long each step took |
 | `axiom swarm --agents <N> --ops <M>` | Runs the Tree-CRDT concurrency simulation |
 | `axiom verify --symbol <SYM> --prompt <P> [--trusted-key K]` | Looks up the provenance record, checks the chain, and checks the signature against a signer you name |
 | `axiom keygen --out <PATH>` | Generates an Ed25519 keypair for signing provenance records. Keep the private key outside any workspace you index |

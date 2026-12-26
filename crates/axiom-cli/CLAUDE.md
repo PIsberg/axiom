@@ -45,6 +45,12 @@ Measured figures for both cases are in `docs/verdict_cache_audit.md` with the da
 taken. They move with the suite; re-run `axiom cache-audit` and
 `.github/scripts/blast_radius_stats.py` before quoting any of them.
 
+## The demo prints what it measured, and writes nowhere
+
+`demo.rs` works in a temporary workspace. It used to attest its fixture in the ledger of the directory it
+was started in, where a record cannot be taken out, and closed with a table of figures nobody had
+measured (#143). `tests/demo_shows_what_it_measured.rs` pins both.
+
 ## A mutation has to find the symbol in the file as it is now
 
 `mutate::plan` asks `AstIndex::locate_source`, the locator source writes use. It once took the lines
