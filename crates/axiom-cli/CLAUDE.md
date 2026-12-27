@@ -28,8 +28,10 @@ A command that fails is not one of which no test failed. Only cargo's output use
 project a test failed and the tool said that none did (#151). JUnit XML is read too now, and a failure that nothing
 names is counted apart: it may have been a compiler. A report has the class of a test, so two tests of one name are
 told apart, and where the index has none in that class, as for an inherited one, every test of the name will do.
-`tests/cache_validate_reads_any_suite.rs` pins these. What pytest 9.0.2 and Surefire write was looked at on
-2026-12-27; Gradle and others were not tried.
+Gradle has a run of a parameterised test by what it displays, `[1] 1`, and such a title stands for its class. A name
+that could be one of a test does not: it stays unknown and counts as missed.
+`tests/cache_validate_reads_any_suite.rs` and the tests in `suite.rs` pin these. pytest 9.0.2, Surefire and Gradle 9.9.1
+were tried with a small project each on 2026-12-27, and no other runner was.
 
 Python kept bytecode of the broken source: it goes by the size and the second of the last change, and `<` is as long
 as `>`. In 10 of 12 repeats a quick suite then ran the wrong code, and after 5 of the 12 so did the project, with

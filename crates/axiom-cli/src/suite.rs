@@ -83,7 +83,24 @@ impl Failed {
                 last == Some(name) || key.rsplit_once("::").is_some_and(|(_, last)| last == *name)
             })
         };
-        tests.filter(has_name).collect()
+        let found: Vec<&String> = tests.clone().filter(has_name).collect();
+        // A title such as `[1] 1`, by which Gradle has a run of a parameterised test, says no
+        // more than the class. A name that could be one of a test and is not known stays unknown.
+        let is_a_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+        match self.class.as_deref().map(dotted) {
+            Some(class)
+                if found.is_empty()
+                    && !class.is_empty()
+                    && !plain.trim_end().chars().all(is_a_name) =>
+            {
+                let is_of_it = |key: &&String| {
+                    let rest = dotted(key).strip_prefix(&class).map(str::to_string);
+                    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                };
+                tests.filter(is_of_it).collect()
+            }
+            _ => found,
+        }
     }
 }
 
@@ -456,7 +473,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored
     }
 
     #[test]
-    fn a_title_with_signs_in_it_is_found() {
+    fn a_title_is_found_or_stands_for_its_class() {
         let tests = [
             "p.GateTest::stays open for a:b",
             "p.GateTest::opens (deep) when 1.5",
@@ -465,5 +482,15 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored
             let name = test.split_once("::").expect("a class").1;
             assert_eq!(among(Some("p.GateTest"), name, &tests), [test]);
         }
+        // Gradle has the runs of a parameterised test by what they display.
+        let tests = [
+            "p.GateTest::each",
+            "p.GateTest::opens",
+            "p.GateTestTwo::each",
+        ];
+        assert_eq!(among(Some("p.GateTest"), "[1] 1", &tests), tests[..2]);
+        // That is no way out for a test that has a name and that the index does not have.
+        assert!(among(Some("p.GateTest"), "shuts()", &tests).is_empty());
+        assert!(among(Some("p.OtherTest"), "[1] 1", &tests).is_empty());
     }
 }
