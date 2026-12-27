@@ -58,7 +58,9 @@ not fold an ancestor index into it. `tests/server_writes_where_it_reads.rs` and
 ## A damaged file is refused, not read as an empty one
 
 `read_log` is the one reader for the ledger and the op log: missing or blank is empty, content that
-yields no record is an error. `with_index` still builds a server over a damaged index or op log,
+yields no record is an error. It judges one reading and never "is it there" and "what is in it" apart: the first
+record of another agent arrived between the two, and in 6 of 400 runs of six agents one was refused with the advice to
+move the log aside (2026-12-27). `with_index` still builds a server over a damaged index or op log,
 because `axiom scan` builds one, and `catch_up` makes every tool, resource and prompt answer
 with the file's name until it is repaired. `append_record` closes off a torn last line before writing,
 or the next record becomes the end of it. Patch memory is advisory: a damaged `fix_cache.json` does

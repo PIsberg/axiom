@@ -172,17 +172,30 @@ pub fn parse_attestations(text: &str) -> Option<Vec<ProvenanceAttestation>> {
 /// Every record in a log another process may be appending to. A missing or blank
 /// file is an empty log. One with content that yields no record is damaged, and
 /// is an error rather than an empty log, because the callers go on to write.
+///
+/// What is read is judged by itself, a few times over: a torn append is whole a
+/// moment later. The file must not be looked for in one step and read in the next.
+/// The first record of another agent can arrive between the two, and a log that
+/// was missing and then had content was taken for a damaged one.
 fn read_log<T: DeserializeOwned>(path: &std::path::Path) -> Result<Vec<T>> {
-    if let Some(records) = load_records(path) {
-        return Ok(records);
-    }
-    match std::fs::read_to_string(path) {
-        Ok(raw) if raw.trim().is_empty() => Ok(Vec::new()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Ok(_) => anyhow::bail!(
-            "{path:?} exists but no records could be read from it. Restore it, or move it aside to start a new one."
-        ),
-        Err(e) => anyhow::bail!("{path:?} could not be read: {e}"),
+    let mut attempt = 0;
+    loop {
+        let why = match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => format!("could not be read: {e}"),
+            Ok(raw) => match parse_records::<T>(&raw) {
+                Some(records) if !records.is_empty() || raw.trim().is_empty() => {
+                    return Ok(records);
+                }
+                _ => "exists but no records could be read from it. Restore it, or move it aside to start a new one."
+                    .to_string(),
+            },
+        };
+        attempt += 1;
+        if attempt > 5 {
+            anyhow::bail!("{path:?} {why}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2 * attempt));
     }
 }
 
@@ -208,36 +221,6 @@ fn parse_records<T: DeserializeOwned>(raw: &str) -> Option<Vec<T>> {
             .filter_map(|l| serde_json::from_str::<T>(l).ok())
             .collect(),
     )
-}
-
-/// Read a record file that another agent may be writing as we look at it, with
-/// brief retries. Under a lock the read is clean; `verify` and startup read
-/// without one, where a torn append can be caught and is settled by a retry.
-///
-/// `None` means the file is missing or empty. `Some(records)` may be empty for
-/// an empty file. A non-empty file that yields no records is corruption, and is
-/// returned as `None` so a caller wrapping it in a `Result` can say so.
-fn load_records<T: DeserializeOwned>(path: &std::path::Path) -> Option<Vec<T>> {
-    for attempt in 0..5 {
-        if !path.exists() {
-            return None;
-        }
-        match std::fs::read_to_string(path) {
-            Ok(raw) if raw.trim().is_empty() => return None,
-            Ok(raw) => match parse_records::<T>(&raw) {
-                Some(records) if !records.is_empty() => return Some(records),
-                // Non-empty file, nothing parsed: either mid-write, or corrupt.
-                _ => std::thread::sleep(std::time::Duration::from_millis(2 * (attempt + 1))),
-            },
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(2 * (attempt + 1))),
-        }
-    }
-    // After the retries, one last honest reading: parseable records if any, or
-    // None for a file that has content but yields none.
-    match std::fs::read_to_string(path).ok().as_deref() {
-        Some(raw) if !raw.trim().is_empty() => parse_records::<T>(raw).filter(|r| !r.is_empty()),
-        _ => None,
-    }
 }
 
 /// Does this file still hold a whole-file JSON array, the pre-JSONL format?
@@ -568,7 +551,7 @@ pub struct SourceWrite {
 
 /// Every source write recorded so far. A missing log is an empty one.
 pub fn load_source_writes(path: &std::path::Path) -> Vec<SourceWrite> {
-    load_records(path).unwrap_or_default()
+    read_log(path).unwrap_or_default()
 }
 
 /// An in-memory speculative mutation overlay before disk persistence or CRDT commit.
