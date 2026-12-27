@@ -1,7 +1,8 @@
 # axiom-cli
 
 clap subcommands (21 as of 2026-12-27), all of which drive `AxiomMcpServer`. Nothing depends on
-this crate. `src/mutate.rs` holds the in-place symbol mutation that `cache-validate` uses.
+this crate. `src/mutate.rs` holds the in-place symbol mutation that `cache-validate` uses, and `src/suite.rs`
+the run of a project's own tests and the reading of which failed, which `axiom record` uses as well.
 
 ## Ground truth comes from `cache-validate`, not from the audit
 
@@ -15,12 +16,24 @@ and restores them from `Drop`, so a panic between writing and restoring still pu
 Three rules keep it honest. A mutation that does not compile is thrown away, since it fails every
 test for one reason and says nothing about dependencies. A run where nothing failed is reported as
 establishing nothing rather than as a pass. And the suite runs once without a change first: a test that
-is red already is left out, and a project that does not compile is refused.
+is red already is left out, and a project that does not compile is refused, as is a command that fails and names
+no test.
 `tests/cache_validate_blames_only_what_it_broke.rs` pins the last one, because two red tests were
 reported as 20 holes in the graph.
 
 Whether a mutation compiled is told by whether a test ran, and not by a compiler error in the output
 alone: a failing test here quotes one often, and the mutations that broke the most tests were thrown away.
+
+A command that fails is not one of which no test failed. Only cargo's output used to be read, so on a pytest
+project a test failed and the tool said that none did (#151). JUnit XML is read too now, and a failure that nothing
+names is counted apart: it may have been a compiler. A report has the class of a test, so two tests of one name are
+told apart, and where the index has none in that class, as for an inherited one, every test of the name will do.
+`tests/cache_validate_reads_any_suite.rs` pins these. What pytest 9.0.2 and Surefire write was looked at on
+2026-12-27; Gradle and others were not tried.
+
+Python kept bytecode of the broken source: it goes by the size and the second of the last change, and `<` is as long
+as `>`. In 10 of 12 repeats a quick suite then ran the wrong code, and after 5 of the 12 so did the project, with
+everything put back. So no command is run without `PYTHONDONTWRITEBYTECODE`.
 
 A test that failed and that the index does not know as a test counts as missed. It used to be passed over,
 which made the graph look best where it was blind. The table of depths at the end is from the same runs, so

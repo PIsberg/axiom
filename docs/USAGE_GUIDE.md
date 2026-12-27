@@ -234,10 +234,10 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 test, its class.
 
 Measured on this repository on 2026-12-27 with
-`.github/scripts/blast_radius_stats.py`, 1889 non-test symbols against 640 tests at
-depth 1: 507 symbols reach at least one test, and those select a mean of 6.1 and
-a median of 3, pruning a mean of 99.0% and a median of 99.5%. Mean pairwise
-Jaccard overlap between two symbols' answers is 0.01. The 1,382 symbols that reach
+`.github/scripts/blast_radius_stats.py`, 1912 non-test symbols against 653 tests at
+depth 1: 514 symbols reach at least one test, and those select a mean of 6.1 and
+a median of 3, pruning a mean of 99.1% and a median of 99.5%. Mean pairwise
+Jaccard overlap between two symbols' answers is 0.01. The 1,398 symbols that reach
 no test are the honest answer for what nothing exercises directly, not a claim that
 changing one is safe.
 
@@ -807,7 +807,7 @@ only one of them (2026-12-27).
 | `axiom blast-radius --symbol <SYM> [--depth N] [--format text\|json\|dot]` | The tests that can reach a symbol, and the percentage pruned. `json` is the whole answer with its causal paths; `dot` draws those paths for Graphviz, `\| dot -Tsvg > radius.svg` |
 | `axiom affected [--since REV] [--format text\|commands\|json]` | Every test that the change since a git revision can make fail, and the commands that run them, or what makes a full run necessary. `--format commands` prints the commands alone, for a script. `HEAD`, the default, is what is not committed yet; `main` is the whole branch |
 | `axiom record --test-command <CMD>` | Runs the tests of a Java project once and keeps in `.axiom/ran.json` what each of them ran and read, for `axiom affected` to leave out more. See [3.9](#39-axiom_affected_tests) |
-| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select. Tests that fail without a change are left out. Ends with a table of what each depth and `axiom affected` would have found, and how many tests they select. `--symbol <SYM>`, more than once if need be, breaks that one instead of a sample |
+| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select. Tests that fail without a change are left out. Ends with a table of what each depth and `axiom affected` would have found, and how many tests they select. `--symbol <SYM>`, more than once if need be, breaks that one instead of a sample. `--test-command <CMD>` is run by a shell. Which tests failed is read from cargo's output and from the JUnit XML reports written below `--path`. Surefire and Gradle write them, so `mvn test` will do, with `--fail-at-end` where there are modules. For pytest it is `python -m pytest --junitxml=report.xml --continue-on-collection-errors`: without the last one, a change that keeps one module from loading ends the run before any test. A command that fails and names no test is counted apart, since that may have been a compiler |
 | `axiom cache-audit --path <DIR>` | Measures what a verdict cache would decide against what the blast radius selects, without caching anything or skipping any test |
 | `axiom bench --iterations <N>` | Measures how long one Rust evaluation takes on this machine, reporting min, median, max and mean |
 | `axiom demo` | Walks through query, blast radius, evaluation and record on a fixture in a temporary workspace, and prints how long each took |
