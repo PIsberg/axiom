@@ -71,7 +71,7 @@ def test_manifests(repo_root: Path):
     agents_md_path = plugin_dir / "rules" / "AGENTS.md"
     assert agents_md_path.is_file(), f"rules/AGENTS.md missing at {agents_md_path}"
     agents_md = agents_md_path.read_text(encoding="utf-8")
-    for req_kw in ["axiom_query_symbol", "axiom_get_blast_radius", "axiom_eval_patch", "axiom_apply_mutation", "axiom_attest_commit"]:
+    for req_kw in ["axiom_query_symbol", "axiom_get_blast_radius", "axiom_affected_tests", "axiom_eval_patch", "axiom_apply_mutation", "axiom_attest_commit"]:
         assert req_kw in agents_md, f"rules/AGENTS.md missing key guideline: {req_kw}"
     log("rules/AGENTS.md is valid.")
 
@@ -98,7 +98,7 @@ def test_cli_and_mcp_runtime(binary_path: str):
 
     # 2. Help check
     res_help = run_cmd([binary_path, "--help"])
-    for cmd in ["serve", "eval", "symbol", "blast-radius", "scan", "search", "verify", "mcp-config"]:
+    for cmd in ["serve", "eval", "symbol", "blast-radius", "affected", "scan", "search", "verify", "mcp-config"]:
         assert cmd in res_help.stdout, f"Subcommand '{cmd}' missing from CLI help"
     log("All subcommands advertised in CLI help.")
 
@@ -145,7 +145,7 @@ def test_cli_and_mcp_runtime(binary_path: str):
         assert len(idx_data.get("nodes", {})) >= 3, f"Expected at least 3 symbols indexed, got: {idx_data}"
         log(f"Workspace indexed successfully with {len(idx_data['nodes'])} symbols.")
 
-        # 5. Test Live stdio MCP Handshake and all 8 tools
+        # 5. Test Live stdio MCP Handshake and all 9 tools
         log("Starting stdio MCP server session...")
         proc = subprocess.Popen(
             [binary_path, "serve"],
@@ -186,6 +186,7 @@ def test_cli_and_mcp_runtime(binary_path: str):
         expected_tools = {
             "axiom_query_symbol",
             "axiom_get_blast_radius",
+            "axiom_affected_tests",
             "axiom_eval_patch",
             "axiom_run_tests",
             "axiom_apply_mutation",

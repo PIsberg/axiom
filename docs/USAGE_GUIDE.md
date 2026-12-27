@@ -64,7 +64,7 @@ sequenceDiagram
 
 ## 3. MCP Tool Reference
 
-Eight tools. Every response below is what the current build returns; the shapes
+Nine tools. Every response below is what the current build returns; the shapes
 were captured from a running server rather than written from memory.
 
 A tool that cannot answer returns an `error` field rather than a plausible
@@ -182,6 +182,10 @@ An empty `impacted_tests` means the index found no dependents. That is not the
 same as nothing being affected: if the change matters, run the suite. It is the
 usual answer for a private helper several calls below anything a test names:
 check `tests_by_depth` before concluding nothing covers it.
+
+This answers for one symbol and says what to run first. What may be left out at the
+end is another question, and [`axiom_affected_tests`](#39-axiom_affected_tests)
+answers that one.
 
 ### What the graph is built from
 
@@ -659,6 +663,65 @@ the exit code; `reported` means an agent said so. Prefer this over
 resting on `executed` carries an observation and one resting on `reported`
 carries a claim.
 
+### 3.9 `axiom_affected_tests`
+
+Every test that a change can make fail, so that the others can be left out.
+
+* **Request**: `{"since": "main"}`
+* **Response**:
+  ```json
+  {
+    "since": "9d808ce0641b2c208d21e13a8504388c2b994680",
+    "changed_files": ["src/lib.rs"],
+    "changed_symbols": ["src/lib.rs::price"],
+    "changed_symbols_total": 1,
+    "affected_tests": ["tests/cart.rs::total_adds_the_postage"],
+    "affected_tests_total": 1,
+    "tests_in_project": 2,
+    "run_everything": false,
+    "run_everything_because": [],
+    "commands": ["cargo test -p shop --test cart -- total_adds_the_postage"],
+    "tests_without_a_command": [],
+    "changed_and_untested": [],
+    "assumed_not_read_by_a_test": []
+  }
+  ```
+
+The change is all that is different between the revision and the files as they are
+now: committed, staged, neither, and files git does not know yet. `since` defaults to
+`HEAD`, which is what is not committed. A branch is compared with the commit where it
+left `main`, so what others did there meanwhile is not counted.
+
+**What it follows.** Every changed line belongs to a symbol, or to none, and then it
+stands for the whole file. From there it goes as far as the graph does, with no depth.
+What was removed or renamed is followed in the code from before. An `import` counts
+for the names it brings in, and in Rust and Go a name that means something else since
+the change is a change in each place that uses it. A test that reads files of the
+project by a path it puts together is always run.
+
+**When it cannot tell, it says so.** `run_everything` is true, `run_everything_because`
+has the reasons, and `commands` runs the whole suite. The reasons are a manifest, a lock
+file or another part of the build; a file that is neither source nor documentation and
+that no source names; source in a language that is not read or in a directory that is
+skipped; code in no symbol of a file that has none; and a pytest hook. The tests that
+are known to be reached are still listed, because they are worth running first.
+
+* `commands`: run them as they are, with `axiom_run_tests`. They cover cargo, pytest,
+  go, Maven, Gradle, vitest, jest, mocha, Playwright, jasmine and `node --test`. When
+  they would name more than 50 tests of a language and at least half of it, they run
+  all of it.
+* `tests_without_a_command`: tests that no known runner has, which is all of C and C++,
+  and those in a file whose name is not safe in a shell, such as one with `$` in it.
+* `changed_and_untested`: changed symbols that no test leads to. A green run says nothing
+  about them.
+* `assumed_not_read_by_a_test`: documentation and the settings of an editor, an agent or
+  a CI service that changed. No test names them, so they were left out.
+
+**What it does not see.** It reads the code as it is written. A test that gets to the
+code by a name put together at run time, through a network, a database or a program that
+something else built does not show up. Keep a full run on the main branch, where it
+costs nobody a wait.
+
 ---
 
 ## 4. CLI Reference Commands
@@ -669,7 +732,8 @@ carries a claim.
 | `axiom eval --symbol <SYM> -c <CODE>` | Compiles and runs a snippet in the symbol's own language, exiting non-zero if it fails or if nothing could be run. Not a sandbox outside WebAssembly |
 | `axiom symbol --path <SYM>` | Queries AST node metadata and type signatures |
 | `axiom blast-radius --symbol <SYM> [--depth N] [--format text\|json\|dot]` | The tests that can reach a symbol, and the percentage pruned. `json` is the whole answer with its causal paths; `dot` draws those paths for Graphviz, `\| dot -Tsvg > radius.svg` |
-| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select. Tests that fail without a change are left out. Ends with a table of what each depth would have found and how many tests it selects. `--symbol <SYM>`, more than once if need be, breaks that one instead of a sample |
+| `axiom affected [--since REV] [--format text\|commands\|json]` | Every test that the change since a git revision can make fail, and the commands that run them, or what makes a full run necessary. `--format commands` prints the commands alone, for a script. `HEAD`, the default, is what is not committed yet; `main` is the whole branch |
+| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select. Tests that fail without a change are left out. Ends with a table of what each depth and `axiom affected` would have found, and how many tests they select. `--symbol <SYM>`, more than once if need be, breaks that one instead of a sample |
 | `axiom cache-audit --path <DIR>` | Measures what a verdict cache would decide against what the blast radius selects, without caching anything or skipping any test |
 | `axiom bench --iterations <N>` | Measures how long one Rust evaluation takes on this machine, reporting min, median, max and mean |
 | `axiom demo` | Walks through query, blast radius, evaluation and record on a fixture in a temporary workspace, and prints how long each took |

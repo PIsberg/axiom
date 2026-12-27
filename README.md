@@ -97,6 +97,10 @@ measurements; the figures to quote are in
 * **Blast-radius test selection.** Reverse dependency reachability narrows a
   change to the tests that can reach the symbol, with deeper layers surveyed and
   reported separately so a caller can widen.
+* **The tests a diff can break.** `axiom affected` compares the files with a git
+  revision, follows every changed line to the tests behind it, and gives the
+  commands. Where a change cannot be followed, such as one to a manifest, it says
+  to run everything and names the reason.
 * **Snippet evaluation in the symbol's own language.** Rust goes to `rustc`,
   WebAssembly to wasmtime, and Python, JavaScript, TypeScript, Go, Java, Kotlin
   and Scala to their own toolchains. Every verdict comes from a real run of the
@@ -333,12 +337,13 @@ For Claude Code, Cursor and custom agents:
 
 ---
 
-## The Eight MCP Tools
+## The Nine MCP Tools
 
 | Tool | What it does |
 |---|---|
 | `axiom_query_symbol` | Symbol metadata: kind, signature, docstring, hash, line range, direct dependencies, and `source_text`, the symbol as its file reads now. On a miss it also returns `total_symbols_in_index`, which tells a real index from an empty one |
 | `axiom_get_blast_radius` | The tests that can reach a symbol, with deeper layers surveyed and reported separately |
+| `axiom_affected_tests` | Every test that the change since a git revision can make fail, with the commands that run them. When that cannot be told it says `run_everything` and why |
 | `axiom_eval_patch` | Compiles and runs a snippet in the symbol's own language and reports the real outcome |
 | `axiom_apply_mutation` | Records a mutation to the shared, commutative operation log. With `write_source` it also changes the symbol's file: `edit` replaces a symbol, adds one after it or deletes it. Other agents' edits are kept, and two changes to the same lines are refused as `CONFLICT` |
 | `axiom_run_tests` | Runs the project's own test command and records the outcome as an `executed` verification, or `NO_TESTS_RAN` when it ran none |
@@ -365,8 +370,9 @@ for the other.
 | `axiom search --query <STR> [--mode literal\|regex\|auto]` | Text search across the repository. Literal by default, so `.` and `(` match themselves; `--mode regex` compiles the query as a pattern, `--mode auto` picks regex only for queries that cannot be meant as literal text |
 | `axiom eval --symbol <SYM> -c <CODE>` | Compiles and runs a snippet in the symbol's own language and reports the real outcome |
 | `axiom blast-radius --symbol <SYM> [--depth N] [--format text\|json\|dot]` | The tests that can reach a symbol, and the percentage pruned. `json` is the whole answer with its causal paths; `dot` draws those paths for Graphviz, `\| dot -Tsvg > radius.svg` |
+| `axiom affected [--since REV] [--format text\|commands\|json]` | Every test that the change since a git revision can make fail, and the commands that run them, or what makes a full run necessary. `HEAD`, the default, is what is not committed yet; `main` is the whole branch |
 | `axiom symbol --path <SYM>` | AST node metadata, signature and direct dependencies |
-| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select, and what each depth would have selected. `--symbol <SYM>` breaks that one instead of a sample |
+| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select, and what each depth and `axiom affected` would have selected. `--symbol <SYM>` breaks that one instead of a sample |
 | `axiom cache-audit --path <DIR>` | Measures what a verdict cache would decide against what the blast radius selects, without caching anything or skipping any test. See [docs/verdict_cache_audit.md](docs/verdict_cache_audit.md) |
 | `axiom bench --iterations <N>` | Measures how long one Rust evaluation takes on this machine: min, median, max, mean |
 | `axiom demo` | Walks through one change as an agent makes it, against a seeded fixture in a temporary workspace, and prints how long each step took |

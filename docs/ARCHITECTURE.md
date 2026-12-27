@@ -66,7 +66,7 @@ flowchart TB
 
     Prov[["axiom-proto: sealed, chained ProvenanceAttestation"]]
 
-    Agent <-->|8 tools| MCP
+    Agent <-->|9 tools| MCP
     CLI --> Dispatch
     MCP --> Dispatch
     Dispatch --> Ast
@@ -205,6 +205,26 @@ that ten changes broke, so the selection says what to run first and not what is
 safe to leave out. `axiom cache-audit` compares two readings of the same graph,
 so a call the parsers never recorded is invisible to both walks at once; see
 [verdict_cache_audit.md](verdict_cache_audit.md).
+
+**A diff is another question than a symbol.** The blast radius ranks: what to run after
+an edit, with a depth so that the answer stays short. `axiom affected` leaves out: each
+test it does not name is a claim that this test cannot fail. So it has no depth, it
+follows what was removed in the graph from before the change, and a change it cannot
+follow makes it answer "run everything" with the reason. The graph from before is built
+from the files as they are with the old texts of the changed ones, so nothing is
+checked out.
+
+```mermaid
+flowchart LR
+    Diff[git diff, untracked files] --> Lines[Changed lines by symbol]
+    Lines --> Now[Graph as it is]
+    Lines --> Before[Graph from before, for what is gone]
+    Now --> Tests[Tests that reach it, at any depth]
+    Before --> Tests
+    Diff --> Why[Manifest, data, unread source] --> All[Run everything, and why]
+    Tests --> Commands[Commands for the project's runners]
+    All --> Commands
+```
 
 ### 2.5 Trigram search
 

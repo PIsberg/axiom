@@ -1,6 +1,6 @@
 # axiom-cli
 
-clap subcommands (19 as of 2026-09-11), all of which drive `AxiomMcpServer`. Nothing depends on
+clap subcommands (20 as of 2026-12-27), all of which drive `AxiomMcpServer`. Nothing depends on
 this crate. `src/mutate.rs` holds the in-place symbol mutation that `cache-validate` uses.
 
 ## Ground truth comes from `cache-validate`, not from the audit

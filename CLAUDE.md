@@ -95,7 +95,7 @@ agent sees through `axiom_get_blast_radius`.
 
 **The agent-visible surface**, all declared and dispatched in `axiom-core/src/mcp.rs`:
 
-- 8 tools: `axiom_query_symbol`, `axiom_get_blast_radius`, `axiom_eval_patch`,
+- 9 tools: `axiom_query_symbol`, `axiom_get_blast_radius`, `axiom_affected_tests`, `axiom_eval_patch`,
   `axiom_apply_mutation`, `axiom_attest_commit`, `axiom_record_verification`,
   `axiom_search_regex`, `axiom_run_tests`.
 - 3 prompts: `axiom_review_patch`, `axiom_targeted_refactor`, `axiom_attest_task`.

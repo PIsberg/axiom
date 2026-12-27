@@ -491,6 +491,13 @@ It adds one rule: a member that nobody names belongs to its type, because a base
 a string can call it. It goes through the users of a name once, since every method of a Java class has the name of
 its class.
 
+What a diff changed is worked out in `src/change.rs`: `file_change` cuts the old and the new text of a file into the
+lines of each symbol and the rest, and compares those. A type stands for its header and not for its methods, or an
+edit to the last line of a class changed the class and all who mention it. An import is given back as the names it
+brings in. Rust and Go resolve a name by what is declared around it, so there `differs_from` compares the graph with
+the one from before. `tests_to_run` adds the tests that read files by a path they put together
+(`WHERE_IT_IS`), which no edge can show. `tests/change.rs` and `tests/affected.rs` pin these.
+
 Judged against what ran (2026-12-27): of the 94,996 pairs of a function of networkx and a test that runs it, 11 are
 missing, and a change to one function selects 12.0% of the suite on average and 0.8% would do. On async-test-lib the
 median symbol selects 0.4% of the tests and a quarter of them 98.5%. The references in its class files give 0.5% and

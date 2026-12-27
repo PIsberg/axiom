@@ -36,7 +36,18 @@ Determine which test suites are impacted by changes to the symbol:
   }
 }
 ```
-Run `impacted_tests` while you work instead of the full suite, and the full suite once before the change is finished: a test it does not name can still fail.
+Run `impacted_tests` while you work instead of the full suite. It says what to run first, not what may be left out: a test it does not name can still fail.
+
+Before the change is finished, ask for every test that the whole diff can make fail:
+```json
+{
+  "name": "axiom_affected_tests",
+  "arguments": {
+    "since": "main"
+  }
+}
+```
+Run each of its `commands` with `axiom_run_tests`. `run_everything` means that the change could not be followed, and then they run the whole suite. Write a test for what `changed_and_untested` lists, or say that it has none.
 
 ### 3. Evaluate Hypotheses in Sandbox
 Run rapid validation snippets across Java, Rust, Python, Go, TypeScript/JavaScript, Kotlin, and Scala:

@@ -1,7 +1,7 @@
 # axiom-core
 
 The MCP server. `src/mcp.rs` (2,408 lines) declares and dispatches every surface the agent sees:
-8 tools, 3 prompts, 3 resources. The CLI is not a separate code path; every subcommand constructs
+9 tools, 3 prompts, 3 resources. The CLI is not a separate code path; every subcommand constructs
 an `AxiomMcpServer` and calls these same functions, so a bug reproduced through
 `axiom blast-radius` is the bug an agent sees through `axiom_get_blast_radius`.
 
@@ -92,6 +92,26 @@ A new surface that reads the graph goes through `catch_up`; in the CLI that is `
 A test that puts symbols in memory, or saves a mutation, needs a workspace of its own, as in
 `tests/mcp_test.rs`. `with_index(None)` is the `.axiom` of the crate's directory, and a server reads what
 another test saves there.
+
+## What a diff can break is asked in `affected.rs`, and it may not leave a test out by mistake
+
+`Affected::since` is `axiom_affected_tests` and `axiom affected`. A test it does not name is not run, so
+each thing it cannot follow is a reason to run everything, and the answer says which. When a new case
+comes up, the default is a reason, never silence.
+
+- **Every changed line counts.** `AstIndex::file_change` gives each to a symbol, to an import or to the
+  file. A line that ended up with nobody would be a change without a test.
+- **What is gone is followed where it was.** `AstIndex::as_it_was` scans the tree with the old texts of the
+  changed files in place of the new ones. It was a checkout in a temporary directory, which took 43 of
+  the 52 s that a commit of 34 files needed on a tree of 3,300; now that commit takes 21 s.
+- **`commands.rs` writes for a shell.** An agent runs its output, and a repository names its files. Nothing
+  goes into a command that `can_be_said` did not pass; the rest goes to `by_hand`. A new runner goes
+  through it too, and gets a case in `a_class_name_or_an_option_is_no_part_of_a_command_either`.
+- **Half of a suite is all of it.** Past 50 tests and half of a language the command is the plain one.
+  Eight Maven commands of 6,000 characters each ran 98.5% of a suite.
+
+`git.rs` is the one place that starts git, here and in the gate: without the `GIT_DIR` that a hook has.
+`tests/affected_tests_of_a_diff.rs` works in real repositories.
 
 ## Seeding is asked for, not automatic
 

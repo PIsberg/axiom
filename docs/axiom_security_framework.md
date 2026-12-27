@@ -93,6 +93,13 @@ pins the fails-again and tampered cases.
 and the same process-tree kill, bounded by `AXIOM_TEST_TIMEOUT_SECS` (default
 600).
 
+**A name in the repository does not become part of a command.** `axiom_affected_tests`
+answers with commands that an agent runs as they are, and some of them hold the names of
+test files. Between double quotes a shell still runs `$(...)` and backticks, a runner
+takes a file called `--config=x` for an option, and a Java class goes in without quotes.
+So a file with such a name is in no command and is listed in `tests_without_a_command`.
+`crates/axiom-core/tests/affected_tests_of_a_diff.rs` pins it.
+
 ### A verdict is never invented
 
 The failure mode this codebase treats as most serious is not an escape, it is a
