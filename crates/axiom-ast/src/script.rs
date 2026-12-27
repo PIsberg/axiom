@@ -124,7 +124,7 @@ impl Text {
     }
 
     /// Whether a statement can start with token `i`.
-    fn starts_statement(&self, i: usize) -> bool {
+    pub(crate) fn starts_statement(&self, i: usize) -> bool {
         let Some(before) = i.checked_sub(1) else {
             return true;
         };
@@ -218,7 +218,7 @@ impl Text {
     /// The token after the expression that starts at `i`: a semicolon, the
     /// bracket around it, the start of the next statement, or a comma where
     /// `commas` separate.
-    fn past_expression(&self, i: usize, commas: bool) -> usize {
+    pub(crate) fn past_expression(&self, i: usize, commas: bool) -> usize {
         let mut at = i;
         while self.step()
             && let Some(kind) = self.kind(at)

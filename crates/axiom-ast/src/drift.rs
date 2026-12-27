@@ -242,6 +242,8 @@ impl AstIndex {
             sources,
             recorded,
             saved_as,
+            loads,
+            services,
         } = other;
         set(&self.nodes, nodes);
         set(&self.reverse_deps, reverse_deps);
@@ -267,6 +269,8 @@ impl AstIndex {
         set(&self.sources, sources);
         set(&self.recorded, recorded);
         set(&self.saved_as, saved_as);
+        set(&self.loads, loads);
+        set(&self.services, services);
     }
 }
 

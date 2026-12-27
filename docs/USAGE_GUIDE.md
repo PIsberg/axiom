@@ -700,12 +700,29 @@ for the names it brings in, and in Rust and Go a name that means something else 
 the change is a change in each place that uses it. A test that reads files of the
 project by a path it puts together is always run.
 
+Some code runs and is called by nobody, so it counts for the tests that make it run:
+
+* what a file of Python, JavaScript, TypeScript or Go does while it is loaded, for every
+  test that loads it, however far away. That includes `conftest.py`, the settings and
+  apps of Django, the set-up files in the configuration of vitest, jest and mocha, and a
+  program that a test starts by its name;
+* what a decorator hands to an object, such as `@app.route` of Flask, for every test that
+  loads the file;
+* what has an annotation in Java, Kotlin or Scala, for every test that starts a container:
+  Spring, Quarkus, Micronaut, Arquillian or Weld. A class that has tests in it only counts
+  when its annotation makes a bean of it, such as `@TestConfiguration`;
+* what `META-INF/services` or a `module-info.java` provides, for whoever uses the service.
+
 **When it cannot tell, it says so.** `run_everything` is true, `run_everything_because`
 has the reasons, and `commands` runs the whole suite. The reasons are a manifest, a lock
 file or another part of the build; a file that is neither source nor documentation and
 that no source names; source in a language that is not read or in a directory that is
-skipped; code in no symbol of a file that has none; and a pytest hook. The tests that
-are known to be reached are still listed, because they are worth running first.
+skipped; code in no symbol of a file that has none; a pytest hook; and a changed symbol
+that nothing leads from to a test. That last one can mean that it has no test, or that
+something runs it that the code does not show, as a template or a name in a string does.
+Rust, Go and C leave less room for that, so there it is only a reason when a program's
+`main` uses the symbol. The tests that are known to be reached are still listed, because
+they are worth running first.
 
 * `commands`: run them as they are, with `axiom_run_tests`. They cover cargo, pytest,
   go, Maven, Gradle, vitest, jest, mocha, Playwright, jasmine and `node --test`. Each
@@ -722,7 +739,7 @@ are known to be reached are still listed, because they are worth running first.
 * `shown_in_part`: only there when a list was cut, with how many it really has. The lists
   end at 100, and `commands` at 40; `axiom affected --format commands` prints them all.
 * `changed_and_untested`: changed symbols that no test leads to. A green run says nothing
-  about them.
+  about them. Where one may still be run by a test, everything is.
 * `assumed_not_read_by_a_test`: documentation and the settings of an editor, an agent or
   a CI service that changed. No test names them, so they were left out.
 
@@ -752,7 +769,8 @@ behind a failure run as well. It works by an agent that each JVM below it loads 
 * **A changed method body** is only for the tests that ran that method. Everything else, a
   signature, a field, an import, a new method, another language, goes by the code as
   before, and so does a test that the recording has not seen, such as one with a tag that
-  was left out.
+  was left out. A body that nothing in the code leads to is for those that it has not seen,
+  and no reason to run everything.
 * **A test that ran or read what changed is added**, also when nothing in the code leads to
   it: by reflection, or because it reads the sources by a path.
 

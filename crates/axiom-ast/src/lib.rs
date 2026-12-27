@@ -31,6 +31,7 @@ mod extents;
 mod go;
 mod jvm;
 mod jvm_uses;
+mod loads;
 mod locals;
 mod python;
 mod rust;
@@ -42,6 +43,7 @@ mod strip;
 mod tokens;
 mod trigram;
 
+pub use affected::Untested;
 pub use change::FileChange;
 pub use drift::Drift;
 use drift::{PARSERS, Source, Sources, Stamp, digest, portable_root, real_path, root_in, stamp};
@@ -481,6 +483,10 @@ pub struct AstIndex {
     recorded: RwLock<HashSet<String>>,
     /// The index file as this last read or wrote it.
     saved_as: RwLock<Stamp>,
+    /// What runs without a call, once somebody asked. Until the next scan.
+    loads: RwLock<Option<Arc<loads::Loads>>>,
+    /// Services with the types that provide them, which no source says.
+    services: RwLock<Vec<(String, String)>>,
 }
 
 impl Default for AstIndex {
@@ -516,6 +522,8 @@ impl AstIndex {
             sources: RwLock::new(Some(Default::default())),
             recorded: RwLock::new(HashSet::new()),
             saved_as: RwLock::new(None),
+            loads: RwLock::new(None),
+            services: RwLock::new(Vec::new()),
         }
     }
 
@@ -2229,6 +2237,7 @@ impl AstIndex {
 
     /// Remove everything a single file contributed to the graph.
     fn forget_file(&self, file_path: &str) {
+        *self.loads.write().unwrap() = None;
         let previous = self.file_to_symbols.write().unwrap().remove(file_path);
         self.pending_refs.write().unwrap().remove(file_path);
         self.extents.write().unwrap().remove(file_path);
@@ -2887,6 +2896,8 @@ impl AstIndex {
             sources: RwLock::new(sources),
             recorded: RwLock::new(payload.recorded.into_iter().collect()),
             saved_as: RwLock::new(saved_as),
+            loads: RwLock::new(None),
+            services: RwLock::new(Vec::new()),
         };
         index.rebuild_reverse_deps();
         Ok(index)

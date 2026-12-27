@@ -101,6 +101,10 @@ comes up, the default is a reason, never silence.
 
 - **Every changed line counts.** `AstIndex::file_change` gives each to a symbol, to an import or to the
   file. A line that ended up with nobody would be a change without a test.
+- **"No test" is an answer only where that is certain.** A changed symbol from which nothing leads to a test is a
+  reason to run everything, unless `untested` says that nothing out of sight can run it, or the recording was asked
+  about it. A view of Django and a program that a test starts used to come back with no tests and no reason.
+  `provided` reads `META-INF/services` for the index, since a scan reads only source.
 - **What is gone is followed where it was.** `AstIndex::as_it_was` scans the tree with the old texts of the
   changed files in place of the new ones. It was a checkout in a temporary directory, which took 43 of
   the 52 s that a commit of 34 files needed on a tree of 3,300; now that commit takes 21 s.

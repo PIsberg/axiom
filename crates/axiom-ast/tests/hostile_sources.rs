@@ -122,6 +122,28 @@ fn read_nested(ext: &str) {
     }
 }
 
+/// What runs on load is read from the text once more, when somebody asks.
+#[test]
+fn what_runs_on_load_is_read_to_its_end_as_well() {
+    for ext in ["py", "ts"] {
+        let mut files = Vec::new();
+        for (i, (open, close, middle)) in NESTED.iter().enumerate() {
+            let unclosed = open.repeat(DEEP / 4) + middle;
+            files.push((format!("a{i}/open.{ext}"), unclosed.clone()));
+            files.push((format!("a{i}/b.{ext}"), unclosed + &close.repeat(DEEP / 4)));
+        }
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(name, text)| (&**name, &**text))
+            .collect();
+        let index = indexed(&files);
+        let started = Instant::now();
+        index.tests_reaching(["a"]);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(20), "{took:?} for .{ext}");
+    }
+}
+
 /// The shortest thing that looks like a whole comment opens one.
 #[test]
 fn a_comment_is_not_closed_by_its_own_star() {
@@ -699,11 +721,30 @@ fn two_long_lists_do_not_multiply() {
                 list("  def test_t#(self): pass", "\n")
             ),
         ),
+        (
+            "py",
+            format!(
+                "{}\n{}\n{}",
+                list("from a.deep import a# as b", "\n"),
+                list("from a.deep import c# as d#", "\n"),
+                list("d#(b, 'a.deep.d#')", "\n")
+            ),
+        ),
+        (
+            "ts",
+            format!(
+                "{}\n{}\n{}",
+                list("import { a# as b, default as c# } from './deep'", "\n"),
+                list("export { a# as b }", "\n"),
+                list("c#(b, './deep')", "\n")
+            ),
+        ),
     ];
     let look = |(i, (ext, text)): (usize, &(&str, String))| {
         let dot = if ext.starts_with('_') { "" } else { "." };
         let index = in_a_minute(|| {
             let index = indexed(&[(&format!("a/deep{dot}{ext}"), text)]);
+            index.tests_reaching(["a"]);
             let other = format!("{text}\n");
             let _ = AstIndex::file_change(&format!("a.{ext}"), Some(&other), Some(text), &[]);
             index

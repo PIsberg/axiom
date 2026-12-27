@@ -158,11 +158,117 @@ fn a_change_selects_the_tests_that_it_reaches() {
 
     gate.edit("gate.py", "return 1", "return 2");
     let found = gate.affected();
+    assert_eq!(found.untested, ["gate.py::alone"]);
     assert!(
-        found.tests.is_empty() && found.reasons.is_empty(),
+        found.reasons[0].starts_with("nothing leads from gate.py::alone to a test"),
         "{found:?}"
     );
-    assert_eq!(found.untested, ["gate.py::alone"]);
+    assert_eq!(found.commands, ["python -m pytest"]);
+}
+
+/// "No test" is an answer only where the code shows all that can run something. A view, a
+/// service and what a program does were changes without a test, and the commands ran nothing.
+#[test]
+fn what_no_test_leads_to_is_not_taken_for_untested() {
+    let shop = Repository::of(&[
+        ("pyproject.toml", "[project]\nname = 'shop'\n"),
+        (
+            "app.py",
+            "from flask import Flask\n\napp = Flask(__name__)\n\n@app.route('/')\ndef index():\n    return 1\n\ndef lone():\n    return 1\n\ndef lost():\n    return 1\n",
+        ),
+        (
+            "tests/test_app.py",
+            "from app import app\n\ndef test_index():\n    app.test_client().get('/')\n",
+        ),
+        ("tests/test_other.py", "def test_other():\n    pass\n"),
+    ]);
+    shop.edit(
+        "app.py",
+        "def index():\n    return 1",
+        "def index():\n    return 2",
+    );
+    let found = shop.affected();
+    assert!(found.reasons.is_empty(), "{found:?}");
+    assert_eq!(found.commands, ["python -m pytest tests/test_app.py"]);
+    shop.edit(
+        "app.py",
+        "def lone():\n    return 1",
+        "def lone():\n    return 2",
+    );
+    shop.edit(
+        "app.py",
+        "def lost():\n    return 1",
+        "def lost():\n    return 2",
+    );
+    let found = shop.affected();
+    assert!(
+        found.reasons[0].starts_with("nothing leads from app.py::lone and 1 more to a test"),
+        "{found:?}"
+    );
+    assert_eq!(found.commands, ["python -m pytest"]);
+
+    let door = Repository::of(&[
+        ("pom.xml", "<project/>\n"),
+        (
+            "src/main/java/p/Door.java",
+            "package p;\n\npublic interface Door {\n    int level();\n}\n",
+        ),
+        (
+            "src/main/java/p/Iron.java",
+            "package p;\n\npublic class Iron implements Door {\n    public int level() {\n        return 1;\n    }\n}\n",
+        ),
+        (
+            "src/main/resources/META-INF/services/p.Door",
+            "# the default\np.Iron # and no other\n",
+        ),
+        (
+            "src/test/java/p/DoorTest.java",
+            "package p;\n\nclass DoorTest {\n    @Test\n    void level() {\n        ServiceLoader.load(Door.class);\n    }\n}\n",
+        ),
+        (
+            "src/test/java/p/OtherTest.java",
+            "package p;\n\nclass OtherTest {\n    @Test\n    void other() {\n    }\n}\n",
+        ),
+    ]);
+    door.edit("src/main/java/p/Iron.java", "return 1", "return 2");
+    let found = door.affected();
+    assert!(found.reasons.is_empty(), "{found:?}");
+    assert_eq!(door.tests(), ["p.DoorTest::level"]);
+
+    // The compiler knows who can call this, unless it is a program that does.
+    let tool = Repository::of(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub fn lone() -> u32 {\n    1\n}\n\npub fn used() -> u32 {\n    1\n}\n",
+        ),
+        ("src/main.rs", "fn main() {\n    tool::used();\n}\n"),
+        ("tests/a.rs", "#[test]\nfn a() {\n}\n"),
+    ]);
+    tool.edit(
+        "src/lib.rs",
+        "lone() -> u32 {\n    1",
+        "lone() -> u32 {\n    2",
+    );
+    let found = tool.affected();
+    assert_eq!(found.untested, ["src/lib.rs::lone"]);
+    assert!(
+        found.reasons.is_empty() && found.commands.is_empty(),
+        "{found:?}"
+    );
+    tool.edit(
+        "src/lib.rs",
+        "used() -> u32 {\n    1",
+        "used() -> u32 {\n    2",
+    );
+    let found = tool.affected();
+    assert!(
+        found.reasons[0].starts_with("nothing leads from src/lib.rs::used to a test"),
+        "{found:?}"
+    );
 }
 
 /// What was committed on a branch is a part of the change, and what others committed to main
@@ -202,7 +308,9 @@ fn what_is_gone_is_followed_from_where_it_was() {
 
     // Nothing here says that `turn` is another one now.
     gate.write("lock.py", "def turned():\n    return 1\n");
-    assert_eq!(gate.tests(), [OPEN]);
+    let found = gate.affected();
+    assert_eq!(found.tests.iter().collect::<Vec<_>>(), [OPEN]);
+    assert_eq!(found.untested, ["lock.py::turned"]);
     gate.reset();
 
     std::fs::remove_file(gate.0.join("lock.py")).expect("remove it");
@@ -266,6 +374,53 @@ fn a_test_that_reads_the_tree_is_always_run() {
     gate.commit();
     gate.edit("lock.py", "return 1", "return 2");
     assert_eq!(gate.tests(), [OPEN, "tests/test_tree.py::test_sources"]);
+    gate.reset();
+
+    // What is loaded for all of them and does so does not make each a test like that.
+    gate.write(
+        "conftest.py",
+        "import pathlib\n\ndef root():\n    return pathlib.Path(__file__).parent\n\nROOT = root()\n",
+    );
+    gate.commit();
+    gate.edit("lock.py", "return 1", "return 2");
+    assert_eq!(gate.tests(), [OPEN, "tests/test_tree.py::test_sources"]);
+
+    // Neither does what JUnit is told to load for each of them.
+    let test = |name: &str, code: &str| {
+        format!(
+            "package p;\n\nclass {name} {{\n    @Test\n    void runs() {{\n        {code}\n    }}\n}}\n"
+        )
+    };
+    let door = Repository::of(&[
+        ("pom.xml", "<project/>\n"),
+        (
+            "src/main/java/p/Door.java",
+            "package p;\n\nclass Door {\n    int level() {\n        return 1;\n    }\n}\n",
+        ),
+        (
+            "src/test/java/p/Where.java",
+            "package p;\n\npublic class Where implements BeforeAllCallback {\n    public void beforeAll(ExtensionContext context) {\n        root(\"user.dir\");\n    }\n}\n",
+        ),
+        (
+            "src/test/resources/META-INF/services/org.junit.jupiter.api.extension.Extension",
+            "p.Where\n",
+        ),
+        (
+            "src/test/java/p/DoorTest.java",
+            &test("DoorTest", "new Door().level();"),
+        ),
+        ("src/test/java/p/OtherTest.java", &test("OtherTest", "")),
+        (
+            "src/test/java/p/TreeTest.java",
+            &test("TreeTest", "read(System.getProperty(\"user.dir\"));"),
+        ),
+    ]);
+    door.edit("src/main/java/p/Door.java", "return 1", "return 2");
+    assert_eq!(door.tests(), ["p.DoorTest::runs", "p.TreeTest::runs"]);
+    door.reset();
+    // A change to that itself is one for each of them.
+    door.edit("src/test/java/p/Where.java", "root(", "top(");
+    assert_eq!(door.tests().len(), 3);
 }
 
 /// In Rust an import can change what a call means in a file that nobody touched.

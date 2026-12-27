@@ -211,6 +211,7 @@ impl AstIndex {
     /// last declaration above where it recorded none. The error that makes is
     /// charging a sibling rather than charging all forty tests in the file.
     pub(crate) fn resolve_reference_edges(&self) {
+        *self.loads.write().unwrap() = None;
         let mut pending = std::mem::take(&mut *self.pending_refs.write().unwrap());
         let extents = std::mem::take(&mut *self.extents.write().unwrap());
         let gives = std::mem::take(&mut *self.gives.write().unwrap());

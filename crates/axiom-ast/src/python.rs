@@ -1232,7 +1232,11 @@ pub(crate) fn settle(
         }
         let always = fixtures.always.get(file).map_or(&[][..], Vec::as_slice);
         let always: Vec<String> = always.iter().map(|key| format!("{key}::")).collect();
-        if let Some(directory) = file.strip_suffix(CONFTEST) {
+        let of_conftest = file.strip_suffix(CONFTEST);
+        let of_conftest = of_conftest.filter(|above| above.is_empty() || above.ends_with('/'));
+        // One in a file without tests is a plugin's, and that is there for all of them.
+        let is_plugin = !always.is_empty() && tests[file].is_empty();
+        if let Some(directory) = of_conftest.or(is_plugin.then_some("")) {
             let below = tests.range::<str, _>((Bound::Included(directory), Bound::Unbounded));
             let below = below.take_while(|(file, _)| file.starts_with(directory));
             let below: Vec<&str> = below.flat_map(|(_, tests)| tests).copied().collect();

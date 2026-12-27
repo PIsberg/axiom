@@ -48,6 +48,9 @@ public class Runner {
 }
 "#;
 
+/// Nothing uses it, which can also mean that nobody sees who does.
+const LONE: &str = "package p;\n\nclass Lone {\n    int one() {\n        return 1;\n    }\n}\n";
+
 const GATE: &str = "package p;
 
 class Gate {
@@ -90,6 +93,7 @@ impl Project {
                 "package p;\n\n{annotation}\n@interface Test {{\n}}\n\n{annotation}\n@interface Slow {{\n}}\n"
             ),
         );
+        write("src/main/java/p/Lone.java", LONE);
         write("src/test/java/p/Runner.java", RUNNER);
         write(
             "src/test/java/p/OpenTest.java",
@@ -286,6 +290,13 @@ fn a_test_that_did_not_run_a_method_is_not_run_for_its_body() {
         project.write("src/main/java/p/Gate.java", &GATE.replacen(from, to, 1));
         project.affected()
     };
+    project.write("src/main/java/p/Lone.java", &LONE.replace('1', "2"));
+    let (_, said) = project.axiom(&["affected"]);
+    assert!(
+        said.contains("nothing leads from p.Lone::one to a test"),
+        "{said}"
+    );
+    project.write("src/main/java/p/Lone.java", LONE);
     // All of them use the class, and that is as far as the graph can tell.
     let (mut every, recording) = edit("return WIDTH;", "return WIDTH + 1;");
     assert_eq!((every.len(), recording.is_null()), (14, true), "{every:?}");
@@ -345,6 +356,20 @@ fn a_test_that_did_not_run_a_method_is_not_run_for_its_body() {
         .0,
         every
     );
+
+    // That nobody runs it is known as well.
+    project.write("src/main/java/p/Gate.java", GATE);
+    project.write("src/main/java/p/Lone.java", &LONE.replace('1', "2"));
+    let (lone, _) = project.affected();
+    assert!(
+        always.iter().all(|test| lone.iter().any(|one| one == test)),
+        "{lone:?}"
+    );
+    assert!(
+        !lone.iter().any(|one| one == "p.OpenTest::works"),
+        "{lone:?}"
+    );
+    project.write("src/main/java/p/Lone.java", LONE);
 
     // It goes on being of use when other things were committed since.
     project.write(

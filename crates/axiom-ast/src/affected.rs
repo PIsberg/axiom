@@ -1,13 +1,24 @@
 //! Which tests a change can make fail.
 //!
 //! `compute_blast_radius` answers for one symbol and stops at a depth, which is right for
-//! what to run first and wrong for what may be left out. This follows every edge there is.
+//! what to run first and wrong for what may be left out. This follows every edge there is,
+//! and goes on where `loads` knows that something runs without one.
 
 use crate::AstIndex;
+use crate::loads::{Below, Language, Loads, Met, is_below};
 use axiom_proto::AstNode;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+
+/// A symbol that no test leads to.
+#[derive(Debug, PartialEq)]
+pub struct Untested<'a> {
+    pub symbol: &'a str,
+    /// Whether that means that no test runs it. A framework, a name in a string or a program
+    /// that a test starts can run what nothing in the code leads to.
+    pub is_certain: bool,
+}
 
 impl AstIndex {
     /// Every test that something leads to from one of these symbols, however far away.
@@ -15,8 +26,17 @@ impl AstIndex {
         &self,
         symbols: impl IntoIterator<Item = &'a str>,
     ) -> BTreeSet<String> {
+        self.tests_from(symbols, Some(&self.loads()))
+    }
+
+    /// The same, and only by what the code names without `loads`.
+    fn tests_from<'a>(
+        &self,
+        symbols: impl IntoIterator<Item = &'a str>,
+        loads: Option<&Loads>,
+    ) -> BTreeSet<String> {
         let nodes = self.nodes.read().unwrap();
-        let mut tests = self.reaching(&nodes, symbols, false);
+        let mut tests = self.walk(&nodes, symbols, loads, false, &mut false);
         // A class that is a test stands for each test in it.
         let methods = nodes.iter().filter(|(key, node)| {
             let class = key.split_once("::").map(|(class, _)| class);
@@ -36,21 +56,40 @@ impl AstIndex {
     }
 
     /// Those of these symbols that no test leads to.
-    pub fn untested<'a>(&self, symbols: &[&'a str]) -> Vec<&'a str> {
+    pub fn untested<'a>(&self, symbols: &[&'a str]) -> Vec<Untested<'a>> {
+        let loads = self.loads();
         let nodes = self.nodes.read().unwrap();
-        let is_untested = |symbol: &&&str| self.reaching(&nodes, [**symbol], true).is_empty();
-        symbols.par_iter().filter(is_untested).copied().collect()
+        let untested = |symbol: &&'a str| {
+            let mut is_program = false;
+            let found = self.walk(&nodes, [*symbol], Some(&loads), true, &mut is_program);
+            // In these a name is looked up, and a test cannot come upon one that it does not
+            // have, other than by starting the program.
+            let file = self.file_of_key(symbol).unwrap_or_default();
+            let is_resolved = matches!(Self::extension_of(&file), "rs" | "go")
+                || Self::C_FAMILY.contains(&Self::extension_of(&file));
+            found.is_empty().then_some(Untested {
+                symbol,
+                is_certain: is_resolved && !is_program,
+            })
+        };
+        symbols.par_iter().filter_map(untested).collect()
     }
 
     /// The tests that are met in going from these symbols to all that use them. With
-    /// `any` the first one is enough.
-    fn reaching<'a>(
+    /// `any` the first one is enough. It also notes whether the way led to a program.
+    fn walk<'a>(
         &self,
         nodes: &HashMap<String, AstNode>,
         symbols: impl IntoIterator<Item = &'a str>,
+        loads: Option<&Loads>,
         any: bool,
+        is_program: &mut bool,
     ) -> BTreeSet<String> {
         let rev = self.reverse_deps.read().unwrap();
+        let files = self.file_to_symbols.read().unwrap();
+        let file_of = self.symbol_to_file.read().unwrap();
+        // What was found out already about code that nobody calls.
+        let (mut run, mut asked) = (Met::default(), HashSet::<Below>::new());
         let mut tests = BTreeSet::new();
         let is_test = |key: &str| nodes.get(key).is_some_and(|node| node.kind == "test");
         let mut met: HashSet<Arc<str>> = HashSet::new();
@@ -96,9 +135,37 @@ impl AstIndex {
             }
             if is_test(&name) {
                 tests.insert(name.to_string());
-                if any {
-                    break;
+            }
+            if let (Some(loads), Some(node), Some(file)) =
+                (loads, nodes.get(&*name), file_of.get(&*name))
+            {
+                *is_program |= node.kind == "function" && name.ends_with("::main");
+                let mut found = loads.run(&name, node, file, &mut run);
+                let whole = found.whole.iter().filter_map(|file| files.get(file));
+                waiting.extend(whole.flatten().map(|key| Arc::from(key.as_str())));
+                waiting.extend(found.symbols.into_iter().map(Arc::from));
+                for service in found.services {
+                    match nodes.contains_key(&service) {
+                        true => waiting.push(service.into()),
+                        // Who asks for one from elsewhere is not known.
+                        false => found.below.push((String::new(), Language::Jvm)),
+                    }
                 }
+                let of_files = found.files.iter().filter_map(|file| files.get(file));
+                let mut here: Vec<&String> = of_files.flatten().collect();
+                for below in found.below {
+                    if asked.insert(below.clone()) {
+                        let (directory, language) = &below;
+                        let all = files.iter().filter(|(file, _)| {
+                            Language::of(file) == Some(*language) && is_below(file, directory)
+                        });
+                        here.extend(all.flat_map(|(_, keys)| keys));
+                    }
+                }
+                tests.extend(here.into_iter().filter(|key| is_test(key)).cloned());
+            }
+            if any && !tests.is_empty() {
+                break;
             }
             met.insert(name);
         }
@@ -106,7 +173,10 @@ impl AstIndex {
     }
 
     /// The symbols, tests mostly, in which a test's own code asks where the project is. They
-    /// read files by paths that they put together, and any file can be one of those.
+    /// read files by paths that they put together, and any file can be one of those. One that
+    /// runs for every test, as an extension that JUnit is told of does, mostly looks for its
+    /// own directory. To follow that by `loads` ran 10,856 tests of async-test-lib for a line
+    /// in a workflow, where 10 have something to do with it.
     fn tests_that_read_the_tree(&self) -> BTreeSet<String> {
         let asks = WHERE_IT_IS
             .iter()
@@ -123,7 +193,7 @@ impl AstIndex {
             file.is_some_and(|file| Self::is_test_path_or_file(&file))
         });
         let all: Vec<String> = of_test.into_iter().chain(in_test_file).collect();
-        self.tests_reaching(all.iter().map(String::as_str))
+        self.tests_from(all.iter().map(String::as_str), None)
     }
 
     /// The symbols on whose lines a text is, comments and strings included. A line of no

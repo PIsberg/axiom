@@ -40,6 +40,10 @@ pub struct Affected {
     pub recorded: Option<Recorded>,
     /// The tests that a recording has with what changed, whatever the graph says.
     seen: BTreeSet<String>,
+    /// Those of the untested that something out of sight can run.
+    unled: Vec<String>,
+    /// What changed only in its body, which was asked of a recording.
+    asked: BTreeSet<String>,
 }
 
 /// What became of a recording.
@@ -70,6 +74,32 @@ const NAMED: usize = 100;
 /// How many commands an answer has. A repository can have a build in each of its examples.
 const COMMANDS: usize = 40;
 
+/// Tells the index which types a `ServiceLoader` finds. No source has that.
+fn provided(root: &Path, index: &AstIndex) -> Result<(), String> {
+    let listed = git(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ":(glob)**/META-INF/services/*",
+        ],
+    )?;
+    for path in listed.split('\0').filter(|path| !path.is_empty()) {
+        let service = path.rsplit('/').next().unwrap_or(path);
+        let text = index.manifest(path).unwrap_or_default();
+        let types = text.lines().filter_map(|line| line.split('#').next());
+        index.provides(
+            service,
+            types.map(str::trim).filter(|name| !name.is_empty()),
+        );
+    }
+    Ok(())
+}
+
 impl Affected {
     /// The tests that the change since `rev` can make fail, committed or not. What was
     /// committed there after this branch left it is no part of the change.
@@ -93,6 +123,7 @@ impl Affected {
         found.files = changed.iter().map(|file| file.path.clone()).collect();
         let now = AstIndex::new();
         let summary = now.scan_directory(&root).map_err(|e| e.to_string())?;
+        provided(&root, &now)?;
         found.total = now.total_tests_count();
         if changed.is_empty() {
             return Ok(found);
@@ -109,7 +140,10 @@ impl Affected {
         } else if let Some(ran) = Recording::load(&root)? {
             found.recorded = Some(match found.since_recorded(&ran, &now) {
                 Ok(possible) if possible.reasons.is_empty() && unread.is_empty() => {
-                    found.go_by(&ran, &possible, &every)
+                    let used = found.go_by(&ran, &possible, &every);
+                    // Whether a test that was recorded runs these is known.
+                    found.unled.retain(|key| !possible.asked.contains(key));
+                    used
                 }
                 Ok(possible) => {
                     let why = possible.reasons.iter().chain(&unread).next();
@@ -118,6 +152,15 @@ impl Affected {
                 }
                 Err(why) => Recorded::NotUsed(why),
             });
+        }
+        if let Some(first) = found.unled.first() {
+            let more = match found.unled.len() - 1 {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            found.reasons.push(format!(
+                "nothing leads from {first}{more} to a test, so there is none or something runs it that the code does not show"
+            ));
         }
         let to_run = if found.reasons.is_empty() {
             &found.tests
@@ -147,7 +190,7 @@ impl Affected {
     /// Keeps the tests that are in both answers, since each of the two is enough to leave
     /// one out, and those that were seen with what changed.
     fn go_by(&mut self, ran: &Recording, possible: &Self, every: &BTreeSet<String>) -> Recorded {
-        let known = if self.reasons.is_empty() {
+        let known = if self.reasons.is_empty() && self.unled.is_empty() {
             &self.tests
         } else {
             every
@@ -276,6 +319,9 @@ impl Affected {
         let old = needs_old.then(|| AstIndex::as_it_was(&self.root, &before));
         let old = old.transpose().map_err(|e| e.to_string())?;
         if let Some(old) = &old {
+            provided(&self.root, old)?;
+        }
+        if let Some(old) = &old {
             let differs = now.differs_from(old).into_iter();
             // One that uses something else because its own text says so.
             seeds.extend(differs.filter(|key| !only_bodies.contains(key)));
@@ -322,11 +368,13 @@ impl Affected {
             bodies.retain(|body| of.symbols.contains(&body.key));
             files.retain(|(path, _)| of.files.iter().any(|file| file == path));
             self.seen = ran.seen_with(&bodies, &files);
+            self.asked = only_bodies;
             return Ok(());
         }
 
         let keys: Vec<&str> = seeds.iter().map(String::as_str).collect();
-        for key in now.untested(&keys) {
+        for one in now.untested(&keys) {
+            let key = one.symbol;
             let file = now.file_of_key(key).unwrap_or_default();
             // A bean that a test loads by its name, or source that is a test's data.
             if AstIndex::is_for_tests(&file) {
@@ -335,6 +383,9 @@ impl Affected {
                 ));
             } else {
                 self.untested.push(key.to_string());
+                if !one.is_certain {
+                    self.unled.push(key.to_string());
+                }
             }
         }
         seeds.extend(gone);

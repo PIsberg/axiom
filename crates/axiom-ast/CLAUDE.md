@@ -498,8 +498,35 @@ brings in. Rust and Go resolve a name by what is declared around it, so there `d
 the one from before. `tests_to_run` adds the tests that read files by a path they put together
 (`WHERE_IT_IS`), which no edge can show. `tests/change.rs` and `tests/affected.rs` pin these.
 
+**What runs without a call is in `src/loads.rs`.** A view of Flask, a Spring controller behind `MockMvc`, a function
+that a module calls at its end, an `init` of Go, a hook of pytest and a set-up file of vitest all came back as changes
+without a test (2026-12-27, 13 of 20 small projects). `walk` asks it at each symbol. It is read from the texts when
+somebody asks, is not saved, and `compute_blast_radius` leaves it alone, because whoever loads a file is often
+everybody. Rules that are easy to lose:
+
+- **Only a call runs something on load**: a name that is called or given to a call outside every function body. What
+  is asked of a name from outside the tree is not ours, or `os.environ.get` runs each `get` there is.
+- **A decorator that is a function of a module keeps nothing.** `@app.route` hands a function over and
+  `@nx._dispatchable` does not. When `import networkx as nx` was misread, a change in networkx selected 92% of the
+  suite.
+- **A name can be another one on the way.** `from m import a as b`, a default import and `export { a as b }` are
+  followed, and a name that the file declares itself means that one.
+- **Who reads the tree is followed without it** (`tests_that_read_the_tree`). An extension that JUnit is told of by a
+  service file looks for its own directory, and it runs for every test. Followed by `loads`, that made each of them a
+  reader: a line in a workflow of async-test-lib selected 10,856 tests, where 10 have something to do with it.
+- **A container leads to what names it and not to the whole file.** The symbols on the lines whose code names something of
+  `STARTS_A_CONTAINER` count, and the file as one that is loaded. A comment, a string and an import start nothing. A
+  class with tests in it is not looked for either, unless its annotation makes a bean: `@DisplayName` on a test led
+  through every test that starts Spring. Without these two, a change to a test of async-test-lib at `4324b18cd`
+  selected 43.3% of the suite on average, and with them 22.3% (2026-12-27, 301 tests sampled).
+- **`untested` says whether it is certain.** In Rust, Go and C it is, unless the way led to a `main`. Elsewhere no edge
+  is no proof, and `axiom-core` makes it a reason to run everything.
+
+`tests/runs_on_load.rs` pins each, with what must not be selected beside it.
+
 Judged against what ran (2026-12-27): of the 94,996 pairs of a function of networkx and a test that runs it, 2 are
-missing, and a change to one function selects 12.1% of the suite on average and 0.8% would do. On async-test-lib the
+missing, and a change to one function selects 16.6% of the suite on average and 0.8% would do. It was 12.1% before what
+runs on load counted. On async-test-lib the
 median symbol selects 0.4% of the tests and a quarter of them 98.5%. The references in its class files give 0.5% and
 79%, so most of that is no fault of the graph: no answer that is worked out from code alone does much better.
 
