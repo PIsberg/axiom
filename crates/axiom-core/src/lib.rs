@@ -8,6 +8,6 @@ pub mod resolve;
 mod source_write;
 
 pub use affected::{Affected, Recorded, differences};
-pub use git::git;
+pub use git::{folded, git};
 pub use mcp::AxiomMcpServer;
 pub use recording::Recording;

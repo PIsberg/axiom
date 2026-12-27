@@ -167,6 +167,19 @@ impl Project {
         assert!(out.status.success(), "{args:?}: {out:?}");
     }
 
+    /// Commits a file under a name that the disk may not have for it.
+    fn add_as(&self, file: &str, name: &str) {
+        let out = Command::new("git")
+            .args(["hash-object", "-w", file])
+            .current_dir(&self.0)
+            .output()
+            .expect("git starts");
+        let blob = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let entry = format!("100644,{blob},{name}");
+        self.git(&["update-index", "--add", "--cacheinfo", &entry]);
+        self.git(&["commit", "-q", "--no-verify", "-m", "a"]);
+    }
+
     fn head(&self) -> String {
         let head = std::fs::read_to_string(self.0.join(".git/refs/heads/main")).unwrap();
         head.trim().to_string()
@@ -382,6 +395,48 @@ fn a_recording_that_came_with_the_code_is_not_gone_by() {
     assert!(!ok && said.contains("ran.json is in git"), "{said}");
     project.git(&["rm", "-q", "--cached", ".axiom/ran.json"]);
     project.git(&["commit", "-q", "--no-verify", "-m", "a"]);
+    // The disk has none of these under that name, which is a change that cannot be followed.
+    let is_refused = |name: &str| {
+        let (_, said) = project.axiom(&["affected", "--format", "json"]);
+        let answer: serde_json::Value = serde_json::from_str(&said).expect("json");
+        let why = answer["recording"]["not_used"].as_str().unwrap_or_default();
+        assert!(why.contains("ran.json is in git as"), "{name}: {answer}");
+        project.git(&["rm", "-q", "--cached", name]);
+        project.git(&["commit", "-q", "--no-verify", "-m", "a"]);
+    };
+
+    // A disk that does not tell letters apart, or passes over some, opens these as well.
+    for name in [
+        ".ax\u{131}om/ran.json",
+        ".axiom/ran.j\u{17f}on",
+        ".axiom/ran\u{200c}.json",
+    ] {
+        let other = project.0.join("target/other");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, "{}").unwrap();
+        project.add_as("target/other", name);
+        is_refused(name);
+    }
+
+    // And one directory can have a second name, as AXIOM~1 is one on Windows.
+    let (here, other) = (project.0.join(".axiom"), project.0.join("other"));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&here, &other).unwrap();
+    #[cfg(windows)]
+    {
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&other, &here])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+    project.add_as("target/other", "other/ran.json");
+    is_refused("other/ran.json");
+    #[cfg(unix)]
+    std::fs::remove_file(&other).unwrap();
+    #[cfg(windows)]
+    std::fs::remove_dir(&other).unwrap();
 
     #[cfg(unix)]
     {

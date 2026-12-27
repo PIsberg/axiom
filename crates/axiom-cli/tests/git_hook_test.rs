@@ -617,6 +617,8 @@ fn a_ledger_under_another_case_is_not_one_that_is_not_there() {
             "part/.axiom/attestations.json",
             "part/.axiom/Attestations.json",
         ),
+        // HFS+ passes over this one.
+        ("part/.axiom", "part/.ax\u{200c}iom"),
     ] {
         let dir = TempDir::new("case");
         let root = dir.path();

@@ -11,7 +11,7 @@
 //! What a test is charged with is what its process ran, and every process that this one
 //! started, because a value that one test made can be what the next one finds.
 
-use crate::git::git;
+use crate::git::{folded, git};
 use axiom_ast::AstIndex;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -71,12 +71,30 @@ impl Recording {
             }
         }
         // A disk that does not tell letters apart gives it by any spelling, and a submodule
-        // has no files here, only itself.
-        let listed = git(root, &["ls-files", "-z", "--", ":(icase).axiom"])?;
-        let mut names = listed.split('\0').map(str::to_ascii_lowercase);
-        let is_in_git = names.any(|name| matches!(&*name, ".axiom" | ".axiom/ran.json"));
-        Ok(is_in_git.then(|| {
-            ".axiom/ran.json is in git, so it can say what whoever sent it wants".to_string()
+        // has no files here, only itself. Windows also gives a long name a short one, such as
+        // AXIOM~1, so whatever is as deep is asked for where it leads.
+        let listed = git(root, &["ls-files", "-z"])?;
+        let real = |path: PathBuf| std::fs::canonicalize(path).ok();
+        let (directory, file) = (real(root.join(".axiom")), real(Self::path(root)));
+        let is_it = |name: &&str| {
+            let there = match name.split('/').count() {
+                1 => &directory,
+                2 => &file,
+                _ => return false,
+            };
+            matches!(&*folded(name), ".axiom" | ".axiom/ran.json")
+                || (there.is_some() && real(root.join(name)) == *there)
+        };
+        let found = listed
+            .split('\0')
+            .filter(|name| !name.is_empty())
+            .find(is_it);
+        Ok(found.map(|name| {
+            let other = match name {
+                ".axiom/ran.json" => String::new(),
+                name => format!(" as {}", name.escape_debug()),
+            };
+            format!(".axiom/ran.json is in git{other}, so it can say what whoever sent it wants")
         }))
     }
 

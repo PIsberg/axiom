@@ -108,8 +108,9 @@ as you would, unconfined, with an agent in each JVM that it compiles into a new 
 its own. What it keeps, `.axiom/ran.json`, decides which tests `axiom affected` leaves out,
 so take that file only from a run you trust, such as your own CI on the main branch. One
 that git tracks, or that is reached through a link, came with the code and is not used, and
-the answer says so. A damaged one is an error, and the commit in it has to be a hash before
-git is asked for it.
+the answer says so. That holds for every name that opens the file: another case, letters
+that a file system takes for the same, and the short names of Windows such as `AXIOM~1`.
+A damaged one is an error, and the commit in it has to be a hash before git is asked for it.
 
 ### A verdict is never invented
 

@@ -4,7 +4,7 @@
 //! ledger that lost it is a whole chain. What it was before has to come from somewhere
 //! else: the commit before, or a seal that somebody kept.
 
-use axiom_core::git;
+use axiom_core::{folded, git};
 use axiom_proto::signing::fingerprint;
 use axiom_proto::{ProvenanceAttestation, RecordState};
 use std::path::Path;
@@ -141,11 +141,6 @@ enum Earlier {
     Ledger(String, Vec<ProvenanceAttestation>),
     /// There is none, and why.
     None(String),
-}
-
-/// A name as a file system may compare it that does not tell case apart.
-fn folded(name: &str) -> String {
-    name.to_uppercase().to_lowercase()
 }
 
 /// Where a workspace has its ledger, for git.

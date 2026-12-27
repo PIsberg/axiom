@@ -33,6 +33,16 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         .to_string())
 }
 
+/// A name as a file system may compare it that does not tell all letters apart. NTFS and APFS
+/// do not go by case, for which `ı` is an `i` and `ſ` an `s`, and HFS+ does not see marks of
+/// no width. What is the same by this can be one file, and what is not can be too: see
+/// `Recording::is_not_ours` for the other names that Windows has.
+pub fn folded(name: &str) -> String {
+    let is_seen = |c: &char| !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}');
+    let seen: String = name.chars().filter(is_seen).collect();
+    seen.to_uppercase().to_lowercase()
+}
+
 /// The bytes of these blobs as they were committed. No filter runs, which could be a program
 /// that a repository names.
 pub(crate) fn blobs(dir: &Path, ids: &[&str]) -> Result<Vec<Vec<u8>>, String> {
