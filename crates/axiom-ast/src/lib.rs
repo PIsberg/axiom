@@ -24,6 +24,7 @@ thread_local! {
 
 mod affected;
 mod c_family;
+mod change;
 mod drift;
 mod edit;
 mod extents;
@@ -41,6 +42,7 @@ mod strip;
 mod tokens;
 mod trigram;
 
+pub use change::FileChange;
 pub use drift::Drift;
 use drift::{PARSERS, Source, Sources, Stamp, digest, portable_root, real_path, root_in, stamp};
 pub use edit::Edited;
@@ -1951,6 +1953,22 @@ impl AstIndex {
 
     /// Recursively scan and parse a real repository directory into the Merkle AST CAS
     pub fn scan_directory(&self, root: &Path) -> std::io::Result<ScanSummary> {
+        self.scan(root, None)
+    }
+
+    /// The index of the tree with these files as they were: with another text, or not there.
+    /// Everything else is read as it is now, and there is no text to search in it.
+    pub fn as_it_was(root: &Path, was: &HashMap<String, Option<String>>) -> std::io::Result<Self> {
+        let index = Self::new();
+        index.scan(root, Some(was))?;
+        Ok(index)
+    }
+
+    fn scan(
+        &self,
+        root: &Path,
+        was: Option<&HashMap<String, Option<String>>>,
+    ) -> std::io::Result<ScanSummary> {
         // The absolute root the relative keys are resolved against. Symbol keys
         // are stored relative to it, so joining it back on is the only place the
         // filesystem sees an absolute path.
@@ -1958,16 +1976,32 @@ impl AstIndex {
         // Listed before they are read, so that a file changed in between looks
         // different the next time.
         let Listing {
-            files: listed,
+            files: mut listed,
             links_out,
         } = source_files(&abs_root)?;
+        if let Some(was) = was {
+            listed.retain(|file| !was.contains_key(&file.key));
+            let there = was
+                .iter()
+                .filter_map(|(key, text)| Some((key, text.as_ref()?)));
+            listed.extend(there.map(|(key, text)| sources::SourceFile {
+                key: key.clone(),
+                path: abs_root.join(key),
+                len: text.len() as u64,
+                modified: None,
+            }));
+            listed.sort();
+        }
         *self.scan_root.write().unwrap() = Some(abs_root.clone());
 
         // Read the files first, dropping what each contributed last time, so a
         // renamed symbol does not survive beside its new name.
         let texts: Vec<Option<String>> = listed
             .par_iter()
-            .map(|file| std::fs::read_to_string(&file.path).ok())
+            .map(|file| match was.and_then(|was| was.get(&file.key)) {
+                Some(text) => text.clone(),
+                None => std::fs::read_to_string(&file.path).ok(),
+            })
             .collect();
         let source = Source {
             scip: false,
@@ -1993,7 +2027,7 @@ impl AstIndex {
                 None => unread.push(file.key.clone()),
             }
         }
-        {
+        if was.is_none() {
             // Most of a tree is as it was when it is scanned again.
             let mut searched = self.zoekt_index.write().unwrap();
             let changed = files

@@ -69,7 +69,10 @@ happened and passed, and says whether axiom ran it or an agent reported it.
 
 axiom_apply_mutation records a Tree-CRDT change. With write_source it changes, adds \
 or deletes a symbol in its file, and keeps what other agents wrote there meanwhile. \
-axiom_search_regex searches source text.";
+axiom_search_regex searches source text.
+
+Before a change is finished, axiom_affected_tests names every test that the whole diff \
+can make fail, with the commands that run them. It says so when only a full run will do.";
 
 /// The identity a caller asked to be recorded as, or an error naming the field.
 ///
@@ -1189,7 +1192,7 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_get_blast_radius",
-                            "description": "The tests that reach a symbol, so a change can be checked without running everything. impacted_tests holds what to run: direct dependents, and tests reaching the symbol through an accessor. tests_by_depth also lists tests that reach it through another class, at depth 2 and beyond, which are not in impacted_tests because including them costs more precision than it gains; widen max_depth to move them into the answer. causal_paths provides the propagation path from target symbol to each test. An empty result means none were found in the index, which is not the same as nothing being affected. It is what to run first, not proof that nothing else breaks: run the whole suite before the change is finished.",
+                            "description": "The tests that reach a symbol, so a change can be checked without running everything. impacted_tests holds what to run: direct dependents, and tests reaching the symbol through an accessor. tests_by_depth also lists tests that reach it through another class, at depth 2 and beyond, which are not in impacted_tests because including them costs more precision than it gains; widen max_depth to move them into the answer. causal_paths provides the propagation path from target symbol to each test. An empty result means none were found in the index, which is not the same as nothing being affected. It is what to run first after one edit, not proof that nothing else breaks: ask axiom_affected_tests before the change is finished.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -1197,6 +1200,16 @@ impl AxiomMcpServer {
                                     "max_depth": { "type": "integer", "default": 1, "description": "Graph traversal depth (default 1 for targeted direct dependents)" }
                                 },
                                 "required": ["symbol_path"]
+                            }
+                        },
+                        {
+                            "name": "axiom_affected_tests",
+                            "description": "Every test that a change can make fail, so that the others can be left out. The change is all that is different between a git revision and the files as they are now, committed or not, untracked files included. Each changed line is charged to its symbol, or to everything in its file when it is in none, and those are followed as far as they go, in the code from before as well for what was removed. commands runs the tests: use those as they are, with axiom_run_tests. When run_everything is true, run_everything_because says what could not be followed, such as a manifest, a data file nothing names or a language that is not read, and commands runs the whole suite. changed_and_untested lists changed symbols that no test leads to, which a green run says nothing about. It follows the code as written: a test that gets to it by a name put together at run time, a network or a database is not seen.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "since": { "type": "string", "default": "HEAD", "description": "The git revision to compare with: HEAD for what is not committed yet, main or origin/main for a branch. A branch is compared with the commit where it left that revision" }
+                                }
                             }
                         },
                         {
@@ -1281,7 +1294,7 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_run_tests",
-                            "description": "Run the project's own test command and record the outcome so a provenance record can rest on it. Unlike axiom_record_verification, axiom runs the command itself and observes the exit code, so the record says 'executed', not 'reported'. Build the command from the tests axiom_get_blast_radius named, so only the affected tests run: for example 'cargo test --test e2e_test search_modes', or 'pytest tests/test_gate.py::test_is_open'. The command runs in the workspace root with a confined environment, so it cannot read the signing key, and is killed with everything it started if it outruns AXIOM_TEST_TIMEOUT_SECS (default 600). A non-zero exit is recorded as a failed check; attesting against a failed check is refused. tests_executed is the number of tests the output says ran, or null when it gives none; a command that succeeds having run zero answers NO_TESTS_RAN and records nothing.",
+                            "description": "Run the project's own test command and record the outcome so a provenance record can rest on it. Unlike axiom_record_verification, axiom runs the command itself and observes the exit code, so the record says 'executed', not 'reported'. Take the command from axiom_affected_tests, or build it from the tests axiom_get_blast_radius named, so only the affected tests run: for example 'cargo test --test e2e_test search_modes', or 'pytest tests/test_gate.py::test_is_open'. The command runs in the workspace root with a confined environment, so it cannot read the signing key, and is killed with everything it started if it outruns AXIOM_TEST_TIMEOUT_SECS (default 600). A non-zero exit is recorded as a failed check; attesting against a failed check is refused. tests_executed is the number of tests the output says ran, or null when it gives none; a command that succeeds having run zero answers NO_TESTS_RAN and records nothing.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -2257,6 +2270,22 @@ impl AxiomMcpServer {
                         Ok(json!({ "error": e, "query": query, "mode_requested": requested }))
                     }
                 }
+            }
+
+            "axiom_affected_tests" => {
+                let since = match args.get("since") {
+                    None | Some(Value::Null) => "HEAD",
+                    Some(_) => match required_line(&args, "since") {
+                        Ok(since) => since,
+                        Err(e) => return Ok(json!({ "error": e })),
+                    },
+                };
+                let workspace = self.axiom_dir.parent();
+                let workspace = workspace.unwrap_or(std::path::Path::new("."));
+                Ok(match crate::Affected::since(workspace, since) {
+                    Ok(affected) => affected.answer(),
+                    Err(why) => json!({ "error": why }),
+                })
             }
 
             "axiom_run_tests" => {

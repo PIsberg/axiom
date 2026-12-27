@@ -4,7 +4,9 @@
 //! what to run first and wrong for what may be left out. This follows every edge there is.
 
 use crate::AstIndex;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use axiom_proto::AstNode;
+use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 impl AstIndex {
@@ -13,9 +15,35 @@ impl AstIndex {
         &self,
         symbols: impl IntoIterator<Item = &'a str>,
     ) -> BTreeSet<String> {
-        let rev = self.reverse_deps.read().unwrap();
         let nodes = self.nodes.read().unwrap();
+        let mut tests = self.reaching(&nodes, symbols, false);
+        // A class that is a test stands for each test in it.
+        let methods = nodes.iter().filter(|(key, node)| {
+            let class = key.split_once("::").map(|(class, _)| class);
+            node.kind == "test" && class.is_some_and(|class| tests.contains(class))
+        });
+        let methods: Vec<String> = methods.map(|(key, _)| key.clone()).collect();
+        tests.extend(methods);
+        tests
+    }
 
+    /// Those of these symbols that no test leads to.
+    pub fn untested<'a>(&self, symbols: &[&'a str]) -> Vec<&'a str> {
+        let nodes = self.nodes.read().unwrap();
+        let is_untested = |symbol: &&&str| self.reaching(&nodes, [**symbol], true).is_empty();
+        symbols.par_iter().filter(is_untested).copied().collect()
+    }
+
+    /// The tests that are met in going from these symbols to all that use them. With
+    /// `any` the first one is enough.
+    fn reaching<'a>(
+        &self,
+        nodes: &HashMap<String, AstNode>,
+        symbols: impl IntoIterator<Item = &'a str>,
+        any: bool,
+    ) -> BTreeSet<String> {
+        let rev = self.reverse_deps.read().unwrap();
+        let mut tests = BTreeSet::new();
         let is_test = |key: &str| nodes.get(key).is_some_and(|node| node.kind == "test");
         let mut met: HashSet<Arc<str>> = HashSet::new();
         let mut waiting: Vec<Arc<str>> = Vec::new();
@@ -58,21 +86,135 @@ impl AstIndex {
             {
                 waiting.push(owner.into());
             }
+            if is_test(&name) {
+                tests.insert(name.to_string());
+                if any {
+                    break;
+                }
+            }
             met.insert(name);
         }
-
-        let mut tests: BTreeSet<String> = met
-            .iter()
-            .filter(|name| is_test(name))
-            .map(|name| name.to_string())
-            .collect();
-        // A class that is a test stands for each test in it.
-        let methods = nodes.iter().filter(|(key, node)| {
-            let class = key.split_once("::").map(|(class, _)| class);
-            node.kind == "test" && class.is_some_and(|class| tests.contains(class))
-        });
-        let methods: Vec<String> = methods.map(|(key, _)| key.clone()).collect();
-        tests.extend(methods);
         tests
     }
+
+    /// The symbols, tests mostly, in which a test's own code asks where the project is. They
+    /// read files by paths that they put together, and any file can be one of those.
+    pub fn tests_that_read_the_tree(&self) -> BTreeSet<String> {
+        let asks = WHERE_IT_IS
+            .iter()
+            .flat_map(|word| self.symbols_with_text(word));
+        let nodes = self.nodes.read().unwrap();
+        let is_of_test = |key: &String| {
+            nodes.get(key).is_some_and(|node| node.kind == "test")
+                || key.split("::").any(|part| matches!(part, "test" | "tests"))
+        };
+        let (of_test, other): (Vec<String>, Vec<String>) = asks.partition(is_of_test);
+        drop(nodes);
+        let in_test_file = other.into_iter().filter(|key| {
+            let file = self.file_of_key(key);
+            file.is_some_and(|file| Self::is_test_path_or_file(&file))
+        });
+        let all: Vec<String> = of_test.into_iter().chain(in_test_file).collect();
+        self.tests_reaching(all.iter().map(String::as_str))
+    }
+
+    /// The symbols on whose lines a text is, comments and strings included. A line of no
+    /// symbol stands for all in its file.
+    pub fn symbols_with_text(&self, text: &str) -> BTreeSet<String> {
+        let mut lines: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let found = self
+            .zoekt_index
+            .read()
+            .unwrap()
+            .search(text, None, usize::MAX);
+        for hit in found {
+            if let Some(line) = hit.line_number.filter(|_| hit.line_content.contains(text)) {
+                lines.entry(hit.file_path).or_default().push(line);
+            }
+        }
+        let mut symbols = BTreeSet::new();
+        for (file, lines) in lines {
+            if let Some(content) = self.text_of(&file) {
+                symbols.extend(Self::symbols_on_lines(&file, &content, &lines));
+            }
+        }
+        symbols
+    }
+
+    /// The text of a file of the tree that was scanned last.
+    fn text_of(&self, file: &str) -> Option<String> {
+        let root = self.scan_root.read().unwrap().clone()?;
+        std::fs::read_to_string(crate::sources::inside(&root, file)?).ok()
+    }
+
+    /// The path below the scanned root of the file that a symbol is in, by its whole key.
+    pub fn file_of_key(&self, key: &str) -> Option<String> {
+        self.symbol_to_file.read().unwrap().get(key).cloned()
+    }
+
+    /// Whether the last scan read a file, or would have when that is gone.
+    pub fn reads(&self, file: &str, is_there: bool) -> bool {
+        if is_there {
+            return self.file_roots.read().unwrap().contains_key(file);
+        }
+        let root = self.scan_root.read().unwrap();
+        root.as_ref()
+            .is_some_and(|root| crate::sources::is_on_the_way(root, file))
+    }
+
+    /// The symbols that a file declares.
+    pub fn symbols_of_file(&self, file: &str) -> Vec<String> {
+        let files = self.file_to_symbols.read().unwrap();
+        files.get(file).cloned().unwrap_or_default()
+    }
+
+    /// The symbols whose last name is one of these.
+    pub fn symbols_named(&self, names: &BTreeSet<String>) -> Vec<String> {
+        let nodes = self.nodes.read().unwrap();
+        let is_one = |key: &&String| {
+            let last = key.rsplit("::").next().unwrap_or(key);
+            names.contains(last) || names.contains(Self::simple_name_of(key))
+        };
+        nodes.keys().filter(is_one).cloned().collect()
+    }
+
+    /// The symbols here that the graph of another scan says something else about: what they
+    /// use, or what they are. Their own text can be the same.
+    pub fn differs_from(&self, other: &Self) -> Vec<String> {
+        let (here, there) = (self.nodes.read().unwrap(), other.nodes.read().unwrap());
+        let is_other = |(key, node): &(&String, &AstNode)| {
+            there.get(*key).is_some_and(|was| {
+                let uses = |node: &AstNode| -> HashSet<String> {
+                    node.dependencies.iter().cloned().collect()
+                };
+                was.kind != node.kind
+                    || (was.dependencies != node.dependencies && uses(was) != uses(node))
+            })
+        };
+        here.iter()
+            .filter(is_other)
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Whether a file is one for tests, by its name or its directories, or holds what they
+    /// read.
+    pub fn is_for_tests(file: &str) -> bool {
+        let mut parts = file.split('/');
+        Self::is_test_path_or_file(file)
+            || parts.any(|part| matches!(part, "testdata" | "fixtures"))
+    }
 }
+
+/// How code asks where it is, in the languages that are read.
+const WHERE_IT_IS: [&str; 9] = [
+    "CARGO_MANIFEST_DIR",
+    "__file__",
+    "__dirname",
+    "import.meta.url",
+    "import.meta.dirname",
+    "runtime.Caller",
+    "user.dir",
+    "ClassFileImporter",
+    "AnalyzeClasses",
+];

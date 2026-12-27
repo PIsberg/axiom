@@ -1,0 +1,376 @@
+//! Which tests a change can make fail, for a run that leaves out the others.
+//!
+//! `axiom_get_blast_radius` says what to run first after one symbol changed. To leave tests
+//! out takes more: every line that changed has to be accounted for, with its symbols followed
+//! as far as they go, and what cannot be followed has to be said. A changed manifest, a file
+//! in a language that is not read or a test's data that nothing names are each a reason to run
+//! everything.
+
+use crate::commands;
+use crate::git::{blobs, git};
+use axiom_ast::{AstIndex, FileChange};
+use rayon::prelude::*;
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+/// The change between a commit and the files as they are, and what it can reach.
+#[derive(Debug, Default)]
+pub struct Affected {
+    /// The commit that it was compared with.
+    pub since: String,
+    pub root: PathBuf,
+    pub files: Vec<String>,
+    /// The symbols that are new, have another text or use something else than before, and
+    /// those that are gone.
+    pub symbols: BTreeSet<String>,
+    /// Why the tests below are not enough. None when they are.
+    pub reasons: Vec<String>,
+    pub tests: BTreeSet<String>,
+    pub total: usize,
+    /// Symbols that changed and that no test leads to.
+    pub untested: Vec<String>,
+    /// Files that changed and that are taken for something no test reads.
+    pub unread: Vec<String>,
+    pub commands: Vec<String>,
+    /// Tests for which there is no telling how they are run.
+    pub by_hand: Vec<String>,
+}
+
+/// One file that git says is another one.
+struct Changed {
+    path: String,
+    /// Its blob in the commit, when it was there.
+    was: Option<String>,
+    is_there: bool,
+    is_file: bool,
+}
+
+/// How many of a long list an answer names.
+const NAMED: usize = 100;
+
+impl Affected {
+    /// The tests that the change since `rev` can make fail, committed or not. What was
+    /// committed there after this branch left it is no part of the change.
+    pub fn since(dir: &Path, rev: &str) -> Result<Self, String> {
+        let commit = format!("{rev}^{{commit}}");
+        let commit = git(dir, &["rev-parse", "--verify", "--end-of-options", &commit])
+            .map_err(|why| format!("There is no commit {rev} to compare with: {why}"))?;
+        let top = git(dir, &["rev-parse", "--show-toplevel"])?;
+        let root = PathBuf::from(top.trim_end_matches(['\r', '\n']));
+        let base = git(&root, &["merge-base", commit.trim(), "HEAD"]).map_err(|why| {
+            format!("{rev} and HEAD have no common commit here, which a shallow clone can be the reason of: {why}")
+        })?;
+        let base = base.trim().to_string();
+
+        let mut found = Self {
+            since: base.clone(),
+            root: root.clone(),
+            ..Self::default()
+        };
+        let changed = changed_files(&root, &base)?;
+        found.files = changed.iter().map(|file| file.path.clone()).collect();
+        let now = AstIndex::new();
+        let summary = now.scan_directory(&root).map_err(|e| e.to_string())?;
+        found.total = now.total_tests_count();
+        if changed.is_empty() {
+            return Ok(found);
+        }
+        for file in &summary.unread {
+            found.reasons.push(format!("{file} cannot be read"));
+        }
+        found.follow(&changed, &now)?;
+
+        let every = now.test_symbol_paths().into_iter().collect();
+        let to_run = if found.reasons.is_empty() {
+            &found.tests
+        } else {
+            &every
+        };
+        (found.commands, found.by_hand) = commands::to_run(&now, &root, to_run, &every);
+        Ok(found)
+    }
+
+    fn follow(&mut self, changed: &[Changed], now: &AstIndex) -> Result<(), String> {
+        let came_or_went = changed
+            .iter()
+            .filter(|file| file.was.is_none() || !file.is_there);
+        let others: Vec<&str> = came_or_went.map(|file| file.path.as_str()).collect();
+        let ids: Vec<&str> = changed
+            .iter()
+            .filter_map(|file| file.was.as_deref())
+            .collect();
+        let mut blobs = blobs(&self.root, &ids)?.into_iter();
+        let text = |bytes: Option<Vec<u8>>| bytes.map(String::from_utf8).transpose();
+        let was = changed.iter().map(|file| {
+            // A text that is none is in no graph, before or after.
+            let bytes = file.was.as_ref().and_then(|_| blobs.next());
+            text(bytes).unwrap_or(None)
+        });
+        let was: Vec<Option<String>> = was.collect();
+        let of_file = |(file, was): (&Changed, &Option<String>)| {
+            let path = file.path.as_str();
+            // Scripts of a service are no source of the project.
+            if !file.is_file || is_documentation(path) || was.is_some() != file.was.is_some() {
+                return Ok(None);
+            }
+            let is = file.is_there.then(|| std::fs::read(self.root.join(path)));
+            let is = is
+                .transpose()
+                .map_err(|e| format!("{path} cannot be read: {e}"))?;
+            let Ok(is) = text(is) else { return Ok(None) };
+            Ok(AstIndex::file_change(
+                path,
+                was.as_deref(),
+                is.as_deref(),
+                &others,
+            ))
+        };
+        let changes: Result<Vec<Option<FileChange>>, String> =
+            changed.par_iter().zip(&was).map(of_file).collect();
+
+        let mut seeds: BTreeSet<String> = BTreeSet::new();
+        let mut gone: BTreeSet<String> = BTreeSet::new();
+        // What an import names, with the file and the line it is in.
+        let mut names: Vec<(BTreeSet<String>, &str, String)> = Vec::new();
+        let mut needs_old = false;
+        let mut before: HashMap<String, Option<String>> = HashMap::new();
+        for ((file, was), change) in changed.iter().zip(was).zip(changes?) {
+            let path = file.path.as_str();
+            if !file.is_file {
+                self.reasons
+                    .push(format!("{path} is a link or a submodule"));
+                continue;
+            }
+            if is_build_code(path) {
+                self.reasons.push(format!("{path} is a part of the build"));
+                continue;
+            }
+            let Some(change) = change else {
+                self.not_source(path, now, &mut seeds);
+                continue;
+            };
+            if !now.reads(path, file.is_there) {
+                self.reasons
+                    .push(format!("{path} is source that is not read here"));
+                continue;
+            }
+            before.insert(path.to_string(), was);
+            needs_old |= change.resolved || !change.gone.is_empty() || !file.is_there;
+            let FileChange {
+                now: here,
+                gone: went,
+                names: named,
+                loose,
+                ..
+            } = change;
+            if let Some(line) = loose.filter(|_| here.is_empty() && went.is_empty()) {
+                self.reasons
+                    .push(format!("{path} has code in no symbol, '{}'", shown(&line)));
+            }
+            let is_hook =
+                |key: &&String| path.ends_with("conftest.py") && key.contains("::pytest_");
+            if let Some(hook) = here.iter().chain(&went).find(is_hook) {
+                self.reasons
+                    .push(format!("{hook} is run by pytest for every test"));
+            }
+            seeds.extend(here);
+            gone.extend(went);
+            names.extend(named.into_iter().map(|(words, line)| (words, path, line)));
+        }
+
+        let old = needs_old.then(|| AstIndex::as_it_was(&self.root, &before));
+        let old = old.transpose().map_err(|e| e.to_string())?;
+        if let Some(old) = &old {
+            seeds.extend(now.differs_from(old));
+        }
+        for (words, path, line) in names {
+            let here = now.symbols_named(&words);
+            let there = old
+                .as_ref()
+                .map_or(Vec::new(), |old| old.symbols_named(&words));
+            if !here.is_empty() || !there.is_empty() {
+                seeds.extend(here);
+                gone.extend(there);
+                continue;
+            }
+            let all = now.symbols_of_file(path);
+            if all.is_empty() {
+                self.reasons.push(format!(
+                    "nothing says who uses '{}' in {path}",
+                    shown(&line)
+                ));
+            }
+            seeds.extend(all);
+        }
+
+        self.tests = now.tests_reaching(seeds.iter().map(String::as_str));
+        if let Some(old) = &old {
+            let tests = old.tests_reaching(gone.iter().map(String::as_str));
+            let is_test = |key: &String| {
+                now.get_symbol(key)
+                    .is_some_and(|n| n.symbol_path == *key && n.kind == "test")
+            };
+            self.tests.extend(tests.into_iter().filter(is_test));
+        }
+        self.tests.extend(now.tests_that_read_the_tree());
+
+        let keys: Vec<&str> = seeds.iter().map(String::as_str).collect();
+        for key in now.untested(&keys) {
+            let file = now.file_of_key(key).unwrap_or_default();
+            // A bean that a test loads by its name, or source that is a test's data.
+            if AstIndex::is_for_tests(&file) {
+                self.reasons.push(format!(
+                    "{key} is there for tests, and nothing leads from it to one"
+                ));
+            } else {
+                self.untested.push(key.to_string());
+            }
+        }
+        seeds.extend(gone);
+        self.symbols = seeds;
+        Ok(())
+    }
+
+    /// A file that there is no parser for.
+    fn not_source(&mut self, path: &str, now: &AstIndex, seeds: &mut BTreeSet<String>) {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let is_text = is_documentation(path);
+        if !is_text && !AstIndex::is_for_tests(path) {
+            self.reasons.push(format!(
+                "{path} can be read by the build or by anything in it"
+            ));
+            return;
+        }
+        let who = now.symbols_with_text(name);
+        if !who.is_empty() {
+            seeds.extend(who);
+        } else if is_text {
+            self.unread.push(path.to_string());
+        } else {
+            self.reasons
+                .push(format!("{path} is data of a test, and nothing names it"));
+        }
+    }
+
+    /// What an agent gets.
+    pub fn answer(&self) -> Value {
+        let some = |all: &mut dyn Iterator<Item = &String>| -> Vec<String> {
+            all.take(NAMED).cloned().collect()
+        };
+        json!({
+            "since": self.since,
+            "changed_files": some(&mut self.files.iter()),
+            "changed_symbols": some(&mut self.symbols.iter()),
+            "changed_symbols_total": self.symbols.len(),
+            "run_everything": !self.reasons.is_empty(),
+            "run_everything_because": some(&mut self.reasons.iter()),
+            "affected_tests": some(&mut self.tests.iter()),
+            "affected_tests_total": self.tests.len(),
+            "tests_in_project": self.total,
+            "commands": self.commands,
+            "tests_without_a_command": some(&mut self.by_hand.iter()),
+            "changed_and_untested": some(&mut self.untested.iter()),
+            "assumed_not_read_by_a_test": some(&mut self.unread.iter()),
+        })
+    }
+}
+
+/// A line of a file for a message.
+fn shown(line: &str) -> String {
+    let line: String = line.chars().filter(|c| !c.is_control()).take(80).collect();
+    line.trim().to_string()
+}
+
+/// Source that the build runs, or a runner before all tests.
+fn is_build_code(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let config = name
+        .rsplit_once('.')
+        .is_some_and(|(before, _)| before.ends_with(".config"));
+    config
+        || matches!(
+            name,
+            "build.rs" | "setup.py" | "noxfile.py" | "sitecustomize.py"
+        )
+}
+
+/// What is there for people and for services, and not for the program.
+fn is_documentation(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let ext = name
+        .rsplit_once('.')
+        .map_or("", |(_, ext)| ext)
+        .to_ascii_lowercase();
+    let is_for_people = matches!(
+        ext.as_str(),
+        "md" | "markdown" | "rst" | "adoc" | "png" | "jpg" | "jpeg" | "gif" | "svg" | "ico" | "pdf"
+    ) || matches!(
+        name,
+        "LICENSE" | "NOTICE" | "CODEOWNERS" | ".gitignore" | ".gitattributes" | ".editorconfig"
+    );
+    // What services, editors and agents have in a repository. `.cargo` and `.mvn` are the
+    // build's, so it is not enough that a directory is hidden.
+    const NOT_THE_PROJECT: [&str; 11] = [
+        ".github",
+        ".gitlab",
+        ".circleci",
+        ".devcontainer",
+        ".vscode",
+        ".idea",
+        ".claude",
+        ".cursor",
+        ".gemini",
+        ".agents",
+        ".windsurf",
+    ];
+    let first = path.split_once('/').map_or("", |(first, _)| first);
+    (is_for_people && !AstIndex::is_for_tests(path)) || NOT_THE_PROJECT.contains(&first)
+}
+
+/// The files that are different from those in a commit, and those that git does not know yet.
+fn changed_files(root: &Path, base: &str) -> Result<Vec<Changed>, String> {
+    let args = [
+        "diff",
+        "--raw",
+        "-z",
+        "--no-renames",
+        "--no-abbrev",
+        "--no-ext-diff",
+        base,
+        "--",
+    ];
+    let out = git(root, &args)?;
+    let mut parts = out.split('\0');
+    let mut files = Vec::new();
+    while let Some(head) = parts.next().filter(|head| !head.is_empty()) {
+        let path = parts.next().ok_or("git gave half an answer")?.to_string();
+        // ":100644 100644 <id> <id> M"
+        let head: Vec<&str> = head.trim_start_matches(':').split(' ').collect();
+        let [before, after, was, _, _] = head[..] else {
+            return Err("git gave an answer that is not known here".to_string());
+        };
+        let is_regular = |mode: &str| matches!(mode, "000000" | "100644" | "100755");
+        let is_file = is_regular(before) && is_regular(after);
+        files.push(Changed {
+            path,
+            was: (is_file && before != "000000").then(|| was.to_string()),
+            is_there: after != "000000",
+            is_file,
+        });
+    }
+    let new = git(root, &["ls-files", "-o", "--exclude-standard", "-z"])?;
+    for path in new.split('\0').filter(|path| !path.is_empty()) {
+        if path.starts_with(".axiom/") || path.contains("/.axiom/") {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(root.join(path));
+        files.push(Changed {
+            path: path.to_string(),
+            was: None,
+            is_there: true,
+            is_file: meta.is_ok_and(|meta| meta.is_file()),
+        });
+    }
+    Ok(files)
+}

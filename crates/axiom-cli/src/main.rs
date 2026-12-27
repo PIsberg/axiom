@@ -4,6 +4,7 @@ use axiom_core::{AxiomMcpServer, mcp::JsonRpcRequest};
 use axiom_proto::RecordState;
 use clap::{Parser, Subcommand};
 
+mod affected;
 mod dashboard;
 mod demo;
 mod export;
@@ -50,6 +51,19 @@ enum Commands {
         /// text lists the tests; json is the tool's whole answer, causal paths
         /// included; dot draws those paths for Graphviz (`| dot -Tsvg`)
         #[arg(long, default_value = "text", value_parser = ["text", "json", "dot"])]
+        format: String,
+    },
+    /// Every test that the change since a git revision can make fail, and how to run them
+    Affected {
+        /// HEAD for what is not committed yet, main for a branch. A branch is compared
+        /// with the commit where it left that revision
+        #[arg(long, default_value = "HEAD")]
+        since: String,
+        #[arg(short, long, default_value = ".")]
+        path: String,
+        /// text explains; commands prints what to run and nothing else; json is what
+        /// the tool of the server answers
+        #[arg(long, default_value = "text", value_parser = ["text", "commands", "json"])]
         format: String,
     },
     /// Break symbols on purpose and check the graph predicted what really failed
@@ -263,7 +277,9 @@ async fn main() -> Result<()> {
     let server = Arc::new(match cli.command {
         // These read the index they are about to replace themselves. Loading it
         // here as well was a third of what scanning a large tree again took.
-        Commands::Scan { .. } | Commands::Watch { .. } => AxiomMcpServer::with_index(None)?,
+        Commands::Scan { .. } | Commands::Watch { .. } | Commands::Affected { .. } => {
+            AxiomMcpServer::with_index(None)?
+        }
         _ => AxiomMcpServer::new()?,
     });
 
@@ -371,6 +387,12 @@ async fn main() -> Result<()> {
                 println!("    ... and {} more", deps.len() - 12);
             }
         }
+
+        Commands::Affected {
+            since,
+            path,
+            format,
+        } => affected::print(std::path::Path::new(&path), &since, &format)?,
 
         Commands::CacheValidate {
             path,

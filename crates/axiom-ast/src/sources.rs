@@ -134,6 +134,25 @@ fn is_module(root: &Path, path: &Path) -> bool {
             .any(|name| path.with_file_name(name).exists())
 }
 
+/// Whether the walk goes into a directory with this name and path.
+fn is_entered(root: &Path, name: &str, path: &Path) -> bool {
+    !(name.starts_with('.')
+        || AstIndex::SKIP_DIRS.contains(&name)
+        || OUTPUT_DIRS.contains(&name) && !is_module(root, path))
+}
+
+/// Whether a scan of `root` would come by a file with this key, which may be gone. What a
+/// `.gitignore` names is not looked up.
+pub(crate) fn is_on_the_way(root: &Path, key: &str) -> bool {
+    let mut path = root.to_path_buf();
+    let directories = above(key).split('/').filter(|name| !name.is_empty());
+    let mut directories = directories.map(|name| {
+        path.push(name);
+        is_entered(root, name, &path)
+    });
+    directories.all(|is_entered| is_entered)
+}
+
 /// Every source file under `root`. The one walk there is: a scan,
 /// the fingerprint `axiom watch` polls and the check for a stale index have to
 /// mean the same files.
@@ -182,9 +201,7 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
             }
             let name = entry.file_name().to_string_lossy();
             let skipped = entry.file_type().is_some_and(|kind| kind.is_dir())
-                && (name.starts_with('.')
-                    || AstIndex::SKIP_DIRS.contains(&name.as_ref())
-                    || OUTPUT_DIRS.contains(&name.as_ref()) && !is_module(&below, entry.path()));
+                && !is_entered(&below, &name, entry.path());
             !skipped && !leads_out(entry)
         })
         .build_parallel();

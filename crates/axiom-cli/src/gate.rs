@@ -4,10 +4,10 @@
 //! ledger that lost it is a whole chain. What it was before has to come from somewhere
 //! else: the commit before, or a seal that somebody kept.
 
+use axiom_core::git;
 use axiom_proto::signing::fingerprint;
 use axiom_proto::{ProvenanceAttestation, RecordState};
 use std::path::Path;
-use std::process::Command;
 
 pub struct Options {
     pub strict: bool,
@@ -214,29 +214,6 @@ fn earlier(ledger: &Path, since: Option<&str>) -> anyhow::Result<Earlier> {
         Some(records) => Ok(Earlier::Ledger(rev.to_string(), records)),
         None => anyhow::bail!("No record can be read from the ledger in {rev}."),
     }
-}
-
-/// What git answers in `dir`, or what it says is wrong.
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        // Set for a hook, and right only in the directory that the hook was started in.
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_PREFIX")
-        .output()
-        .map_err(|e| format!("git did not start, {e}"))?;
-    if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
-    }
-    let said = String::from_utf8_lossy(&out.stderr);
-    Err(said
-        .lines()
-        .next()
-        .unwrap_or("git gave no reason")
-        .to_string())
 }
 
 fn still_holds(

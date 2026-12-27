@@ -95,11 +95,13 @@ fn read_nested(ext: &str) {
             let is_quick = (0..3).any(|_| {
                 let started = Instant::now();
                 let _ = index.locate_source("a", &text);
-                started.elapsed() < Duration::from_secs(30)
+                let other = text.replace("const v", "const w");
+                let _ = AstIndex::file_change(&format!("a.{ext}"), Some(&text), Some(&other), &[]);
+                started.elapsed() < Duration::from_secs(60)
             });
             assert!(
                 is_quick,
-                "{DEEP} times {open:?} in a .{ext} file takes 30 s"
+                "{DEEP} times {open:?} in a .{ext} file takes 60 s"
             );
         }
     }
@@ -688,6 +690,8 @@ fn two_long_lists_do_not_multiply() {
         let started = Instant::now();
         let dot = if ext.starts_with('_') { "" } else { "." };
         let index = indexed(&[(&format!("a/deep{dot}{ext}"), text)]);
+        let other = format!("{text}\n");
+        let _ = AstIndex::file_change(&format!("a.{ext}"), Some(&other), Some(text), &[]);
         let took = started.elapsed();
         let nodes = index.symbol_paths().into_iter();
         let kept: usize = nodes
