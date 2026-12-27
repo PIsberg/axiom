@@ -97,7 +97,10 @@ and the same process-tree kill, bounded by `AXIOM_TEST_TIMEOUT_SECS` (default
 answers with commands that an agent runs as they are, and some of them hold the names of
 test files. Between double quotes a shell still runs `$(...)` and backticks, a runner
 takes a file called `--config=x` for an option, and a Java class goes in without quotes.
-So a file with such a name is in no command and is listed in `tests_without_a_command`.
+PowerShell also ends a string at typographic quotes, and Windows makes `"` or `!` of a few
+letters when a program reads its arguments in a code page. So a command holds only names of
+letters, digits, spaces and `_-./:=@+,[]()`. A test with any other name, or in a file with
+one, is in no command and is listed in `tests_without_a_command`.
 `crates/axiom-core/tests/affected_tests_of_a_diff.rs` pins it.
 
 **A recording is trusted as far as whoever made it.** `axiom record` runs the test command

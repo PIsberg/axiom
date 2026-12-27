@@ -105,7 +105,9 @@ comes up, the default is a reason, never silence.
   changed files in place of the new ones. It was a checkout in a temporary directory, which took 43 of
   the 52 s that a commit of 34 files needed on a tree of 3,300; now that commit takes 21 s.
 - **`commands.rs` writes for a shell.** An agent runs its output, and a repository names its files. Nothing
-  goes into a command that `can_be_said` did not pass; the rest goes to `by_hand`. A new runner goes
+  goes into a command that `can_be_said` did not pass; the rest goes to `by_hand`. It lists what a name may have in
+  it. The list of what it may not have lacked three characters that PowerShell takes for a double quote, and there are
+  letters that a code page of Windows makes a quote or a `!` of (`is_letter`). A new runner goes
   through it too, and gets a case in `a_class_name_or_an_option_is_no_part_of_a_command_either`.
 - **A test is run by the build it is a part of.** Of the 515 `pom.xml` files of async-test-lib three are
   modules of the root. Maven that is started there with `-Dtest=` and a class of one of the others finds no

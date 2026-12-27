@@ -40,11 +40,12 @@ pub(crate) fn to_run(
     let mut by_language: BTreeMap<&str, BTreeMap<(&str, &str), Build>> = BTreeMap::new();
     for (file, all) in &by_file {
         let total = all.len();
-        let names: Vec<&str> = all
+        let (names, unsaid): (Vec<&str>, Vec<&str>) = all
             .iter()
             .copied()
             .filter(|key| tests.contains(*key))
-            .collect();
+            .partition(|key| is_run_by_file(file) || can_be_said(key));
+        by_hand.extend(unsaid.iter().map(|key| key.to_string()));
         let build = can_be_said(file)
             .then(|| manifests.build_of(file))
             .flatten();
@@ -104,6 +105,11 @@ fn language_of(file: &str) -> &str {
         "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => "script",
         other => other,
     }
+}
+
+/// Whether the runner of a file is told no more than that, or the class it is named after.
+fn is_run_by_file(file: &str) -> bool {
+    matches!(language_of(file), "jvm" | "script")
 }
 
 /// What says how a directory is built, each file read once.
@@ -250,15 +256,25 @@ fn below<'a>(dir: &str, file: &'a str) -> &'a str {
     }
 }
 
-/// Whether a path can stand in a command. An agent runs what it is given, and a repository
-/// can have a file called `$(...)`, which a shell runs between quotes as well. No part of it
-/// starts with a dash, since a runner that is started further down gets the rest as an
-/// option. What runs Java is given a class, between no quotes, so that has to be a name.
+/// A letter or a digit that is one to every shell. Windows hands an argument to a program in
+/// its code page, and these click letters and modifiers become `|`, `!`, quotes and `^` there.
+fn is_letter(c: char) -> bool {
+    c.is_alphanumeric() && !matches!(c, '\u{1c0}'..='\u{1c3}' | '\u{2b0}'..='\u{2ff}')
+}
+
+/// Whether a path, or a test by its key, can stand in a command. An agent runs what it is
+/// given, and a repository can have a file called `$(...)`, which a shell runs between quotes
+/// as well. This lists what is harmless there and not what is not: PowerShell takes three
+/// more characters for a double quote, which a list of the others had missed. No part starts
+/// with a dash, since a runner that is started further down gets the rest as an option. What
+/// runs Java is given a class, between no quotes, so that has to be a name.
 fn can_be_said(path: &str) -> bool {
-    let is_name = |class: &str| class.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let is_name = |class: &str| class.chars().all(|c| is_letter(c) || c == '_');
     (language_of(path) != "jvm" || is_name(class_of(path)))
         && !path.split('/').any(|part| part.starts_with('-'))
-        && !path.contains(|c: char| c.is_control() || "$`\"\\!%".contains(c))
+        && path
+            .chars()
+            .all(|c| is_letter(c) || "_-./:=@+, []()".contains(c))
 }
 
 /// The name of a Java, Kotlin or Scala file, which is that of the class in it.
@@ -269,7 +285,8 @@ fn class_of(path: &str) -> &str {
 
 /// A path that can be said, as an argument for a shell.
 fn quoted(path: &str) -> String {
-    let is_plain = |c: char| c.is_alphanumeric() || "_-./:=@+,".contains(c);
+    // PowerShell reads `@a` and `a,b` as something else than text.
+    let is_plain = |c: char| is_letter(c) || "_-./:=+".contains(c);
     match path.chars().all(is_plain) {
         true => path.to_string(),
         false => format!("\"{path}\""),
@@ -301,7 +318,7 @@ fn package_name(manifest: &str) -> Option<&str> {
             && key.trim() == "name"
         {
             let name = value.trim().split(['"', '\'']).nth(1)?;
-            let is_one = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+            let is_one = |c: char| is_letter(c) || c == '-' || c == '_';
             return Some(name).filter(|name| name.chars().all(is_one));
         }
     }

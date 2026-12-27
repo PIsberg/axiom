@@ -406,7 +406,14 @@ fn a_file_name_does_not_become_a_part_of_a_command() {
         "test_`id`.py",
         "test_%PATH%.py",
         "-test_a.py",
+        // PowerShell takes these for the quote that ends the path.
+        "test_\u{201d}; id; \u{201c}.py",
+        "test_\u{201e}id.py",
+        // Letters, and a code page of Windows makes `"` and `!` of them.
+        "test_\u{2ba}id.py",
+        "test_\u{1c3}id.py",
         "test_a b.py",
+        "test_\u{e9}.py",
     ];
     let gate = python();
     for name in names {
@@ -415,14 +422,20 @@ fn a_file_name_does_not_become_a_part_of_a_command() {
             "from lock import turn\n\n\ndef test_a():\n    turn()\n",
         );
     }
+    // The name of a test stands in it as well, when the others in its file are not run.
+    let named =
+        "from lock import turn\n\n\ndef test_\u{2ba}():\n    turn()\n\n\ndef test_b():\n    pass\n";
+    gate.write("test_named.py", named);
     gate.commit();
     gate.edit("lock.py", "return 1", "return 2");
     let found = gate.affected();
     assert_eq!(
         found.commands,
-        [format!("python -m pytest \"test_a b.py\" {OPEN}")]
+        [format!(
+            "python -m pytest \"test_a b.py\" test_\u{e9}.py {OPEN}"
+        )]
     );
-    assert_eq!(found.by_hand.len(), 4, "{found:?}");
+    assert_eq!(found.by_hand.len(), 9, "{found:?}");
 }
 
 /// The same where a runner takes something else than a path.

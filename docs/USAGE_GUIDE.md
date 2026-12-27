@@ -716,8 +716,9 @@ are known to be reached are still listed, because they are worth running first.
   what you changed, so install it before you run those. Where a command would name more
   than 50 tests and at least half of a build, it runs all of it.
 * `tests_without_a_command`: tests that no known runner has, which is all of C and C++,
-  Java that neither Maven nor Gradle builds, and those in a file whose name is not safe in
-  a shell, such as one with `$` in it.
+  Java that neither Maven nor Gradle builds, and those whose name, or that of their file,
+  has anything in it but letters, digits, spaces and `_-./:=@+,[]()`, since that may not be
+  safe in every shell.
 * `shown_in_part`: only there when a list was cut, with how many it really has. The lists
   end at 100, and `commands` at 40; `axiom affected --format commands` prints them all.
 * `changed_and_untested`: changed symbols that no test leads to. A green run says nothing
