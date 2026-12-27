@@ -469,10 +469,14 @@ fn a_recording_that_came_with_the_code_is_not_gone_by() {
         std::fs::rename(&here, &there).unwrap();
         std::os::unix::fs::symlink(&there, &here).unwrap();
         edit();
-        let (tests, recording) = project.affected();
-        assert_eq!(tests, every);
-        let why = recording["not_used"].as_str().unwrap_or_default();
-        assert!(why.contains(".axiom is a link"), "{recording}");
+        // git leaves out the directory and not a link of that name, which is then a change
+        // that cannot be followed.
+        let (_, said) = project.axiom(&["affected", "--format", "json"]);
+        let answer: serde_json::Value = serde_json::from_str(&said).expect("json");
+        assert_eq!(answer["affected_tests"], serde_json::json!(every));
+        assert_eq!(answer["run_everything"], true, "{answer}");
+        let why = answer["recording"]["not_used"].as_str().unwrap_or_default();
+        assert!(why.contains(".axiom is a link"), "{answer}");
     }
 }
 
