@@ -120,9 +120,20 @@ fn below<'a>(dir: &str, file: &'a str) -> &'a str {
 }
 
 /// Whether a path can stand in a command. An agent runs what it is given, and a repository
-/// can have a file called `$(...)`, which a shell runs between quotes as well.
+/// can have a file called `$(...)`, which a shell runs between quotes as well. No part of it
+/// starts with a dash, since a runner that is started further down gets the rest as an
+/// option. What runs Java is given a class, between no quotes, so that has to be a name.
 fn can_be_said(path: &str) -> bool {
-    !path.starts_with('-') && !path.contains(|c: char| c.is_control() || "$`\"\\!%".contains(c))
+    let is_name = |class: &str| class.chars().all(|c| c.is_alphanumeric() || c == '_');
+    (language_of(path) != "jvm" || is_name(class_of(path)))
+        && !path.split('/').any(|part| part.starts_with('-'))
+        && !path.contains(|c: char| c.is_control() || "$`\"\\!%".contains(c))
+}
+
+/// The name of a Java, Kotlin or Scala file, which is that of the class in it.
+fn class_of(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.split('.').next().unwrap_or(name)
 }
 
 /// A path that can be said, as an argument for a shell.
@@ -219,10 +230,13 @@ fn cargo(index: &AstIndex, root: &Path, files: &[OfFile], is_everything: bool) -
             _ => *named = None,
         }
     }
+    // Without a target it is all of the package, whatever else there is of it.
+    let has_no_target = |of: &str| targets.get(&(of.into(), String::new())) == Some(&None);
     let mut whole: BTreeMap<&str, String> = BTreeMap::new();
     let mut commands = Vec::new();
     for ((package, target), names) in &targets {
         match names {
+            _ if has_no_target(package) => drop(whole.entry(package).or_default()),
             None => whole.entry(package).or_default().push_str(target),
             // The runner takes a part of the name, which here is all of it but the module
             // that its file is.
@@ -324,12 +338,10 @@ fn jvm(root: &Path, files: &[OfFile], is_everything: bool) -> Vec<String> {
         };
         let build = outermost(&["pom.xml"]).map(|dir| ("mvn", dir));
         let build = build.or_else(|| outermost(&GRADLE).map(|dir| ("gradle", dir)));
-        let name = of.file.rsplit('/').next().unwrap_or(of.file);
-        let class = name.split('.').next().unwrap_or(name).to_string();
         builds
             .entry(build.unwrap_or(("mvn", "")))
             .or_default()
-            .insert(class);
+            .insert(class_of(of.file).to_string());
     }
     for ((tool, dir), classes) in builds {
         let at = |flag: &str| match dir {

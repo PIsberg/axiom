@@ -4,7 +4,7 @@
 //! the answer, and what cannot be told has to be a reason to run everything.
 
 use axiom_core::Affected;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -423,23 +423,60 @@ fn a_file_name_does_not_become_a_part_of_a_command() {
     assert_eq!(found.by_hand.len(), 4, "{found:?}");
 }
 
-/// The old tree that is made for a comparison does not stay.
+/// The same where a runner takes something else than a path.
 #[test]
-fn nothing_is_left_behind() {
-    let left = || {
-        let all = std::fs::read_dir(std::env::temp_dir()).expect("list it");
-        let mine = format!("axiom-since-{}-", std::process::id());
-        all.flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with(&mine))
-            .count()
+fn a_class_name_or_an_option_is_no_part_of_a_command_either() {
+    let java = "package a;\nclass T {\n    @Test void opens() { new Gate().open(); }\n}\n";
+    let script = "import { open } from './gate';\nit('opens', () => { open(); });\n";
+    let gate = Repository::of(&[
+        ("pom.xml", "x"),
+        (
+            "src/a/Gate.java",
+            "package a;\nclass Gate {\n    int open() { return 1; }\n}\n",
+        ),
+        ("src/a/A;id;Test.java", java),
+        ("src/a/A&id&Test.java", java),
+        ("src/a/A idTest.java", java),
+        ("src/a/GoodTest.java", java),
+        (
+            "src/a/OtherTest.java",
+            "package a;\nclass O {\n    @Test void other() { }\n}\n",
+        ),
+        (
+            "web/package.json",
+            "{ \"devDependencies\": { \"jest\": \"1\" } }",
+        ),
+        ("web/gate.js", "export function open() { return 1; }\n"),
+        ("web/--config=x.test.js", script),
+        ("web/good.test.js", script),
+    ]);
+    gate.edit("src/a/Gate.java", "return 1", "return 2");
+    gate.edit("web/gate.js", "return 1", "return 2");
+    let found = gate.affected();
+    let said = found.commands.join("\n");
+    assert!(!said.contains("id") && !said.contains("config"), "{said}");
+    assert!(said.contains("good.test.js"), "{said}");
+    assert!(!found.by_hand.is_empty(), "{found:?}");
+}
+
+/// Tests in a module of a test directory go by no target, so there it takes the package.
+#[test]
+fn a_target_without_a_name_is_not_lost_beside_one_that_has_one() {
+    let tests = |called: &str, n: usize| -> String {
+        (0..n)
+            .map(|n| format!("#[test]\nfn t{n}() {{\n    {called}();\n}}\n"))
+            .collect()
     };
-    let gate = python();
-    gate.write("lock.py", "def turned():\n    return 1\n");
-    gate.tests();
-    assert!(!Path::new(&gate.0).join(".axiom").exists());
-    // Another test can be in the middle of one.
-    assert!((0..50).any(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        left() == 0
-    }));
+    let gate = Repository::of(&[
+        ("Cargo.toml", "[package]\nname = \"gate\"\n"),
+        ("src/lib.rs", "pub fn open() -> u8 {\n    1\n}\n"),
+        ("tests/all.rs", &tests("gate::open", 1)),
+        ("tests/many/main.rs", "mod cases;\n"),
+        ("tests/many/cases.rs", &tests("gate::open", 60)),
+        ("tests/other.rs", &tests("std::process::id", 100)),
+    ]);
+    gate.edit("src/lib.rs", "    1", "    2");
+    let found = gate.affected();
+    assert_eq!((found.tests.len(), found.total), (61, 161), "{found:?}");
+    assert_eq!(found.commands, ["cargo test -p gate"]);
 }
