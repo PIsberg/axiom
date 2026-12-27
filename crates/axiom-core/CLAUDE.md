@@ -107,8 +107,15 @@ comes up, the default is a reason, never silence.
 - **`commands.rs` writes for a shell.** An agent runs its output, and a repository names its files. Nothing
   goes into a command that `can_be_said` did not pass; the rest goes to `by_hand`. A new runner goes
   through it too, and gets a case in `a_class_name_or_an_option_is_no_part_of_a_command_either`.
-- **Half of a suite is all of it.** Past 50 tests and half of a language the command is the plain one.
+- **A test is run by the build it is a part of.** Of the 515 `pom.xml` files of async-test-lib three are
+  modules of the root. Maven that is started there with `-Dtest=` and a class of one of the others finds no
+  test and exits 0, which is a green run of nothing. `Manifests::build_of` goes up only as far as a manifest
+  names the one below it, the same for a Cargo workspace and what it leaves out.
+- **Half of a build is all of it.** Past 50 tests and half of what a build has the command is the plain one.
   Eight Maven commands of 6,000 characters each ran 98.5% of a suite.
+- **A class can be in several files.** `by_file` has them all. The graph keeps one file for a key, and
+  a `com.example.ClientTest` of each of ten builds was run in one of them.
+- **What an answer leaves away it counts**, in `shown_in_part`: 40 of 325 commands look like all there are.
 
 `git.rs` is the one place that starts git, here and in the gate: without the `GIT_DIR` that a hook has.
 `tests/affected_tests_of_a_diff.rs` works in real repositories.

@@ -1476,7 +1476,7 @@ enum Outcome {
         total_failed: usize,
         /// How many of those are in the index as no test.
         unknown: usize,
-        by_depth: [Reach; SURVEYED],
+        by_depth: Vec<Reach>,
     },
 }
 
@@ -1859,7 +1859,7 @@ fn mutate_and_run(
         left_out,
         total_failed: failed.len(),
         unknown,
-        by_depth,
+        by_depth: by_depth.to_vec(),
     }))
 }
 

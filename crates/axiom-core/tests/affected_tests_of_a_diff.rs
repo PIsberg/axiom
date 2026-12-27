@@ -352,6 +352,8 @@ fn each_runner_is_told_in_its_own_way() {
         java("build.gradle.kts"),
         ["./gradlew test --tests GateTest"]
     );
+    // Something else builds it, and Maven would find nothing and be content.
+    assert_eq!(java("BUILD.bazel"), [""; 0]);
 
     let go = [
         ("api/go.mod", "module example.com/api\n"),
@@ -479,4 +481,118 @@ fn a_target_without_a_name_is_not_lost_beside_one_that_has_one() {
     let found = gate.affected();
     assert_eq!((found.tests.len(), found.total), (61, 161), "{found:?}");
     assert_eq!(found.commands, ["cargo test -p gate"]);
+}
+
+/// Maven that is started above a build of its own finds no such test there, and is content.
+#[test]
+fn a_test_is_run_by_the_build_that_it_is_a_part_of() {
+    let gate = "package a;\npublic class Gate {\n    public int open() { return 1; }\n}\n";
+    let test = |name: &str| {
+        format!(
+            "package a;\nclass {name} {{\n    @Test void opens() {{ new Gate().open(); }}\n}}\n"
+        )
+    };
+    let other = "package a;\nclass OtherTest {\n    @Test void other() { }\n}\n";
+    let modules = "<modules>\n<!-- <module>old</module> -->\n<module>core</module>\n<module>apps/web</module>\n</modules>\n<profiles><profile><modules><module>plugin</module></modules></profile></profiles>\n";
+    let deep = "[workspace]\nmembers = [\"in\"]\nexclude = [\"out\"]\n";
+    let called = "#[test]\nfn opens() {\n    gate::open();\n}\n#[test]\nfn other() {}\n";
+    let repository = Repository::of(&[
+        ("pom.xml", modules),
+        ("core/pom.xml", "x"),
+        ("core/src/main/java/a/Gate.java", gate),
+        ("core/src/test/java/a/CoreTest.java", &test("CoreTest")),
+        ("apps/pom.xml", "x"),
+        ("apps/web/pom.xml", "x"),
+        ("apps/web/src/test/java/a/WebTest.java", &test("WebTest")),
+        ("old/pom.xml", "x"),
+        ("old/src/test/java/a/OldTest.java", &test("OldTest")),
+        ("plugin/pom.xml", "x"),
+        (
+            "plugin/src/test/java/a/PluginTest.java",
+            &test("PluginTest"),
+        ),
+        ("mobile/settings.gradle.kts", "x"),
+        ("mobile/build.gradle.kts", "x"),
+        ("mobile/app/build.gradle.kts", "x"),
+        ("mobile/app/src/test/java/a/AppTest.java", &test("AppTest")),
+        ("core/src/test/java/a/OtherTest.java", other),
+        ("old/src/test/java/a/OtherTest.java", other),
+        ("plugin/src/test/java/a/OtherTest.java", other),
+        ("mobile/app/src/test/java/a/OtherTest.java", other),
+        ("rust/Cargo.toml", deep),
+        (
+            "rust/in/Cargo.toml",
+            "[package]\nname = \"in\"\n[dependencies]\ngate = { path = \"../gate\" }\n",
+        ),
+        ("rust/in/tests/a.rs", called),
+        ("rust/gate/Cargo.toml", "[package]\nname = \"gate\"\n"),
+        ("rust/gate/src/lib.rs", "pub fn open() -> u8 {\n    1\n}\n"),
+        (
+            "rust/out/Cargo.toml",
+            "[package]\nname = \"out\"\n[dependencies]\ngate = { path = \"../gate\" }\n",
+        ),
+        ("rust/out/tests/a.rs", called),
+    ]);
+    repository.edit("core/src/main/java/a/Gate.java", "return 1", "return 2");
+    repository.edit("rust/gate/src/lib.rs", "    1", "    2");
+    let found = repository.affected();
+    assert_eq!(found.reasons, [""; 0]);
+    let tests = "test -Dsurefire.failIfNoSpecifiedTests=false";
+    assert_eq!(
+        found.commands,
+        [
+            format!("mvn {tests} -Dtest=CoreTest,WebTest"),
+            "cargo test --manifest-path rust/Cargo.toml -p in --test a -- opens".to_string(),
+            "./gradlew -p mobile test --tests AppTest".to_string(),
+            format!("mvn -f old {tests} -Dtest=OldTest"),
+            format!("mvn -f plugin {tests} -Dtest=PluginTest"),
+            "cargo test --manifest-path rust/out/Cargo.toml -p out --test a -- opens".to_string(),
+        ]
+    );
+    assert_eq!(found.by_hand, [""; 0]);
+
+    repository.write("core/pom.xml", "y");
+    let found = repository.affected();
+    assert!(!found.reasons.is_empty(), "{found:?}");
+    assert_eq!(
+        found.commands,
+        [
+            "mvn test",
+            "cargo test --manifest-path rust/Cargo.toml --workspace --all-targets",
+            "cargo test --manifest-path rust/Cargo.toml --workspace --doc",
+            "./gradlew -p mobile test",
+            "mvn -f old test",
+            "mvn -f plugin test",
+            "cargo test --manifest-path rust/out/Cargo.toml --workspace --all-targets",
+            "cargo test --manifest-path rust/out/Cargo.toml --workspace --doc",
+        ]
+    );
+}
+
+/// An answer that was cut says so, or an agent runs the commands it sees and is done.
+#[test]
+fn what_is_not_shown_is_counted() {
+    let mut files = vec![(
+        "gate/Gate.java".to_string(),
+        "package a;\nclass Gate {\n    int open() { return 1; }\n}\n".to_string(),
+    )];
+    for n in 0..45 {
+        files.push((format!("p{n}/pom.xml"), "x".into()));
+        let test = format!(
+            "package a;\nclass T{n} {{\n    @Test void opens() {{ new Gate().open(); }}\n}}\n"
+        );
+        files.push((format!("p{n}/T{n}.java"), test));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let gate = Repository::of(&files);
+    assert!(gate.affected().answer().get("shown_in_part").is_none());
+    gate.edit("gate/Gate.java", "return 1", "return 2");
+    let found = gate.affected();
+    assert_eq!(found.commands.len(), 45);
+    let answer = found.answer();
+    assert_eq!(answer["commands"].as_array().map(Vec::len), Some(40));
+    assert_eq!(
+        answer["shown_in_part"],
+        serde_json::json!({ "commands": 45 })
+    );
 }

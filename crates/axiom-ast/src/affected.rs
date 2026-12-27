@@ -160,6 +160,18 @@ impl AstIndex {
         self.symbol_to_file.read().unwrap().get(key).cloned()
     }
 
+    /// These symbols by the files that declare them. Two builds in one repository can have a
+    /// class of the same name, and then it is in both.
+    pub fn by_file<'a>(&self, keys: &'a BTreeSet<String>) -> BTreeMap<String, BTreeSet<&'a str>> {
+        let files = self.file_to_symbols.read().unwrap();
+        let of_file = |(file, declared): (&String, &Vec<String>)| {
+            let here = declared.iter().filter_map(|key| keys.get(key));
+            let here: BTreeSet<&str> = here.map(String::as_str).collect();
+            (!here.is_empty()).then(|| (file.clone(), here))
+        };
+        files.iter().filter_map(of_file).collect()
+    }
+
     /// Whether the last scan read a file, or would have when that is gone.
     pub fn reads(&self, file: &str, is_there: bool) -> bool {
         if is_there {

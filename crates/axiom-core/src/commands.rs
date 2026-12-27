@@ -1,91 +1,100 @@
 //! How the runners of each language are told which tests to run.
 
 use axiom_ast::AstIndex;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// How long a command can be. Windows takes 8,191 characters where a script starts it.
 const LONGEST: usize = 6_000;
 /// How many tests are worth naming.
 const NAMED: usize = 50;
 
-/// The tests of one file.
+/// The tests of one file: those to run, and how many there are.
 struct OfFile<'a> {
     file: &'a str,
     names: Vec<&'a str>,
-    /// Whether that is all there are.
-    is_all: bool,
+    total: usize,
+}
+
+/// The files that one build runs, and whether it is to run all that it has.
+struct Build<'a> {
+    files: Vec<OfFile<'a>>,
+    is_everything: bool,
 }
 
 /// The commands that run `tests`, and the tests that no runner is known for here. A command
-/// can run more than it has to and never less.
+/// can run more than it has to and never less. Those of the builds that a changed file is in
+/// come first: the others may use what was installed of it, and not what is here.
 pub(crate) fn to_run(
     index: &AstIndex,
     root: &Path,
+    changed: &[String],
     tests: &BTreeSet<String>,
     every: &BTreeSet<String>,
 ) -> (Vec<String>, Vec<String>) {
-    let file_of: BTreeMap<&str, String> = every
-        .iter()
-        .filter_map(|key| Some((key.as_str(), index.file_of_key(key)?)))
-        .collect();
-    let mut by_file: BTreeMap<&str, (Vec<&str>, usize)> = BTreeMap::new();
-    for key in every {
-        let Some(file) = file_of.get(key.as_str()) else {
-            continue;
-        };
-        let of_file = by_file.entry(file).or_default();
-        of_file.1 += 1;
-        if tests.contains(key) {
-            of_file.0.push(key);
-        }
-    }
-    let mut by_hand = Vec::new();
-    let mut total_of: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut by_language: BTreeMap<&str, Vec<OfFile>> = BTreeMap::new();
-    for (file, (names, total)) in by_file {
-        *total_of.entry(language_of(file)).or_default() += total;
-        if names.is_empty() {
-            continue;
-        }
-        if !can_be_said(file) {
+    let by_file = index.by_file(every);
+    let manifests = Manifests::of(root);
+    let mut by_hand = BTreeSet::new();
+    let mut by_language: BTreeMap<&str, BTreeMap<(&str, &str), Build>> = BTreeMap::new();
+    for (file, all) in &by_file {
+        let total = all.len();
+        let names: Vec<&str> = all
+            .iter()
+            .copied()
+            .filter(|key| tests.contains(*key))
+            .collect();
+        let build = can_be_said(file)
+            .then(|| manifests.build_of(file))
+            .flatten();
+        let Some(build) = build else {
             by_hand.extend(names.iter().map(|key| key.to_string()));
             continue;
-        }
-        let is_all = names.len() == total;
-        by_language
-            .entry(language_of(file))
-            .or_default()
-            .push(OfFile {
-                file,
-                names,
-                is_all,
-            });
+        };
+        let builds = by_language.entry(language_of(file)).or_default();
+        let empty = || Build {
+            files: Vec::new(),
+            is_everything: false,
+        };
+        let build = builds.entry(build).or_insert_with(empty);
+        build.files.push(OfFile { file, names, total });
     }
 
-    let mut commands = Vec::new();
-    for (language, files) in by_language {
-        // A long list that is half of them or more takes longer to read than it saves.
-        let (here, all) = (
-            files.iter().map(|of| of.names.len()).sum::<usize>(),
-            total_of[language],
-        );
-        let is_everything = here == all || (here > NAMED && 2 * here >= all);
-        match language {
-            "rs" => commands.extend(cargo(index, root, &files, is_everything)),
-            "py" => commands.extend(pytest(&files, is_everything)),
-            "go" => commands.extend(go(root, &files, is_everything)),
-            "jvm" => commands.extend(jvm(root, &files, is_everything)),
-            "script" => commands.extend(script(root, &files)),
-            _ => by_hand.extend(
-                files
-                    .iter()
-                    .flat_map(|of| &of.names)
-                    .map(|key| key.to_string()),
-            ),
+    let own = changed.iter().filter_map(|file| manifests.build_of(file));
+    let own: BTreeSet<(&str, &str)> = own.collect();
+    let mut commands: Vec<(bool, String)> = Vec::new();
+    for (language, mut builds) in by_language {
+        for build in builds.values_mut() {
+            let here: usize = build.files.iter().map(|of| of.names.len()).sum();
+            let all: usize = build.files.iter().map(|of| of.total).sum();
+            // A long list that is half of them or more takes longer to read than it saves.
+            build.is_everything = here == all || (here > NAMED && 2 * here >= all);
+            build.files.retain(|of| !of.names.is_empty());
+        }
+        builds.retain(|_, build| !build.files.is_empty());
+        for ((tool, dir), build) in &builds {
+            let is_other = !own.contains(&(tool, dir));
+            let run = match *tool {
+                "cargo" => cargo(&manifests, dir, build),
+                "pytest" => pytest(build),
+                "go" => go(dir, build),
+                "mvn" => maven(dir, build),
+                "gradle" => gradle(dir, build),
+                _ => script(&manifests, dir, build),
+            };
+            commands.extend(run.into_iter().map(|command| (is_other, command)));
+        }
+        if language == "rs" && !builds.is_empty() {
+            for (workspace, command) in documentation(index, &manifests, &builds) {
+                let is_other = !own.contains(&("cargo", workspace.as_str()));
+                commands.push((is_other, command));
+            }
         }
     }
-    (commands, by_hand)
+    commands.sort_by_key(|(is_other, _)| *is_other);
+    let commands = commands.into_iter().map(|(_, command)| command);
+    (commands.collect(), by_hand.into_iter().collect())
 }
 
 /// Files with one of these are run by the same runner.
@@ -97,18 +106,138 @@ fn language_of(file: &str) -> &str {
     }
 }
 
-/// The nearest directory above a file that has one of these files in it, "" for the root.
-fn nearest<'a>(root: &Path, file: &'a str, names: &[&str]) -> Option<&'a str> {
-    let mut dir = file;
-    loop {
-        dir = dir.rsplit_once('/').map_or("", |(above, _)| above);
-        if names.iter().any(|name| root.join(dir).join(name).is_file()) {
-            return Some(dir);
-        }
-        if dir.is_empty() {
-            return None;
+/// What says how a directory is built, each file read once.
+struct Manifests<'a> {
+    root: &'a Path,
+    read: RefCell<HashMap<PathBuf, Option<Rc<str>>>>,
+}
+
+impl<'a> Manifests<'a> {
+    fn of(root: &'a Path) -> Self {
+        Self {
+            root,
+            read: RefCell::default(),
         }
     }
+
+    fn text(&self, dir: &str, name: &str) -> Option<Rc<str>> {
+        let path = self.root.join(dir).join(name);
+        let mut known = self.read.borrow_mut();
+        let read = |path: &PathBuf| {
+            let bytes = std::fs::read(path).ok()?;
+            Some(Rc::from(String::from_utf8_lossy(&bytes)))
+        };
+        known.entry(path).or_insert_with_key(read).clone()
+    }
+
+    /// The directories above a file that have one of these in them, the nearest first. The
+    /// root is "".
+    fn above<'b>(&'b self, file: &'b str, names: &'b [&'b str]) -> impl Iterator<Item = &'b str> {
+        let mut rest = Some(file);
+        std::iter::from_fn(move || {
+            let dir = rest?.rsplit_once('/').map_or("", |(above, _)| above);
+            rest = (!dir.is_empty()).then_some(dir);
+            Some(dir)
+        })
+        .filter(move |dir| names.iter().any(|name| self.text(dir, name).is_some()))
+    }
+
+    /// What runs the tests of a file, and the directory that it is started in. That is the one
+    /// whose build the file is a part of: Maven that is started further up does not find the
+    /// test, and says that all is well.
+    fn build_of<'b>(&'b self, file: &'b str) -> Option<(&'static str, &'b str)> {
+        match language_of(file) {
+            "rs" => {
+                let mut dirs = self.above(file, &["Cargo.toml"]).peekable();
+                let package = *dirs.peek()?;
+                let is_of = |dir: &&str| {
+                    let manifest = self.text(dir, "Cargo.toml").unwrap_or_default();
+                    let is_one = manifest.lines().any(|line| line.trim() == "[workspace]");
+                    is_one && !leaves_out(&manifest, below(dir, package))
+                };
+                Some(("cargo", dirs.find(is_of).unwrap_or(package)))
+            }
+            "py" => Some(("pytest", "")),
+            "go" => Some(("go", self.above(file, &["go.mod"]).next()?)),
+            "jvm" => {
+                let settings = &["settings.gradle", "settings.gradle.kts"];
+                let builds = &["build.gradle", "build.gradle.kts"];
+                let mut poms = self.above(file, &["pom.xml"]);
+                let of_gradle = self.above(file, builds).next();
+                // Whichever is nearer, and Maven where a directory has both.
+                let of_maven = poms
+                    .next()
+                    .filter(|dir| of_gradle.is_none_or(|of| dir.len() >= of.len()));
+                if let Some(mut build) = of_maven {
+                    for dir in poms {
+                        let pom = self.text(dir, "pom.xml").unwrap_or_default();
+                        if modules(&pom).any(|module| module == below(dir, build)) {
+                            build = dir;
+                        }
+                    }
+                    return Some(("mvn", build));
+                }
+                let of_settings = self.above(file, settings).next();
+                let build = of_settings.or_else(|| self.above(file, builds).last())?;
+                Some(("gradle", build))
+            }
+            "script" => {
+                let package = self.above(file, &["package.json"]).next();
+                Some(("script", package.unwrap_or("")))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether the manifest of a Rust workspace says that a directory is none of it.
+fn leaves_out(manifest: &str, dir: &str) -> bool {
+    let without_comments = manifest
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or(line));
+    let text: String = without_comments.collect();
+    let Some((_, list)) = text.split_once("exclude") else {
+        return false;
+    };
+    let list = list.trim_start().strip_prefix('=').unwrap_or("");
+    let list = list.split(']').next().unwrap_or(list);
+    let mut left_out = list.split(['"', '\'']).skip(1).step_by(2);
+    left_out.any(|out| {
+        let out = out.trim_end_matches('/');
+        dir == out
+            || dir
+                .strip_prefix(out)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// The directories that a pom.xml names as its modules, whatever profile is on. Those of a
+/// profile are none of it here, since nobody may have asked for that.
+fn modules(pom: &str) -> impl Iterator<Item = String> {
+    let pom = without(&without(pom, "<!--", "-->"), "<profiles>", "</profiles>");
+    let names = ["module", "subproject"].map(|tag| {
+        let open = format!("<{tag}>");
+        let parts = pom.split(open.as_str()).skip(1);
+        let names = parts.filter_map(|part| part.split('<').next());
+        let names = names.map(|name| {
+            let name = name.trim().trim_start_matches("./");
+            let name = name.strip_suffix("pom.xml").unwrap_or(name);
+            name.trim_end_matches('/').to_string()
+        });
+        names.collect::<Vec<String>>()
+    });
+    names.into_iter().flatten()
+}
+
+/// A text without what is between two marks, those included.
+fn without(text: &str, open: &str, close: &str) -> String {
+    let mut left = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once(open) {
+        left.push_str(before);
+        rest = after.split_once(close).map_or("", |(_, after)| after);
+    }
+    left + rest
 }
 
 /// A path below a directory.
@@ -177,24 +306,34 @@ fn package_name(manifest: &str) -> Option<&str> {
     None
 }
 
-fn cargo(index: &AstIndex, root: &Path, files: &[OfFile], is_everything: bool) -> Vec<String> {
-    if is_everything {
-        return vec![
-            "cargo test --workspace --all-targets".into(),
-            "cargo test --workspace --doc".into(),
-        ];
+/// The start of every command in a workspace.
+fn cargo_test(workspace: &str) -> String {
+    match workspace {
+        "" => "cargo test".to_string(),
+        dir => {
+            let manifest = quoted(&format!("{dir}/Cargo.toml"));
+            format!("cargo test --manifest-path {manifest}")
+        }
+    }
+}
+
+fn cargo(manifests: &Manifests, workspace: &str, build: &Build) -> Vec<String> {
+    let start = cargo_test(workspace);
+    if build.is_everything {
+        return vec![format!("{start} --workspace --all-targets")];
     }
     // By package and target, with the names of the tests, or none for all of them.
     let mut targets: BTreeMap<(String, String), Option<BTreeSet<&str>>> = BTreeMap::new();
-    for of in files {
-        let dir = nearest(root, of.file, &["Cargo.toml"]).unwrap_or("");
-        let manifest =
-            std::fs::read_to_string(root.join(dir).join("Cargo.toml")).unwrap_or_default();
+    for of in &build.files {
+        let dir = manifests.above(of.file, &["Cargo.toml"]).next();
+        let dir = dir.unwrap_or("");
+        let manifest = manifests.text(dir, "Cargo.toml").unwrap_or_default();
         let package =
             package_name(&manifest).map_or(String::new(), |name| format!(" -p {}", quoted(name)));
         let inside = below(dir, of.file);
         let parts: Vec<&str> = inside.split('/').collect();
-        let has_lib = root.join(dir).join("src/lib.rs").is_file();
+        let has = |name: &str| manifests.root.join(dir).join(name).is_file();
+        let has_lib = has("src/lib.rs");
         // One that the manifest names can be anywhere.
         let says_where = ["[[test]]", "[lib]", "[[bin]]"]
             .iter()
@@ -204,9 +343,7 @@ fn cargo(index: &AstIndex, root: &Path, files: &[OfFile], is_everything: bool) -
             ["tests", file] => format!(" --test {}", quoted(file.trim_end_matches(".rs"))),
             ["tests", dir, "main.rs"] => format!(" --test {}", quoted(dir)),
             ["src", "main.rs"] | ["src", "bin", ..] => " --bins".to_string(),
-            ["src", ..] if has_lib && !root.join(dir).join("src/main.rs").is_file() => {
-                " --lib".to_string()
-            }
+            ["src", ..] if has_lib && !has("src/main.rs") => " --lib".to_string(),
             ["src", ..] if has_lib => " --lib --bins".to_string(),
             ["src", ..] => " --bins".to_string(),
             _ => String::new(),
@@ -214,7 +351,7 @@ fn cargo(index: &AstIndex, root: &Path, files: &[OfFile], is_everything: bool) -
         let named = targets
             .entry((package, target))
             .or_insert_with(|| Some(BTreeSet::new()));
-        let is_whole_target = of.is_all && matches!(parts[..], ["tests", _]);
+        let is_whole_target = of.names.len() == of.total && matches!(parts[..], ["tests", _]);
         let names = of
             .names
             .iter()
@@ -241,163 +378,135 @@ fn cargo(index: &AstIndex, root: &Path, files: &[OfFile], is_everything: bool) -
             // The runner takes a part of the name, which here is all of it but the module
             // that its file is.
             Some(names) => {
-                let start = format!("cargo test{package}{target} -- ");
+                let start = format!("{start}{package}{target} -- ");
                 commands.extend(in_parts(&start, " ", names.iter().map(|name| quoted(name))));
             }
         }
     }
     let whole = whole
         .into_iter()
-        .map(|(package, targets)| format!("cargo test{package}{targets}"));
-    commands.splice(0..0, whole);
-    // The examples in documentation are tests that no symbol stands for.
-    let documented = index.search_symbols_and_text("/// ```", usize::MAX);
-    if documented.iter().any(|hit| hit.file_path.ends_with(".rs")) {
-        commands.push("cargo test --workspace --doc".into());
-    }
-    commands
+        .map(|(package, targets)| format!("{start}{package}{targets}"));
+    whole.chain(commands).collect()
 }
 
-fn pytest(files: &[OfFile], is_everything: bool) -> Vec<String> {
-    if is_everything {
+/// The examples in documentation are tests that no symbol stands for.
+fn documentation(
+    index: &AstIndex,
+    manifests: &Manifests,
+    builds: &BTreeMap<(&str, &str), Build>,
+) -> Vec<(String, String)> {
+    let documented = index.search_symbols_and_text("/// ```", usize::MAX);
+    let files = documented.iter().map(|hit| hit.file_path.as_str());
+    let of_rust = files.filter(|file| file.ends_with(".rs") && can_be_said(file));
+    let workspaces: BTreeSet<(&str, &str)> = of_rust
+        .filter_map(|file| manifests.build_of(file))
+        .collect();
+    let everything = builds.iter().filter(|(_, build)| build.is_everything);
+    let workspaces: BTreeSet<&str> = everything
+        .map(|(build, _)| build)
+        .chain(&workspaces)
+        .map(|(_, workspace)| *workspace)
+        .collect();
+    let command = |of: &str| format!("{} --workspace --doc", cargo_test(of));
+    workspaces
+        .into_iter()
+        .map(|workspace| (workspace.to_string(), command(workspace)))
+        .collect()
+}
+
+fn pytest(build: &Build) -> Vec<String> {
+    if build.is_everything {
         return vec!["python -m pytest".into()];
     }
-    let arguments = files.iter().flat_map(|of| match of.is_all {
-        true => vec![quoted(of.file)],
-        false => of.names.iter().map(|name| quoted(name)).collect(),
-    });
+    let arguments = build
+        .files
+        .iter()
+        .flat_map(|of| match of.names.len() == of.total {
+            true => vec![quoted(of.file)],
+            false => of.names.iter().map(|name| quoted(name)).collect(),
+        });
     in_parts("python -m pytest ", " ", arguments)
 }
 
-fn go(root: &Path, files: &[OfFile], is_everything: bool) -> Vec<String> {
-    let mut packages: BTreeMap<(&str, &str), (BTreeSet<&str>, bool)> = BTreeMap::new();
-    for of in files {
-        let module = nearest(root, of.file, &["go.mod"]).unwrap_or("");
-        let dir = of.file.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let package = packages
-            .entry((module, below(module, dir)))
-            .or_insert((BTreeSet::new(), true));
-        let names = of
-            .names
-            .iter()
-            .filter_map(|key| key.rsplit_once("::"))
-            .map(|(_, name)| name);
-        package.0.extend(names);
-        package.1 &= of.is_all;
-    }
-    let start = |module: &str| match module {
+fn go(module: &str, build: &Build) -> Vec<String> {
+    let start = match module {
         "" => "go test".to_string(),
         module => format!("go -C {} test", quoted(module)),
     };
-    if is_everything {
-        let modules: BTreeSet<&str> = packages.keys().map(|(module, _)| *module).collect();
-        return modules
-            .iter()
-            .map(|module| format!("{} ./...", start(module)))
-            .collect();
+    if build.is_everything {
+        return vec![format!("{start} ./...")];
     }
-    let mut commands = Vec::new();
-    for ((module, package), (names, _)) in &packages {
-        let package = match *package {
+    let mut packages: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for of in &build.files {
+        let dir = of.file.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let names = of.names.iter().filter_map(|key| key.rsplit_once("::"));
+        let package = packages.entry(below(module, dir)).or_default();
+        package.extend(names.map(|(_, name)| name));
+    }
+    let run = |(package, names): (&str, BTreeSet<&str>)| {
+        let package = match package {
             "" => ".".to_string(),
             package => quoted(&format!("./{package}")),
         };
-        let names: Vec<&str> = names.iter().copied().collect();
-        let mut run = format!(
-            "{} {package} -run \"^({})$\"",
-            start(module),
-            names.join("|")
-        );
-        // Benchmarks are run by another flag, and too many names by none.
-        if run.len() > LONGEST {
-            run = format!("{} {package}", start(module));
+        let names: Vec<&str> = names.into_iter().collect();
+        let run = format!("{start} {package} -run \"^({})$\"", names.join("|"));
+        // Too many names are none.
+        match run.len() > LONGEST {
+            true => format!("{start} {package}"),
+            false => run,
         }
-        commands.push(run);
-    }
-    commands
+    };
+    packages.into_iter().map(run).collect()
 }
 
 /// By class: the graph goes by types there, and so does what is selected.
-fn jvm(root: &Path, files: &[OfFile], is_everything: bool) -> Vec<String> {
-    const GRADLE: [&str; 4] = [
-        "settings.gradle",
-        "settings.gradle.kts",
-        "build.gradle",
-        "build.gradle.kts",
-    ];
-    let mut builds: BTreeMap<(&str, &str), BTreeSet<String>> = BTreeMap::new();
-    let mut commands = Vec::new();
-    for of in files {
-        // The outermost, since a module is built with those that it needs.
-        let outermost = |names: &[&str]| {
-            let mut found = nearest(root, of.file, names)?;
-            while let Some(above) = nearest(root, found, names).filter(|above| *above != found) {
-                found = above;
-            }
-            Some(found)
-        };
-        let build = outermost(&["pom.xml"]).map(|dir| ("mvn", dir));
-        let build = build.or_else(|| outermost(&GRADLE).map(|dir| ("gradle", dir)));
-        builds
-            .entry(build.unwrap_or(("mvn", "")))
-            .or_default()
-            .insert(class_of(of.file).to_string());
+fn classes<'a>(build: &Build<'a>) -> BTreeSet<&'a str> {
+    build.files.iter().map(|of| class_of(of.file)).collect()
+}
+
+fn maven(dir: &str, build: &Build) -> Vec<String> {
+    let start = match dir {
+        "" => "mvn test".to_string(),
+        dir => format!("mvn -f {} test", quoted(dir)),
+    };
+    if build.is_everything {
+        return vec![start];
     }
-    for ((tool, dir), classes) in builds {
-        let at = |flag: &str| match dir {
-            "" => String::new(),
-            dir => format!(" {flag} {}", quoted(dir)),
-        };
-        if tool == "mvn" {
-            let start = format!("mvn{} test", at("-f"));
-            if is_everything {
-                commands.push(start);
-                continue;
-            }
-            let start = format!("{start} -Dsurefire.failIfNoSpecifiedTests=false -Dtest=");
-            commands.extend(in_parts(&start, ",", classes.into_iter()));
-        } else {
-            let start = format!("./gradlew{} test", at("-p"));
-            if is_everything {
-                commands.push(start);
-                continue;
-            }
-            let classes = classes.iter().map(|class| format!("--tests {class}"));
-            commands.extend(in_parts(&format!("{start} "), " ", classes));
-        }
+    // A module that has none of them would end the build.
+    let start = format!("{start} -Dsurefire.failIfNoSpecifiedTests=false -Dtest=");
+    let classes = classes(build).into_iter().map(str::to_string);
+    in_parts(&start, ",", classes)
+}
+
+fn gradle(dir: &str, build: &Build) -> Vec<String> {
+    let start = match dir {
+        "" => "./gradlew test".to_string(),
+        dir => format!("./gradlew -p {} test", quoted(dir)),
+    };
+    if build.is_everything {
+        return vec![start];
     }
-    commands
+    let classes = classes(build).into_iter();
+    let classes = classes.map(|class| format!("--tests {class}"));
+    in_parts(&format!("{start} "), " ", classes)
 }
 
 /// By file, which is what all of these runners take.
-fn script(root: &Path, files: &[OfFile]) -> Vec<String> {
-    let mut packages: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for of in files {
-        let dir = nearest(root, of.file, &["package.json"]).unwrap_or("");
-        packages
-            .entry(dir)
-            .or_default()
-            .push(quoted(below(dir, of.file)));
-    }
-    let mut commands = Vec::new();
-    for (dir, files) in packages {
-        let manifest =
-            std::fs::read_to_string(root.join(dir).join("package.json")).unwrap_or_default();
-        const RUNNERS: [(&str, &str); 5] = [
-            ("\"vitest\"", "npx vitest run"),
-            ("\"jest\"", "npx jest"),
-            ("\"mocha\"", "npx mocha"),
-            ("\"@playwright/test\"", "npx playwright test"),
-            ("\"jasmine\"", "npx jasmine"),
-        ];
-        let known = RUNNERS.iter().find(|(name, _)| manifest.contains(name));
-        let runner = known.map_or("node --test", |(_, runner)| runner);
-        let at = if dir.is_empty() {
-            String::new()
-        } else {
-            format!("cd {} && ", quoted(dir))
-        };
-        commands.extend(in_parts(&format!("{at}{runner} "), " ", files.into_iter()));
-    }
-    commands
+fn script(manifests: &Manifests, dir: &str, build: &Build) -> Vec<String> {
+    let manifest = manifests.text(dir, "package.json").unwrap_or_default();
+    const RUNNERS: [(&str, &str); 5] = [
+        ("\"vitest\"", "npx vitest run"),
+        ("\"jest\"", "npx jest"),
+        ("\"mocha\"", "npx mocha"),
+        ("\"@playwright/test\"", "npx playwright test"),
+        ("\"jasmine\"", "npx jasmine"),
+    ];
+    let known = RUNNERS.iter().find(|(name, _)| manifest.contains(name));
+    let runner = known.map_or("node --test", |(_, runner)| runner);
+    let at = match dir {
+        "" => String::new(),
+        dir => format!("cd {} && ", quoted(dir)),
+    };
+    let files = build.files.iter().map(|of| quoted(below(dir, of.file)));
+    in_parts(&format!("{at}{runner} "), " ", files)
 }

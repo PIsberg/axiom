@@ -707,11 +707,18 @@ skipped; code in no symbol of a file that has none; and a pytest hook. The tests
 are known to be reached are still listed, because they are worth running first.
 
 * `commands`: run them as they are, with `axiom_run_tests`. They cover cargo, pytest,
-  go, Maven, Gradle, vitest, jest, mocha, Playwright, jasmine and `node --test`. When
-  they would name more than 50 tests of a language and at least half of it, they run
-  all of it.
+  go, Maven, Gradle, vitest, jest, mocha, Playwright, jasmine and `node --test`. Each
+  starts the build that the test is a part of, which in a repository with several is not
+  always the one at the top: a `pom.xml` that no other names as a module, a Gradle build
+  with its own settings, a crate that the workspace leaves out. The builds with a changed
+  file in them come first. Another one may use what was installed of your code and not
+  what you changed, so install it before you run those. Where a command would name more
+  than 50 tests and at least half of a build, it runs all of it.
 * `tests_without_a_command`: tests that no known runner has, which is all of C and C++,
-  and those in a file whose name is not safe in a shell, such as one with `$` in it.
+  Java that neither Maven nor Gradle builds, and those in a file whose name is not safe in
+  a shell, such as one with `$` in it.
+* `shown_in_part`: only there when a list was cut, with how many it really has. The lists
+  end at 100, and `commands` at 40; `axiom affected --format commands` prints them all.
 * `changed_and_untested`: changed symbols that no test leads to. A green run says nothing
   about them.
 * `assumed_not_read_by_a_test`: documentation and the settings of an editor, an agent or

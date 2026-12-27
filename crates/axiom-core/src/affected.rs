@@ -48,6 +48,8 @@ struct Changed {
 
 /// How many of a long list an answer names.
 const NAMED: usize = 100;
+/// How many commands an answer has. A repository can have a build in each of its examples.
+const COMMANDS: usize = 40;
 
 impl Affected {
     /// The tests that the change since `rev` can make fail, committed or not. What was
@@ -87,7 +89,8 @@ impl Affected {
         } else {
             &every
         };
-        (found.commands, found.by_hand) = commands::to_run(&now, &root, to_run, &every);
+        (found.commands, found.by_hand) =
+            commands::to_run(&now, &root, &found.files, to_run, &every);
         Ok(found)
     }
 
@@ -254,24 +257,47 @@ impl Affected {
 
     /// What an agent gets.
     pub fn answer(&self) -> Value {
-        let some = |all: &mut dyn Iterator<Item = &String>| -> Vec<String> {
-            all.take(NAMED).cloned().collect()
-        };
-        json!({
+        let lists: [(&str, Vec<&String>, usize); 8] = [
+            ("changed_files", self.files.iter().collect(), NAMED),
+            ("changed_symbols", self.symbols.iter().collect(), NAMED),
+            (
+                "run_everything_because",
+                self.reasons.iter().collect(),
+                NAMED,
+            ),
+            ("affected_tests", self.tests.iter().collect(), NAMED),
+            ("commands", self.commands.iter().collect(), COMMANDS),
+            (
+                "tests_without_a_command",
+                self.by_hand.iter().collect(),
+                NAMED,
+            ),
+            (
+                "changed_and_untested",
+                self.untested.iter().collect(),
+                NAMED,
+            ),
+            (
+                "assumed_not_read_by_a_test",
+                self.unread.iter().collect(),
+                NAMED,
+            ),
+        ];
+        let mut answer = json!({
             "since": self.since,
-            "changed_files": some(&mut self.files.iter()),
-            "changed_symbols": some(&mut self.symbols.iter()),
             "changed_symbols_total": self.symbols.len(),
             "run_everything": !self.reasons.is_empty(),
-            "run_everything_because": some(&mut self.reasons.iter()),
-            "affected_tests": some(&mut self.tests.iter()),
             "affected_tests_total": self.tests.len(),
             "tests_in_project": self.total,
-            "commands": self.commands,
-            "tests_without_a_command": some(&mut self.by_hand.iter()),
-            "changed_and_untested": some(&mut self.untested.iter()),
-            "assumed_not_read_by_a_test": some(&mut self.unread.iter()),
-        })
+        });
+        for (name, all, most) in lists {
+            // Commands that are missing without a word are tests that nobody runs.
+            if all.len() > most {
+                answer["shown_in_part"][name] = json!(all.len());
+            }
+            answer[name] = json!(&all[..all.len().min(most)]);
+        }
+        answer
     }
 }
 
