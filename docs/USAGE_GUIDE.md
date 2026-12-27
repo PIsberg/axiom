@@ -170,7 +170,8 @@ than the whole suite. That is direct references plus calls through an accessor
 returning the type. Before the change is finished, run what
 [`axiom_affected_tests`](#39-axiom_affected_tests) names: when `axiom cache-validate`
 broke ten symbols of this repository on 2026-12-27, 293 tests failed, depth 2 had
-named 92 of them and `axiom_affected_tests` all 293.
+named 92 of them and `axiom_affected_tests` all 293. The selector had been changed
+after those same ten symbols failed, so that does not say how it does on others.
 
 `tests_by_depth` goes further than `impacted_tests` does. Depth 2 and beyond are
 tests that reach the symbol through another function or class; they are surveyed

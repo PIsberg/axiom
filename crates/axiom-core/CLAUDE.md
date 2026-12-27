@@ -127,8 +127,8 @@ comes up, the default is a reason, never silence.
 
 ### A recording may leave a test out for a changed body and for nothing else
 
-`recording.rs` reads what `axiom record` kept. Java edges go by the name of the class, so on async-test-lib a
-quarter of the symbols lead to 98.5% of the tests. Each rule here is one way in which a test was, or would
+`recording.rs` reads what `axiom record` kept. Java edges go by the name of the class, so on async-test-lib the
+median symbol of the main module leads to 98.5% of the tests. Each rule here is one way in which a test was, or would
 have been, left out that should run:
 
 - **Two answers are intersected, and each is about its own past.** The graph speaks of the diff that was asked

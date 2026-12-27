@@ -29,8 +29,9 @@ what a deeper radius costs in tests stands beside what it finds. The test comman
 
 On 2026-12-27 ten mutations broke 293 tests here. The blast radius at depth 2 had picked 92 of them, and
 `axiom affected`, which the tool asks as well, all 293. On 2026-12-24 the same ten symbols broke 240 tests and
-depth 2 had 84. `docs/verdict_cache_audit.md` has both tables. A run takes about 15 minutes for each symbol, so do it in a
-clone and not in the tree somebody works in.
+depth 2 had 84. The selector was changed in between because of them, so the 293 are a check that those holes are
+closed and no measure of others (#153). `docs/verdict_cache_audit.md` has both tables. A run takes about 15 minutes
+for each symbol, so do it in a clone and not in the tree somebody works in.
 
 ## Behind the selector, the cache's saving and its unsafety are one number
 

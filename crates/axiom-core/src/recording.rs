@@ -1,11 +1,10 @@
 //! What each test ran when all of them ran once.
 //!
-//! A graph of the code says what a test could run. In Java that is often everything: a quarter
-//! of the symbols of async-test-lib lead to 98.5% of its tests, and the references in its
-//! class files say the same. What a test did run is far less, and `axiom record` writes it
-//! down. It can leave a test out for one kind of change only, which is another body for a
-//! method that was there: whoever did not run it cannot tell. Everything else is for the
-//! graph. The other way round it adds the tests that ran or read what changed and to which
+//! A graph of the code says what a test could run. In Java that is often everything: the
+//! median symbol of the main module of async-test-lib leads to 98.5% of its tests. What a test
+//! did run is far less, and `axiom record` writes it down. It can leave a test out for one kind
+//! of change only, which is another body for a method that was there: whoever did not run it
+//! cannot tell. Everything else is for the graph. The other way round it adds the tests that ran or read what changed and to which
 //! nothing in the graph leads, by reflection or by a path.
 //!
 //! What a test is charged with is what its process ran, and every process that this one

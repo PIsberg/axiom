@@ -512,5 +512,8 @@ What each depth would have found, and what it costs:
 
 The last 5 tests cost 80 more for each change than depth 8 does, and that is the
 price of leaving out the other 59% of the suite without a miss here. It is ten
-symbols of one repository, half of them ones that most of it goes through. A verdict
+symbols of one repository, half of them ones that most of it goes through, and the
+selector was changed after these ten had failed. 200 of the 293 come from one symbol.
+So the table shows that the holes found on 2026-12-24 are closed, and not how often
+`axiom affected` misses a test on symbols nobody looked at (#153). A verdict
 cache is no nearer: the keys of 42 of the 293 tests did not move.

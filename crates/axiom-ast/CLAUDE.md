@@ -526,9 +526,13 @@ everybody. Rules that are easy to lose:
 
 Judged against what ran (2026-12-27): of the 94,996 pairs of a function of networkx and a test that runs it, 2 are
 missing, and a change to one function selects 16.6% of the suite on average and 0.8% would do. It was 12.1% before what
-runs on load counted. On async-test-lib the
-median symbol selects 0.4% of the tests and a quarter of them 98.5%. The references in its class files give 0.5% and
-79%, so most of that is no fault of the graph: no answer that is worked out from code alone does much better.
+runs on load counted.
+
+On async-test-lib a change selects 43.4% of the tests on average over all symbols, tests among them, and the references
+in its class files 32.7%, class by class. The mean hides two kinds of symbol. Of the main module 415 of 7,458 were asked
+at `4d90f66b8` (2026-12-27, without what runs on load): the median and the 25th percentile are both 98.5%. For a test
+the median is 0.17%. Part of the first is not real: types go by their last name, so a private record `Path` in one
+test links everybody who reads a file (#160).
 
 ### Three ways the pass has silently dropped an edge
 

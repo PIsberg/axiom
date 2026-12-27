@@ -47,8 +47,10 @@ The blast radius is a first pass. What may be left out at the end is what
 `axiom affected` answers, for a whole diff and with no limit on depth, and that is
 measured too. `axiom cache-validate` breaks symbols on purpose and runs the project's
 own suite. On this repository on 2026-12-27 ten such changes made 293 tests fail.
-The blast radius at depth 2 had 92 of them, and `axiom affected` had **all 293** while
-it left out 59% of the suite.
+The blast radius at depth 2 had 92 of them, and `axiom affected` had all 293 while
+it left out 59% of the suite. The selector had been changed after an earlier run on the
+same ten symbols, so this shows those holes closed and not how often it misses elsewhere
+([#153](https://github.com/PIsberg/axiom/issues/153)).
 
 ### Coordinate many agents on one codebase
 
