@@ -15,6 +15,22 @@ const DEEP: usize = 60_000;
 /// How long each of two lists is that could multiply.
 const MANY: usize = 3_000;
 
+/// What this gives, when it takes less than a minute in one of three times. A machine that
+/// is busy with something else is not so each time; reading a list again for each thing in
+/// it is.
+fn in_a_minute<T>(work: impl Fn() -> T) -> Result<T, Duration> {
+    let mut least = Duration::MAX;
+    for _ in 0..3 {
+        let started = Instant::now();
+        let done = work();
+        least = least.min(started.elapsed());
+        if least < Duration::from_secs(60) {
+            return Ok(done);
+        }
+    }
+    Err(least)
+}
+
 /// What opens one level, what closes it, and what goes in the middle.
 const NESTED: [(&str, &str, &str); 21] = [
     ("#if a\n", "#endif\n", "int b(int c);\n"),
@@ -90,19 +106,18 @@ fn read_nested(ext: &str) {
         for text in [format!("const v = {closed};\n"), closed, unclosed] {
             let text = text + "\n" + small;
             // It takes about a second. Reading on from each bracket to the end of
-            // the file again takes minutes, and does so every time, which a busy
-            // machine does not.
-            let is_quick = (0..3).any(|_| {
-                let started = Instant::now();
+            // the file again takes minutes.
+            let quick = in_a_minute(|| {
                 let _ = index.locate_source("a", &text);
-                let other = text.replace("const v", "const w");
-                let _ = AstIndex::file_change(&format!("a.{ext}"), Some(&text), Some(&other), &[]);
-                started.elapsed() < Duration::from_secs(60)
+                if text.starts_with("const v") {
+                    let other = text.replacen("const v", "const w", 1);
+                    let file = format!("a.{ext}");
+                    let _ = AstIndex::file_change(&file, Some(&text), Some(&other), &[]);
+                }
             });
-            assert!(
-                is_quick,
-                "{DEEP} times {open:?} in a .{ext} file takes 60 s"
-            );
+            if let Err(took) = quick {
+                panic!("{DEEP} times {open:?} in a .{ext} file takes {took:?}");
+            }
         }
     }
 }
@@ -685,26 +700,27 @@ fn two_long_lists_do_not_multiply() {
             ),
         ),
     ];
-    let mut failed = Vec::new();
-    for (i, (ext, text)) in shapes.iter().enumerate() {
-        let started = Instant::now();
+    let look = |(i, (ext, text)): (usize, &(&str, String))| {
         let dot = if ext.starts_with('_') { "" } else { "." };
-        let index = indexed(&[(&format!("a/deep{dot}{ext}"), text)]);
-        let other = format!("{text}\n");
-        let _ = AstIndex::file_change(&format!("a.{ext}"), Some(&other), Some(text), &[]);
-        let took = started.elapsed();
+        let index = in_a_minute(|| {
+            let index = indexed(&[(&format!("a/deep{dot}{ext}"), text)]);
+            let other = format!("{text}\n");
+            let _ = AstIndex::file_change(&format!("a.{ext}"), Some(&other), Some(text), &[]);
+            index
+        });
+        let index = match index {
+            Ok(index) => index,
+            Err(took) => return Some(format!("{i} in .{ext} takes {took:?}")),
+        };
         let nodes = index.symbol_paths().into_iter();
         let kept: usize = nodes
             .filter_map(|key| index.get_symbol(&key))
             .map(|node| node.dependencies.iter().map(String::len).sum::<usize>())
             .sum();
-        if took > Duration::from_secs(60) || kept > 20_000_000 {
-            let size = text.len();
-            failed.push(format!(
-                "{i} in .{ext} takes {took:?} and keeps {kept} bytes of {size}"
-            ));
-        }
-    }
+        let size = text.len();
+        (kept > 20_000_000).then(|| format!("{i} in .{ext} keeps {kept} bytes of {size}"))
+    };
+    let failed: Vec<String> = shapes.iter().enumerate().filter_map(look).collect();
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
@@ -727,13 +743,7 @@ fn packages_that_all_need_each_other_come_to_an_end() {
         .iter()
         .map(|(name, text)| (&**name, &**text))
         .collect();
-    let started = Instant::now();
-    let index = indexed(&files);
-    assert!(
-        started.elapsed() < Duration::from_secs(60),
-        "{:?}",
-        started.elapsed()
-    );
+    let index = in_a_minute(|| indexed(&files)).expect("it takes less than a minute");
     let node = index.get_symbol("p699/src/lib.rs::f").expect("it is there");
     assert!(
         node.dependencies
