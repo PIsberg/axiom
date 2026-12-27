@@ -204,7 +204,7 @@ impl Affected {
             seeds.extend(all);
         }
 
-        self.tests = now.tests_reaching(seeds.iter().map(String::as_str));
+        self.tests = now.tests_to_run(seeds.iter().map(String::as_str));
         if let Some(old) = &old {
             let tests = old.tests_reaching(gone.iter().map(String::as_str));
             let is_test = |key: &String| {
@@ -213,7 +213,6 @@ impl Affected {
             };
             self.tests.extend(tests.into_iter().filter(is_test));
         }
-        self.tests.extend(now.tests_that_read_the_tree());
 
         let keys: Vec<&str> = seeds.iter().map(String::as_str).collect();
         for key in now.untested(&keys) {

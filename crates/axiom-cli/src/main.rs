@@ -1471,15 +1471,19 @@ enum Outcome {
     Failed {
         missed_by_closure: Vec<String>,
         missed_by_blast_radius: Vec<String>,
+        /// Those that `axiom affected` would not have run.
+        left_out: Vec<String>,
         total_failed: usize,
         /// How many of those are in the index as no test.
         unknown: usize,
-        by_depth: [Reach; DEEPEST],
+        by_depth: [Reach; SURVEYED],
     },
 }
 
 /// How far the blast radius is followed to say what each depth would have given.
 const DEEPEST: usize = 8;
+/// Each of those depths, and then what `axiom affected` would have run.
+const SURVEYED: usize = DEEPEST + 1;
 
 /// What a blast radius has at one depth.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -1611,8 +1615,9 @@ fn run_cache_validate(
     let mut skipped = 0usize;
     let mut closure_holes: Vec<(String, String)> = Vec::new();
     let mut radius_holes: Vec<(String, String)> = Vec::new();
+    let mut all_left_out: Vec<(String, String)> = Vec::new();
     let (mut all_failed, mut all_unknown) = (0usize, 0usize);
-    let mut all_by_depth = [Reach::default(); DEEPEST];
+    let mut all_by_depth = [Reach::default(); SURVEYED];
 
     for (n, symbol) in chosen.iter().enumerate() {
         use std::io::Write;
@@ -1643,6 +1648,7 @@ fn run_cache_validate(
             Some(Outcome::Failed {
                 missed_by_closure,
                 missed_by_blast_radius,
+                left_out,
                 total_failed,
                 unknown,
                 by_depth,
@@ -1655,10 +1661,12 @@ fn run_cache_validate(
                     all.selected += one.selected;
                 }
                 println!(
-                    "{total_failed} failed, {} missed by closure, {} by blast radius",
+                    "{total_failed} failed, {} missed by closure, {} by blast radius, {} by axiom affected",
                     missed_by_closure.len(),
-                    missed_by_blast_radius.len()
+                    missed_by_blast_radius.len(),
+                    left_out.len()
                 );
+                all_left_out.extend(left_out.into_iter().map(|t| (symbol.clone(), t)));
                 for t in missed_by_closure {
                     closure_holes.push((symbol.clone(), t));
                 }
@@ -1686,24 +1694,41 @@ fn run_cache_validate(
     }
 
     println!(" What the blast radius has of the {all_failed} tests that failed, by depth:");
-    let last = all_by_depth[DEEPEST - 1];
-    let grows = all_by_depth.iter().position(|reach| *reach == last);
-    for (n, reach) in all_by_depth[..=grows.unwrap_or(0)].iter().enumerate() {
+    let row = |name: &str, reach: &Reach, rest: &str| {
         let percent = reach.failed * 100 / all_failed;
         let mean = reach.selected as f64 / produced_failure as f64;
         println!(
-            "   depth {}: {:>4} of {all_failed} ({percent}%), and {mean:>5.1} of {}{}",
-            n + 1,
+            "   {name}: {:>4} of {all_failed} ({percent}%), and {mean:>5.1} of {}{rest}",
             reach.failed,
-            tests.len(),
-            [" tests to run for a change", ""][n.min(1)]
+            tests.len()
         );
+    };
+    let depths = &all_by_depth[..DEEPEST];
+    let grows = depths
+        .iter()
+        .position(|reach| *reach == depths[DEEPEST - 1]);
+    for (n, reach) in depths[..=grows.unwrap_or(0)].iter().enumerate() {
+        let rest = [" tests to run for a change", ""][n.min(1)];
+        row(&format!("depth {}", n + 1), reach, rest);
     }
+    row("axiom affected", &all_by_depth[DEEPEST], "");
     if all_unknown > 0 {
         println!("   {all_unknown} of them are in the index as no test, so no depth has them.");
     }
     println!();
 
+    if all_left_out.is_empty() {
+        println!(" axiom affected: every failing test would have run.");
+    } else {
+        println!(
+            " AXIOM AFFECTED LEAVES OUT {} test(s) that really failed:",
+            all_left_out.len()
+        );
+        for (symbol, test) in all_left_out.iter().take(20) {
+            println!("   changing {symbol} broke {test}");
+        }
+    }
+    println!();
     if radius_holes.is_empty() {
         println!(" Blast radius: every failing test was selected.");
     } else {
@@ -1774,14 +1799,17 @@ fn mutate_and_run(
         radius.map(|r| r.impacted_tests).unwrap_or_default()
     };
     let selected = radius(depth);
-    let survey: Vec<Vec<String>> = (1..=DEEPEST).map(radius).collect();
-    let mut by_depth = [Reach::default(); DEEPEST];
+    let mut survey: Vec<Vec<String>> = (1..=DEEPEST).map(radius).collect();
+    let to_run = index.tests_to_run([canonical.as_str()]);
+    survey.push(to_run.into_iter().collect());
+    let mut by_depth = [Reach::default(); SURVEYED];
     for (reach, tests) in by_depth.iter_mut().zip(&survey) {
         reach.selected = tests.len();
     }
 
     let mut missed_by_closure = Vec::new();
     let mut missed_by_blast_radius = Vec::new();
+    let mut left_out = Vec::new();
     let mut unknown = 0;
 
     for name in &failed {
@@ -1797,6 +1825,7 @@ fn mutate_and_run(
             unknown += 1;
             missed_by_closure.push(name.clone());
             missed_by_blast_radius.push(name.clone());
+            left_out.push(name.clone());
             continue;
         }
         if !matching
@@ -1819,11 +1848,15 @@ fn mutate_and_run(
         for (reach, tests) in by_depth.iter_mut().zip(&survey) {
             reach.failed += usize::from(has_it(tests));
         }
+        if !survey.last().is_some_and(|tests| has_it(tests)) {
+            left_out.push(name.clone());
+        }
     }
 
     Ok(Some(Outcome::Failed {
         missed_by_closure,
         missed_by_blast_radius,
+        left_out,
         total_failed: failed.len(),
         unknown,
         by_depth,

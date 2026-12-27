@@ -27,6 +27,14 @@ impl AstIndex {
         tests
     }
 
+    /// The tests that a change of these symbols can make fail: those that reach them, and
+    /// those that read files by paths they put together.
+    pub fn tests_to_run<'a>(&self, symbols: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+        let mut tests = self.tests_reaching(symbols);
+        tests.extend(self.tests_that_read_the_tree());
+        tests
+    }
+
     /// Those of these symbols that no test leads to.
     pub fn untested<'a>(&self, symbols: &[&'a str]) -> Vec<&'a str> {
         let nodes = self.nodes.read().unwrap();
@@ -99,7 +107,7 @@ impl AstIndex {
 
     /// The symbols, tests mostly, in which a test's own code asks where the project is. They
     /// read files by paths that they put together, and any file can be one of those.
-    pub fn tests_that_read_the_tree(&self) -> BTreeSet<String> {
+    fn tests_that_read_the_tree(&self) -> BTreeSet<String> {
         let asks = WHERE_IT_IS
             .iter()
             .flat_map(|word| self.symbols_with_text(word));

@@ -105,6 +105,8 @@ fn what_each_depth_would_have_selected_is_shown() {
         "depth 1:    1 of 4 (25%), and   2.0 of 5 tests to run for a change",
         "depth 2:    2 of 4 (50%), and   3.0 of 5",
         "depth 3:    4 of 4 (100%), and   5.0 of 5",
+        "axiom affected:    4 of 4 (100%), and   5.0 of 5",
+        "axiom affected: every failing test would have run.",
     ] {
         assert!(said.contains(line), "{line} is not in: {said}");
     }
