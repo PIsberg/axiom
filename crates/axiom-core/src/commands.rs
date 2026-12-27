@@ -3,7 +3,7 @@
 use axiom_ast::AstIndex;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 
 /// How long a command can be. Windows takes 8,191 characters where a script starts it.
@@ -35,7 +35,7 @@ pub(crate) fn to_run(
     every: &BTreeSet<String>,
 ) -> (Vec<String>, Vec<String>) {
     let by_file = index.by_file(every);
-    let manifests = Manifests::of(root);
+    let manifests = Manifests::of(index, root);
     let mut by_hand = BTreeSet::new();
     let mut by_language: BTreeMap<&str, BTreeMap<(&str, &str), Build>> = BTreeMap::new();
     for (file, all) in &by_file {
@@ -108,25 +108,27 @@ fn language_of(file: &str) -> &str {
 
 /// What says how a directory is built, each file read once.
 struct Manifests<'a> {
+    index: &'a AstIndex,
     root: &'a Path,
-    read: RefCell<HashMap<PathBuf, Option<Rc<str>>>>,
+    read: RefCell<HashMap<String, Option<Rc<str>>>>,
 }
 
 impl<'a> Manifests<'a> {
-    fn of(root: &'a Path) -> Self {
+    fn of(index: &'a AstIndex, root: &'a Path) -> Self {
         Self {
+            index,
             root,
             read: RefCell::default(),
         }
     }
 
     fn text(&self, dir: &str, name: &str) -> Option<Rc<str>> {
-        let path = self.root.join(dir).join(name);
-        let mut known = self.read.borrow_mut();
-        let read = |path: &PathBuf| {
-            let bytes = std::fs::read(path).ok()?;
-            Some(Rc::from(String::from_utf8_lossy(&bytes)))
+        let path = match dir {
+            "" => name.to_string(),
+            dir => format!("{dir}/{name}"),
         };
+        let mut known = self.read.borrow_mut();
+        let read = |path: &String| self.index.manifest(path).map(Rc::from);
         known.entry(path).or_insert_with_key(read).clone()
     }
 

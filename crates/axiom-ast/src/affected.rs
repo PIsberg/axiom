@@ -155,6 +155,16 @@ impl AstIndex {
         std::fs::read_to_string(crate::sources::inside(&root, file)?).ok()
     }
 
+    /// What a manifest in the tree says, for whoever has to know how it is built. A link that
+    /// leads out of the tree is not followed, and what is no file is not read.
+    pub fn manifest(&self, path: &str) -> Option<String> {
+        let root = self.scan_root.read().unwrap().clone()?;
+        let file = crate::sources::inside(&root, path)?;
+        let is_file = std::fs::metadata(&file).ok()?.is_file();
+        let bytes = is_file.then(|| std::fs::read(&file))?.ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     /// The path below the scanned root of the file that a symbol is in, by its whole key.
     pub fn file_of_key(&self, key: &str) -> Option<String> {
         self.symbol_to_file.read().unwrap().get(key).cloned()

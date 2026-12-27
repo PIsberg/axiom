@@ -596,3 +596,33 @@ fn what_is_not_shown_is_counted() {
         serde_json::json!({ "commands": 45 })
     );
 }
+
+/// A repository can have a link to anywhere, and nothing that is not in the tree is read.
+#[cfg(unix)]
+#[test]
+fn a_manifest_that_is_a_link_out_of_the_tree_is_not_read() {
+    let outside = Repository::of(&[("pom.xml", "<modules><module>core</module></modules>")]);
+    let gate = Repository::of(&[
+        ("core/pom.xml", "x"),
+        (
+            "core/Gate.java",
+            "package a;\nclass Gate {\n    int open() { return 1; }\n}\n",
+        ),
+        (
+            "core/GateTest.java",
+            "package a;\nclass GateTest {\n    @Test void opens() { new Gate().open(); }\n}\n",
+        ),
+        (
+            "core/OtherTest.java",
+            "package a;\nclass OtherTest {\n    @Test void other() { }\n}\n",
+        ),
+    ]);
+    std::os::unix::fs::symlink(outside.0.join("pom.xml"), gate.0.join("pom.xml")).expect("link");
+    gate.commit();
+    gate.edit("core/Gate.java", "return 1", "return 2");
+    let tests = "test -Dsurefire.failIfNoSpecifiedTests=false";
+    assert_eq!(
+        gate.affected().commands,
+        [format!("mvn -f core {tests} -Dtest=GateTest")]
+    );
+}
