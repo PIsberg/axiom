@@ -33,11 +33,11 @@ snippet in that symbol's own language, and gets an answer in milliseconds.
 
 The blast radius walks the reverse dependency graph from a changed symbol to the
 tests that use it, so an agent runs those while it works instead of the whole
-suite. On a 35,452-symbol Java tree with 10,312 tests, a change to one symbol selects a
-median of **14 tests** and prunes a median of **99.9%** of the suite (seeded
-sample of 60 symbols), and the selection itself takes a median of 0.33 to 0.45 s
-(measured 2026-12-24). A class that most of the suite goes through selects most
-of it, 5,930 tests at the most here. The answers are specific to the
+suite. On a 38,920-symbol Java tree with 11,404 tests, a change to one symbol selects a
+median of **6 tests** and prunes a median of **99.9%** of the suite (seeded
+sample of 60 symbols, 8 of which no test reaches directly), and the selection itself
+takes a median of 0.24 s (measured 2026-12-27). A class that much of the suite uses
+selects more, 2,066 tests at the most here. The answers are specific to the
 symbol: the mean pairwise Jaccard overlap between two symbols' selections is
 0.01, so two different changes get two different test sets rather than one
 generic subset. The saving grows with the suite, which makes large, slow test
@@ -135,7 +135,7 @@ which 10,312 are tests.
 
 | Operation | Measured | Notes |
 |---|---|---|
-| `axiom scan` | 3.7 to 6.3 s | Produces a 214 MB index. Paid once: a running server follows later edits by itself. |
+| `axiom scan` | 3.7 to 6.3 s | Produced a 214 MB index then, and a 42 MB one on 2026-12-27. Paid once: a running server follows later edits by itself. |
 | A server's first answer | 2.6 to 5.1 s | Loads that index and rebuilds the trigram index. Once per session. |
 | `axiom_search_regex`, warm | 127 to 166 ms median | Range across three runs, over MCP. Nearly all of it looks for edited files, which every call does first. `git grep` over the same tree: 0.96 s median. |
 | `axiom_query_symbol`, warm | 165 to 203 ms median | The same, and it reads the symbol's file. |
@@ -147,19 +147,25 @@ which 10,312 are tests.
 484 are tests. `axiom scan` took 77 to 236 ms, and a warm call takes a median of
 8 to 10 ms.
 
-The blast-radius figures and the latencies of both trees come from
+The latencies above are from 2026-12-24. The blast-radius figures were taken again on
+2026-12-27, after the parsers had been rewritten, on newer commits of both trees: 3,398
+files and 11,404 tests in Tree A, 156 files and 640 tests in Tree B. They come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
 which asks a running server about each non-test symbol in turn. Its output on
 this repository, at depth 1:
 
 ```text
-suite             484 tests
-non-test symbols  790
-reach >= 1 test   428 of 790 asked
-tests selected    mean 37.5, median 7, max 235
-pruned            mean 92.3%, median 98.6%
-mean Jaccard      0.03
+suite             640 tests
+non-test symbols  1889
+reach >= 1 test   507 of 1889 asked
+tests selected    mean 6.1, median 3, max 115
+pruned            mean 99.0%, median 99.5%
+mean Jaccard      0.01
 ```
+
+On 2026-12-24 a symbol here selected 37.5 tests on average. Fewer are selected now because
+a call leads to the function it means and no longer to each one of that name. The population
+is another one as well: 263 constants and statics were not symbols then.
 
 Figures before 2026-09-11 quoted a 71-test suite for this tree, which was an
 artefact rather than a measurement: a Rust function was only recognised as a
@@ -167,8 +173,8 @@ test when its own name began with `test_`, so 210 of this repository's own
 tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
-The two trees together show how the value scales: a median of 98.6% pruned on a
-484-test suite, 99.9% on a 10,312-test one, and the wall-clock saving grows with
+The two trees together show how the value scales: a median of 99.5% pruned on a
+640-test suite, 99.9% on an 11,404-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -394,10 +400,11 @@ for the other.
 
 ## Running Tests
 
-The suite is 481 test functions across 81 integration test files. 43 of those
+The suite is 640 test functions across 97 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 478 of the 481: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
-`execve` race that has no Windows equivalent, so it compiles to nothing there.
+Windows runs 635 of the 640: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+`execve` race that has no Windows equivalent, so its three compile to nothing there, and
+two tests about files behind a symbolic link are for Unix alone.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is
 the same on every machine:
 

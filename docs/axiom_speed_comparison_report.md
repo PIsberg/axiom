@@ -10,6 +10,11 @@ busy. Two rows are older and say when they were taken. The figures of
 and from a server that did not look whether its answers still held; they are
 superseded, and the two sets are not comparable.
 
+The blast-radius selection was measured again on 2026-12-27, after the parsers had been
+rewritten, on newer commits of both trees. Its table names their size. The latencies and
+the figure are still those of 2026-12-24. The index of Tree A is smaller since: 42 MB on
+2026-12-27, where it was 214 MB.
+
 **What was measured against.**
 
 * **Tree A**, `async-test-lib`: 3,314 source files, 35,452 indexed symbols, of
@@ -48,15 +53,19 @@ Tree A unless noted.
 | `axiom swarm --agents 10 --ops 50` | 9.5 ms for 1,000 operations | Taken 2026-08-25; 24 to 39 ms on the busy machine of 2026-12-24. Zero merge conflicts, replicas converged. |
 
 Blast-radius selection across many symbols, from
-`.github/scripts/blast_radius_stats.py` at depth 1:
+`.github/scripts/blast_radius_stats.py` at depth 1, on 2026-12-27:
 
-| | Tree A (sample of 60) | Tree B (all 790) |
+| | Tree A (sample of 60) | Tree B (all 1,889) |
 |---|---|---|
-| Suite | 10,312 tests | 484 tests |
-| Reach at least one test | 55 of 60 asked | 428 of 790 |
-| Tests selected | mean 309.6, median 14, max 5,930 | mean 37.5, median 7, max 235 |
-| Pruned | mean 97.0%, median 99.9% | mean 92.3%, median 98.6% |
-| Mean pairwise Jaccard | 0.01 | 0.03 |
+| Source files | 3,398 | 156 |
+| Suite | 11,404 tests | 640 tests |
+| Reach at least one test | 52 of 60 asked | 507 of 1,889 |
+| Tests selected | mean 147.3, median 6, max 2,066 | mean 6.1, median 3, max 115 |
+| Pruned | mean 98.7%, median 99.9% | mean 99.0%, median 99.5% |
+| Mean pairwise Jaccard | 0.01 | 0.01 |
+
+On 2026-12-24 the means were 309.6 of 10,312 and 37.5 of 484. A call was then followed to
+each function of that name.
 
 The sample is seeded (`--seed 1`) so it repeats. The population of Tree B is
 pinned by `crates/axiom-cli/tests/docs_quote_the_real_numbers.rs`.
@@ -80,15 +89,14 @@ repeat: the one that comes with Git for Windows would have made this 25 times.
 
 **Test selection is where the saving is, and its size depends on your suite.**
 The fraction of a second it takes to compute a blast radius is beside the point.
-The point is running 14 tests instead of 10,312 while a change is being made. The
+The point is running 6 tests instead of 11,404 while a change is being made. The
 whole suite still has to run once at the end, since the selection misses tests:
 `cache-validate` in [verdict_cache_audit.md](verdict_cache_audit.md) counts them.
 How much wall-clock that saves depends entirely on how long those tests take, so no multiplier is offered here, and none should be
 quoted from this repository. Measure your own.
 
-Read the mean beside the median. A class that most of the suite goes through
-selects most of the suite, 5,930 tests at the most here, and that is the right
-answer for it. **The value of selection scales with the suite it is applied to**,
+Read the mean beside the median. A class that much of the suite uses selects many
+tests, 2,066 at the most here, and that is the right answer for it. **The value of selection scales with the suite it is applied to**,
 and with how the code is divided.
 
 **The Jaccard number is the one that says selection is real.** A selector that
@@ -96,8 +104,8 @@ returned the same tests for every symbol would report the same pruning
 percentage and predict nothing. At 0.01 on Tree A, two symbols' answers are
 almost disjoint.
 
-**Symbols that reach no test are not a defect and not a pass.** 362 of Tree B's
-790 reach nothing at depth 1. For a private helper nothing exercises directly
+**Symbols that reach no test are not a defect and not a pass.** 1,382 of Tree B's
+1,889 reach nothing at depth 1. For a private helper nothing exercises directly
 that is the honest answer. It is not a statement that changing it is safe.
 
 **Zero-clone setup is not free, it is prepaid.** Querying a running server does
@@ -185,5 +193,5 @@ The honest summary is narrower than a table of multipliers and more useful. On a
 codebase of this size axiom answers a question about the code as it is now in a
 fraction of a second once it is warm, takes three to five seconds to get there,
 runs a snippet in a few hundred milliseconds in eight languages and refuses in the
-rest, and earns its place by cutting a 10,312-test suite to 14 tests for the median
-change.
+rest, and earns its place by cutting an 11,404-test suite to 6 tests for the median
+symbol that a test reaches.

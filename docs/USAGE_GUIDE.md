@@ -233,13 +233,13 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 `com.example.GateTest::opens when it is deep`, and a ScalaTest or Kotest spec is one
 test, its class.
 
-Measured on this repository on 2026-12-24 with
-`.github/scripts/blast_radius_stats.py`, 790 non-test symbols against 484 tests at
-depth 1: 428 symbols reach at least one test, and those select a mean of 37.5 and
-a median of 7, pruning a mean of 92.3% and a median of 98.6%. Mean pairwise
-Jaccard overlap between two symbols' answers is 0.03. The 362 symbols that reach
-no test are the honest answer for a helper nothing exercises directly, not a
-claim that changing one is safe.
+Measured on this repository on 2026-12-27 with
+`.github/scripts/blast_radius_stats.py`, 1889 non-test symbols against 640 tests at
+depth 1: 507 symbols reach at least one test, and those select a mean of 6.1 and
+a median of 3, pruning a mean of 99.0% and a median of 99.5%. Mean pairwise
+Jaccard overlap between two symbols' answers is 0.01. The 1,382 symbols that reach
+no test are the honest answer for what nothing exercises directly, not a claim that
+changing one is safe.
 
 Figures taken before 2026-09-11 quoted a suite of 94 for this tree and a
 population of around 700. Both were artefacts of the same defect: a Rust
