@@ -1,7 +1,7 @@
 # axiom-core
 
-The MCP server. `src/mcp.rs` (2,408 lines) declares and dispatches every surface the agent sees:
-8 tools, 3 prompts, 3 resources. The CLI is not a separate code path; every subcommand constructs
+The MCP server. `src/mcp.rs` (2,441 lines) declares and dispatches every surface the agent sees:
+9 tools, 3 prompts, 3 resources. The CLI is not a separate code path; every subcommand constructs
 an `AxiomMcpServer` and calls these same functions, so a bug reproduced through
 `axiom blast-radius` is the bug an agent sees through `axiom_get_blast_radius`.
 
@@ -45,8 +45,10 @@ above it.
 The server records the discovered directory in `axiom_dir` and derives the ledger, the op log and
 the mutation index from it, through `ledger_path`, `op_log_path` and `index_path`. Before that,
 reads walked up to find the index while every write used `<cwd>/.axiom`, so an agent working from
-a subdirectory wrote where the next read would not look. `axiom verify` walks up the same way,
-through `find_axiom_dir`.
+a subdirectory wrote where the next read would not look. `axiom verify`, `git-hook` and `export-slsa`
+read only the ledger, through `attestation_ledger_path`: that of the nearest `.axiom` with a ledger or an
+index in it. `git-hook` read the one beside the nearest index, and passed over a damaged ledger in a
+workspace that was never scanned (#141).
 
 `axiom scan` and `axiom watch` are the exception on purpose: they anchor to the local
 `.axiom/index.json` and nothing above it, because a scan states what one tree contains and must
@@ -56,7 +58,9 @@ not fold an ancestor index into it. `tests/server_writes_where_it_reads.rs` and
 ## A damaged file is refused, not read as an empty one
 
 `read_log` is the one reader for the ledger and the op log: missing or blank is empty, content that
-yields no record is an error. `with_index` still builds a server over a damaged index or op log,
+yields no record is an error. It judges one reading and never "is it there" and "what is in it" apart: the first
+record of another agent arrived between the two, and in 6 of 400 runs of six agents one was refused with the advice to
+move the log aside (2026-12-27). `with_index` still builds a server over a damaged index or op log,
 because `axiom scan` builds one, and `catch_up` makes every tool, resource and prompt answer
 with the file's name until it is repaired. `append_record` closes off a torn last line before writing,
 or the next record becomes the end of it. Patch memory is advisory: a damaged `fix_cache.json` does
@@ -90,6 +94,66 @@ A new surface that reads the graph goes through `catch_up`; in the CLI that is `
 A test that puts symbols in memory, or saves a mutation, needs a workspace of its own, as in
 `tests/mcp_test.rs`. `with_index(None)` is the `.axiom` of the crate's directory, and a server reads what
 another test saves there.
+
+## What a diff can break is asked in `affected.rs`, and it may not leave a test out by mistake
+
+`Affected::since` is `axiom_affected_tests` and `axiom affected`. A test it does not name is not run, so
+each thing it cannot follow is a reason to run everything, and the answer says which. When a new case
+comes up, the default is a reason, never silence.
+
+- **Every changed line counts.** `AstIndex::file_change` gives each to a symbol, to an import or to the
+  file. A line that ended up with nobody would be a change without a test.
+- **"No test" is an answer only where that is certain.** A changed symbol from which nothing leads to a test is a
+  reason to run everything, unless `untested` says that nothing out of sight can run it, or the recording was asked
+  about it. A view of Django and a program that a test starts used to come back with no tests and no reason.
+  `provided` reads `META-INF/services` for the index, since a scan reads only source.
+- **What is gone is followed where it was.** `AstIndex::as_it_was` scans the tree with the old texts of the
+  changed files in place of the new ones. It was a checkout in a temporary directory, which took 43 of
+  the 52 s that a commit of 34 files needed on a tree of 3,300; now that commit takes 21 s.
+- **`commands.rs` writes for a shell.** An agent runs its output, and a repository names its files. Nothing
+  goes into a command that `can_be_said` did not pass; the rest goes to `by_hand`. It lists what a name may have in
+  it. The list of what it may not have lacked three characters that PowerShell takes for a double quote, and there are
+  letters that a code page of Windows makes a quote or a `!` of (`is_letter`). A new runner goes
+  through it too, and gets a case in `a_class_name_or_an_option_is_no_part_of_a_command_either`. An option with a dot
+  or a comma in it stands in double quotes: PowerShell made two arguments of `-Dsurefire.failIf...` and refused
+  `-Dtest=ATest,BTest`. In quotes both arrive whole in bash, cmd, PowerShell 5.1 and 7 (2026-12-27).
+- **A test is run by the build it is a part of.** Of the 515 `pom.xml` files of async-test-lib three are
+  modules of the root. Maven that is started there with `-Dtest=` and a class of one of the others finds no
+  test and exits 0, which is a green run of nothing. `Manifests::build_of` goes up only as far as a manifest
+  names the one below it, the same for a Cargo workspace and what it leaves out.
+- **Half of a build is all of it.** Past 50 tests and half of what a build has the command is the plain one.
+  Eight Maven commands of 6,000 characters each ran 98.5% of a suite.
+- **A class can be in several files.** `by_file` has them all. The graph keeps one file for a key, and
+  a `com.example.ClientTest` of each of ten builds was run in one of them.
+- **What an answer leaves away it counts**, in `shown_in_part`: 40 of 325 commands look like all there are.
+
+### A recording may leave a test out for a changed body and for nothing else
+
+`recording.rs` reads what `axiom record` kept. Java edges go by the name of the class, so on async-test-lib the
+median symbol of the main module leads to 98.5% of the tests. Each rule here is one way in which a test was, or would
+have been, left out that should run:
+
+- **Two answers are intersected, and each is about its own past.** The graph speaks of the diff that was asked
+  for, the recording of all that changed since its own commit. A test is left out when one of them is enough.
+- **Only `FileChange::bodies` is asked of it.** The head of the method is the same, no import changed for it,
+  and it is a method: another member of an enum constant's body can be called by code that ran.
+- **A test it did not see is in question whatever changed**: a tag that was left out, a JVM that was killed, a class
+  that failed. So is each test of a JVM that wrote nothing, and what nobody owns belongs to all.
+- **What it did see counts against the graph too.** A test that ran or read what changed is added, reflection
+  and tests that read the sources by a path included.
+- **The test's own lines say that it ran**, not its class: one method of a class can be left out by a tag.
+
+- **One that is in git is not gone by**, and neither is one behind a link (`is_not_ours`): whoever sends a change
+  could send a recording that says no test runs it. That goes for any name that opens it. `.axıom` is `.axiom` to a
+  disk that does not go by case, which `folded` in `git.rs` knows for the gate as well, and `AXIOM~1` is on Windows,
+  which only the disk knows. Before that rule it was refused by luck, since the file had
+  itself changed since the commit that it names.
+
+A rule that asked which tests mention `ClassReader` was tried for the tests that read class files. One import
+line stands for its file, and it selected 10,733 of 10,896 tests, so the recorder looks at what is opened.
+
+`git.rs` is the one place that starts git, here and in the gate: without the `GIT_DIR` that a hook has.
+`tests/affected_tests_of_a_diff.rs` works in real repositories.
 
 ## Seeding is asked for, not automatic
 

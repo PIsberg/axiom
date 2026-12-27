@@ -16,7 +16,7 @@ answer rather than about coverage.
 
 ```bash
 cargo build --release --bin axiom     # Windows needs the MSVC env loaded first, see below
-cargo test --release --all-targets    # 481 tests over 87 binaries; 478 run on Windows, see README
+cargo test --release --all-targets    # 640 tests over 103 binaries; 635 run on Windows, see README
 cargo test --test e2e_test            # one test file
 cargo test test_e2e_same_package      # one test by name substring
 ```
@@ -83,11 +83,12 @@ axiom-core  ──► cli            the MCP server: tool schemas and dispatch
 axiom-cli                      clap subcommands, all of which drive AxiomMcpServer
 ```
 
-Source is 19,653 lines over 27 files as of 2026-12-24. Four files hold most of it:
-`axiom-ast/src/lib.rs` (5,388), `axiom-core/src/mcp.rs` (2,408), `axiom-cli/src/main.rs` (2,110),
-`axiom-vmm/src/native.rs` (2,051).
-The smaller ones are each one subject: in axiom-ast `strip.rs`, `sources.rs`, `drift.rs`, `edit.rs` and
-`trigram.rs`, in axiom-core `resolve.rs`, `fresh.rs` and `source_write.rs`, in axiom-cli `serve.rs`.
+Source is 35,331 lines over 49 files as of 2026-12-27. The largest are `axiom-ast/src/lib.rs` (3,759),
+`axiom-core/src/mcp.rs` (2,441), `axiom-ast/src/rust.rs` (2,283), `axiom-vmm/src/native.rs` (2,073) and
+`axiom-cli/src/main.rs` (1,944). Every other file has one subject. In axiom-ast there is one for each family of
+languages (`rust.rs`, `go.rs`, `script.rs`, `python.rs`, `jvm.rs`, `c_family.rs`), `affected.rs` and `change.rs` for
+what a diff reaches, and `loads.rs` for what runs without a call. In axiom-core `affected.rs`, `commands.rs` and
+`recording.rs` make the answer of `axiom affected`.
 
 The CLI is not a separate code path. Every subcommand constructs an `AxiomMcpServer` and calls the
 same crates the MCP tools use, so a bug reproduced through `axiom blast-radius` is the same bug an
@@ -95,7 +96,7 @@ agent sees through `axiom_get_blast_radius`.
 
 **The agent-visible surface**, all declared and dispatched in `axiom-core/src/mcp.rs`:
 
-- 8 tools: `axiom_query_symbol`, `axiom_get_blast_radius`, `axiom_eval_patch`,
+- 9 tools: `axiom_query_symbol`, `axiom_get_blast_radius`, `axiom_affected_tests`, `axiom_eval_patch`,
   `axiom_apply_mutation`, `axiom_attest_commit`, `axiom_record_verification`,
   `axiom_search_regex`, `axiom_run_tests`.
 - 3 prompts: `axiom_review_patch`, `axiom_targeted_refactor`, `axiom_attest_task`.
@@ -149,7 +150,7 @@ that touches one.
    which is what makes the index committable and a Merkle root comparable across machines.
    → `axiom-ast/CLAUDE.md`
 
-8. **The parsers are line-based heuristics and fail in known ways.** Comments and string literals
+8. **The parsers are heuristics and fail in known ways.** Comments and string literals
    are stripped before a declaration is decided; the stripper must never move a line. Adding a
    language or loosening a match re-admits a documented failure. → `axiom-ast/CLAUDE.md`
 

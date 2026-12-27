@@ -22,16 +22,31 @@ thread_local! {
     static PARSING_FILE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+mod affected;
+mod c_family;
+mod change;
 mod drift;
 mod edit;
+mod extents;
+mod go;
+mod jvm;
+mod jvm_uses;
+mod loads;
+mod locals;
+mod python;
+mod rust;
 /// Ingesting a precise SCIP index in place of the heuristic parsers.
 pub mod scip_ingest;
+mod script;
 mod sources;
 mod strip;
+mod tokens;
 mod trigram;
 
+pub use affected::Untested;
+pub use change::FileChange;
 pub use drift::Drift;
-use drift::{Source, Sources, Stamp, digest, portable_root, real_path, root_in, stamp};
+use drift::{PARSERS, Source, Sources, Stamp, digest, portable_root, real_path, root_in, stamp};
 pub use edit::Edited;
 use sources::{Listing, SourceFile, files_named, inside, source_files};
 pub use trigram::ZoektIndex;
@@ -318,19 +333,15 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 const INDEX_FORMAT_VERSION: u32 = 2;
 
 /// What `.axiom/index.json` holds. The nodes alone are not enough: blast radius
-/// resolves accessor calls through `method_return_types` and `file_call_names`,
-/// so an index that persists only nodes silently loses that resolution the
-/// moment it crosses a process boundary.
+/// goes through the type hierarchy and the injection tables, so an index that
+/// persists only nodes silently loses those the moment it crosses a process
+/// boundary.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct PersistedIndex {
     #[serde(default)]
     format_version: u32,
     #[serde(serialize_with = "write_in_key_order")]
     nodes: HashMap<String, AstNode>,
-    #[serde(default, serialize_with = "write_in_key_order")]
-    method_return_types: HashMap<String, String>,
-    #[serde(default, serialize_with = "write_in_key_order")]
-    file_call_names: HashMap<String, Vec<String>>,
     #[serde(default, serialize_with = "write_in_key_order")]
     file_to_symbols: HashMap<String, Vec<String>>,
     #[serde(default, serialize_with = "write_in_key_order")]
@@ -387,12 +398,16 @@ pub struct AstIndex {
     cas_cache: RwLock<HashMap<String, String>>,
     /// Zoekt-style in-memory file text & trigram index
     zoekt_index: RwLock<ZoektIndex>,
-    /// Accessor method return-type map: method_name -> declared return type
-    method_return_types: RwLock<HashMap<String, String>>,
-    /// Method names invoked in each file, taken from comment- and string-stripped
-    /// source. Persisted in place of the raw text: only membership is ever tested,
-    /// and the vocabulary is a small fraction of the source it is derived from.
-    file_call_names: RwLock<HashMap<String, Vec<String>>>,
+    /// What the methods and fields of a type give to who calls or reads them, by the
+    /// short name of the type. Nobody writes down what a call returns, so
+    /// `resolve_reference_edges` looks it up here. Scan-scoped, like `extents`.
+    gives: RwLock<HashMap<String, Vec<jvm_uses::Given>>>,
+    /// What each Python file says about its tests. Only while a scan runs.
+    modules: RwLock<HashMap<String, python::Module>>,
+    /// The same for each Go file.
+    go_files: RwLock<HashMap<String, go::File>>,
+    /// And for each Rust file.
+    rust_files: RwLock<HashMap<String, rust::File>>,
     /// File path to indexed symbols mapping
     file_to_symbols: RwLock<HashMap<String, Vec<String>>>,
     /// Type inheritance hierarchy (child type -> parent types / interfaces)
@@ -458,6 +473,9 @@ pub struct AstIndex {
     /// because a file that references a symbol defined in a file scanned later
     /// cannot be resolved when it is read.
     pending_refs: RwLock<HashMap<String, Vec<(usize, String)>>>,
+    /// Whose code the lines of a file are, where its parser can say. Scan-scoped
+    /// like the two above.
+    extents: RwLock<HashMap<String, Vec<extents::Extent>>>,
     /// The files this was made from, as they were. See `drift`.
     sources: RwLock<Sources<PathBuf>>,
     /// Symbols whose content was recorded without their file being written. A
@@ -465,6 +483,10 @@ pub struct AstIndex {
     recorded: RwLock<HashSet<String>>,
     /// The index file as this last read or wrote it.
     saved_as: RwLock<Stamp>,
+    /// What runs without a call, once somebody asked. Until the next scan.
+    loads: RwLock<Option<Arc<loads::Loads>>>,
+    /// Services with the types that provide them, which no source says.
+    services: RwLock<Vec<(String, String)>>,
 }
 
 impl Default for AstIndex {
@@ -480,8 +502,10 @@ impl AstIndex {
             reverse_deps: RwLock::new(HashMap::new()),
             cas_cache: RwLock::new(HashMap::new()),
             zoekt_index: RwLock::new(ZoektIndex::new()),
-            method_return_types: RwLock::new(HashMap::new()),
-            file_call_names: RwLock::new(HashMap::new()),
+            gives: RwLock::new(HashMap::new()),
+            modules: RwLock::new(HashMap::new()),
+            go_files: RwLock::new(HashMap::new()),
+            rust_files: RwLock::new(HashMap::new()),
             file_to_symbols: RwLock::new(HashMap::new()),
             type_hierarchy: RwLock::new(HashMap::new()),
             interface_implementors: RwLock::new(HashMap::new()),
@@ -494,9 +518,12 @@ impl AstIndex {
             symbol_to_file: RwLock::new(HashMap::new()),
             symbol_lines: RwLock::new(HashMap::new()),
             pending_refs: RwLock::new(HashMap::new()),
+            extents: RwLock::new(HashMap::new()),
             sources: RwLock::new(Some(Default::default())),
             recorded: RwLock::new(HashSet::new()),
             saved_as: RwLock::new(None),
+            loads: RwLock::new(None),
+            services: RwLock::new(Vec::new()),
         }
     }
 
@@ -797,10 +824,11 @@ impl AstIndex {
         deps: Vec<String>,
         declared_on: Option<(usize, usize)>,
     ) -> AstNode {
-        if let Some((line, _)) = declared_on {
+        let is_kept = Self::fits(symbol);
+        if let Some((line, _)) = declared_on.filter(|_| is_kept) {
             let mut lines = self.symbol_lines.write().unwrap();
             let seen = lines.entry(symbol.to_string()).or_default();
-            if !seen.contains(&line) {
+            if seen.last() != Some(&line) {
                 seen.push(line);
             }
         }
@@ -822,8 +850,12 @@ impl AstIndex {
             // which the response already carries as `symbol_path`, so the one
             // thing a caller wanted was the one thing that was thrown away.
             signature: Some(normalized.to_string()),
-            dependencies: deps.clone(),
+            dependencies: deps,
         };
+
+        if !is_kept {
+            return node;
+        }
 
         // A file is parsed into an index of its own, so what is already here is
         // another declaration in it: an overload, or the other half of a `cfg`.
@@ -834,7 +866,7 @@ impl AstIndex {
         if !parsing {
             let mut rev = self.reverse_deps.write().unwrap();
             let symbol: Arc<str> = symbol.into();
-            for dep in &deps {
+            for dep in &node.dependencies {
                 rev.entry(dep.clone()).or_default().push(symbol.clone());
             }
         }
@@ -851,18 +883,29 @@ impl AstIndex {
         // Attribution happens here rather than in each parser, so a language
         // added later cannot forget to do it.
         if let Some(file) = PARSING_FILE.with(|f| f.borrow().clone()).as_ref() {
-            let mut owned = self.file_to_symbols.write().unwrap();
-            let entry = owned.entry(file.clone()).or_default();
-            if !entry.iter().any(|s| s == symbol) {
-                entry.push(symbol.to_string());
+            // The two maps say the same. This one is asked, because looking through the
+            // list for each symbol of a file with 60,000 took half a minute.
+            let mut owner = self.symbol_to_file.write().unwrap();
+            let before = owner.insert(symbol.to_string(), file.clone());
+            if before.as_ref() != Some(file) {
+                let mut owned = self.file_to_symbols.write().unwrap();
+                owned
+                    .entry(file.clone())
+                    .or_default()
+                    .push(symbol.to_string());
             }
-            self.symbol_to_file
-                .write()
-                .unwrap()
-                .insert(symbol.to_string(), file.clone());
         }
 
         node
+    }
+
+    /// Whether a key that a parser made is not longer than one can be.
+    pub(crate) fn fits(key: &str) -> bool {
+        PARSING_FILE.with(|file| {
+            let file = file.borrow();
+            file.as_ref()
+                .is_none_or(|file| key.len() <= file.len() + Self::LONGEST_KEY)
+        })
     }
 
     /// Compute real BLAKE3 Merkle root over all indexed AST node hashes in the CAS
@@ -906,11 +949,7 @@ impl AstIndex {
             return Some(node.clone());
         }
 
-        let mut matches: Vec<&String> = nodes
-            .keys()
-            .filter(|k| Self::is_suffix_match(k, symbol_path))
-            .collect();
-
+        let mut matches = Self::keys_named(&nodes, symbol_path);
         if matches.len() == 1 {
             return nodes.get(matches.pop().unwrap()).cloned();
         }
@@ -936,9 +975,8 @@ impl AstIndex {
             return Vec::new();
         }
         let nodes = self.nodes.read().unwrap();
-        let mut out: Vec<String> = nodes
-            .keys()
-            .filter(|k| Self::is_suffix_match(k, symbol_path))
+        let mut out: Vec<String> = Self::keys_named(&nodes, symbol_path)
+            .into_iter()
             .cloned()
             .collect();
         out.sort();
@@ -1181,11 +1219,26 @@ impl AstIndex {
 
         let clean = Self::strip_comments_and_strings(content, ext);
         let structure: Vec<&str> = clean.lines().collect();
-        let mut end = Self::source_span(&structure, start, ext == "py").ok_or_else(|| {
-            format!(
-                "cannot tell where {canonical} ends in {file}: its brackets do not close the way a declaration's do"
-            )
-        })?;
+        // The parser may have said. Otherwise it is read off the brackets, except in
+        // Java and the like, whose parser says nothing only when it cannot tell.
+        let read = now.extents.read().unwrap();
+        let read = read.get(&file).into_iter().flatten().find(|extent| {
+            let is_it = |key: &str| {
+                key == canonical
+                    || Self::member_as_parsed(&canonical).is_some_and(|m| key.ends_with(&m))
+            };
+            extent.first == start
+                && matches!(&extent.owner, extents::Owner::Symbol { key, .. } if is_it(key))
+        });
+        let is_said = Self::JVM.contains(&ext);
+        let mut end = read
+            .map(|extent| extent.last + 1)
+            .or_else(|| Self::source_span(&structure, start, ext == "py").filter(|_| !is_said))
+            .ok_or_else(|| {
+                format!(
+                    "cannot tell where {canonical} ends in {file}: its brackets do not close the way a declaration's do"
+                )
+            })?;
         let raw: Vec<&str> = content.lines().collect();
         while end > start + 1 && raw.get(end - 1).is_some_and(|l| l.trim().is_empty()) {
             end -= 1;
@@ -1430,6 +1483,23 @@ impl AstIndex {
                 continue;
             }
             if trimmed.ends_with(';') {
+                // Unless these are the types of an old-style C function's
+                // parameters, which stand between its header and its brace.
+                let brace = (i + 1..structure.len()).find(|&next| {
+                    let line = structure[next].trim();
+                    !line.is_empty()
+                        && !(line.ends_with(';') && indent_of(structure[next]) > decl_indent)
+                });
+                let goes_on = i > start
+                    && !assigned
+                    && indent_of(line) > decl_indent
+                    && brace.is_some_and(|next| {
+                        structure[next].trim_start().starts_with('{')
+                            && indent_of(structure[next]) == decl_indent
+                    });
+                if goes_on {
+                    continue;
+                }
                 return Some(i + 1);
             }
             if assigned {
@@ -1482,12 +1552,10 @@ impl AstIndex {
         hasher.finalize().to_hex().to_string()
     }
 
+    /// Directories that nobody has source of their own in. `sources.rs` has those that
+    /// can be either.
     pub const SKIP_DIRS: &[&str] = &[
-        "target",
         "node_modules",
-        "build",
-        "dist",
-        "vendor",
         "venv",
         ".venv",
         "__pycache__",
@@ -1508,28 +1576,33 @@ impl AstIndex {
     /// the invariant it is named after was false. A guard that mirrors the list it
     /// guards is not a guard.
     const PARSERS: &[(&[&str], LineParser)] = &[
-        (&["java", "kt", "scala"], Self::parse_java_content),
+        (Self::JVM, Self::parse_jvm_content),
         (&["rs"], Self::parse_rust_content),
         (&["py"], Self::parse_python_content),
-        (
-            &["ts", "js", "tsx", "jsx", "mjs", "cjs"],
-            Self::parse_ts_js_content,
-        ),
+        (Self::SCRIPT, Self::parse_ts_js_content),
         (&["go"], Self::parse_go_content),
-        (
-            &["c", "cpp", "cc", "cxx", "h", "hpp"],
-            Self::parse_c_cpp_content,
-        ),
+        (Self::C_FAMILY, Self::parse_c_cpp_content),
     ];
+
+    const C_FAMILY: &[&str] = &["c", "cpp", "cc", "cxx", "h", "hpp"];
+
+    const SCRIPT: &[&str] = &["ts", "js", "tsx", "jsx", "mjs", "cjs"];
+
+    /// The languages whose symbols are keyed by package. All others are keyed by
+    /// the file they are in.
+    const JVM: &[&str] = &["java", "kt", "scala"];
 
     /// Every file extension `parse_by_language` will actually parse.
     ///
     /// Narrower than `SOURCE_EXTS` on purpose: `json` and `toml` are walked for
     /// the environment fingerprint and have no parser.
     pub fn indexed_extensions() -> impl Iterator<Item = &'static str> {
-        Self::PARSERS
-            .iter()
-            .flat_map(|(exts, _)| exts.iter().copied())
+        Self::extensions_by_parser().flatten().copied()
+    }
+
+    /// The same, grouped by the parser that reads them.
+    pub fn extensions_by_parser() -> impl Iterator<Item = &'static [&'static str]> {
+        Self::PARSERS.iter().map(|(exts, _)| *exts)
     }
 
     pub const SOURCE_EXTS: &[&str] = &[
@@ -1537,10 +1610,52 @@ impl AstIndex {
         "cpp", "cc", "cxx", "h", "hpp", "json", "toml",
     ];
 
-    /// Predictive Blast-Radius Calculation with Accessor Return-Type Resolution
     /// How far the traversal looks beyond what it reports, so a caller can see
     /// which tests widening the depth would add.
     const SURVEY_DEPTH: usize = 3;
+
+    /// A way through the graph that goes one further.
+    fn and_then(path: &[String], next: &str) -> Vec<String> {
+        let mut path = path.to_vec();
+        path.push(next.to_string());
+        path
+    }
+
+    /// What is one step further away from a change than `name`: whoever names it, what
+    /// implements it, and what it is injected into.
+    ///
+    /// The graph is keyed by the name a caller writes and its values are full symbol paths,
+    /// so the next step is looked up under both. Looking up only the path found nothing
+    /// after the first one: `reverse_deps` has an entry for `write_atomically`, never for
+    /// `crates/axiom-ast/src/lib.rs::write_atomically`.
+    fn one_further(
+        &self,
+        name: &str,
+        nodes: &HashMap<String, AstNode>,
+        rev: &HashMap<String, Vec<Arc<str>>>,
+    ) -> Vec<Arc<str>> {
+        let mut further = Vec::new();
+        // Nobody calls a test by its title, and whoever calls something of the same name
+        // does not call the test.
+        if nodes.get(name).is_some_and(Self::is_titled) {
+            return further;
+        }
+        for key in Self::names_of(name) {
+            further.extend(self.users_of(key, rev));
+        }
+        further
+    }
+
+    /// Whoever uses this one name.
+    fn users_of(&self, key: &str, rev: &HashMap<String, Vec<Arc<str>>>) -> Vec<Arc<str>> {
+        let mut users: Vec<Arc<str>> = rev.get(key).into_iter().flatten().cloned().collect();
+        users.extend(self.get_implementors(key).into_iter().map(Arc::from));
+        users.extend(self.get_di_consumers(key).into_iter().map(Arc::from));
+        for parent in self.get_supertypes(key) {
+            users.extend(self.get_di_consumers(&parent).into_iter().map(Arc::from));
+        }
+        users
+    }
 
     pub fn compute_blast_radius(
         &self,
@@ -1553,29 +1668,46 @@ impl AstIndex {
 
         let rev = self.reverse_deps.read().unwrap();
         let nodes = self.nodes.read().unwrap();
-        let mrt = self.method_return_types.read().unwrap();
-        let file_calls = self.file_call_names.read().unwrap();
 
-        let mut visited = HashSet::new();
+        // What there is to go on from when a name is met for the first time, given how it
+        // was got to: itself, and what is no further away because it has all that this has.
+        // Those have to be found here. By the time this one is gone on from, something else
+        // at its depth may have led to them, one step further away.
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut meet = |name: &str, depth: usize, path: &dyn Fn() -> Vec<String>| {
+            let mut met: Vec<(String, usize, Vec<String>)> = Vec::new();
+            if visited.insert(name.to_string()) {
+                met.push((name.to_string(), depth, path()));
+            }
+            let mut at = 0;
+            while let Some((name, _, path)) = met.get(at) {
+                let callers = rev.get(&format!("{name}::")).into_iter().flatten();
+                let path = path.clone();
+                for caller in callers {
+                    if visited.insert(caller.to_string()) {
+                        let path = Self::and_then(&path, caller);
+                        met.push((caller.to_string(), depth, path));
+                    }
+                }
+                at += 1;
+            }
+            met
+        };
         let mut queue: VecDeque<(String, usize, Vec<String>)> = VecDeque::new();
         let mut impacted_tests: Vec<String> = Vec::new();
         let mut causal_paths: HashMap<String, Vec<String>> = HashMap::new();
 
-        // Seed queue with canonical symbol, unqualified name, and class prefix
-        queue.push_back((canonical_symbol.clone(), 0, vec![canonical_symbol.clone()]));
-        visited.insert(canonical_symbol.clone());
-
-        if simple_name != canonical_symbol {
-            queue.push_back((simple_name.to_string(), 0, vec![canonical_symbol.clone()]));
-            visited.insert(simple_name.to_string());
+        // Seed queue with what the symbol can be called, and class prefix
+        for name in Self::names_of(&canonical_symbol) {
+            queue.extend(meet(name, 0, &|| vec![canonical_symbol.clone()]));
         }
 
         let class_symbol = canonical_symbol
             .split("::")
             .next()
             .unwrap_or(&canonical_symbol);
-        if class_symbol != canonical_symbol && visited.insert(class_symbol.to_string()) {
-            queue.push_back((class_symbol.to_string(), 0, vec![canonical_symbol.clone()]));
+        if class_symbol != canonical_symbol {
+            queue.extend(meet(class_symbol, 0, &|| vec![canonical_symbol.clone()]));
         }
 
         let mut tests_by_depth: HashMap<usize, Vec<String>> = HashMap::new();
@@ -1615,94 +1747,8 @@ impl AstIndex {
             }
 
             if depth < survey_depth {
-                // The graph is keyed by the name a caller writes, and its
-                // values are full symbol paths, so the next hop has to be
-                // looked up under both. Looking up only the path found nothing
-                // after the first step: `reverse_deps` has an entry for
-                // `write_atomically`, never for
-                // `crates/axiom-ast/src/lib.rs::write_atomically`. Every
-                // transitive layer was silently empty for any language whose
-                // symbols are keyed by file.
-                let simple = Self::simple_name_of(&curr);
-                let keys: [&str; 2] = [curr.as_str(), simple];
-                for key in keys.iter().take(if simple == curr { 1 } else { 2 }) {
-                    if let Some(callers) = rev.get(*key) {
-                        for caller in callers {
-                            if !visited.contains(&**caller) {
-                                let caller = caller.to_string();
-                                visited.insert(caller.clone());
-                                let mut next_path = path.clone();
-                                next_path.push(caller.clone());
-                                queue.push_back((caller, depth + 1, next_path));
-                            }
-                        }
-                    }
-
-                    // OOP Interface & Class Hierarchy Propagation:
-                    // If key is an interface or base class, traverse all derived subclasses/implementors
-                    for impl_cls in self.get_implementors(key) {
-                        if visited.insert(impl_cls.clone()) {
-                            let mut next_path = path.clone();
-                            next_path.push(impl_cls.clone());
-                            queue.push_back((impl_cls, depth + 1, next_path));
-                        }
-                    }
-
-                    // Synthetic Dependency Graph Ingestion (DI & Reflection):
-                    // 1. If key is an injected service or interface, traverse all consuming components
-                    for di_consumer in self.get_di_consumers(key) {
-                        if visited.insert(di_consumer.clone()) {
-                            let mut next_path = path.clone();
-                            next_path.push(di_consumer.clone());
-                            queue.push_back((di_consumer, depth + 1, next_path));
-                        }
-                    }
-                    // 2. If key implements interfaces/superclasses, traverse consumers of those interfaces
-                    for parent in self.get_supertypes(key) {
-                        for di_consumer in self.get_di_consumers(&parent) {
-                            if visited.insert(di_consumer.clone()) {
-                                let mut next_path = path.clone();
-                                next_path.push(di_consumer.clone());
-                                queue.push_back((di_consumer, depth + 1, next_path));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Accessor Return-Type Inference: Find test files calling accessors returning simple_name
-        // e.g. sharedRaceConditionDetector() -> RaceConditionDetector
-        let mut accessor_names = Vec::new();
-        for (m_name, ret_type) in mrt.iter() {
-            if ret_type == simple_name || ret_type == &canonical_symbol {
-                let short_m = m_name.split('.').next_back().unwrap_or(m_name);
-                accessor_names.push(short_m.to_string());
-            }
-        }
-
-        if !accessor_names.is_empty() {
-            let file_syms = self.file_to_symbols.read().unwrap();
-            for (file_path, calls) in in_key_order(&file_calls) {
-                for acc in &accessor_names {
-                    if calls.iter().any(|c| c == acc)
-                        && let Some(syms) = file_syms.get(file_path)
-                    {
-                        for sym in syms {
-                            if let Some(node) = nodes.get(sym)
-                                && node.kind == "test"
-                                && impacted_set.insert(sym.clone())
-                            {
-                                impacted_tests.push(sym.clone());
-                                causal_paths
-                                    .entry(sym.clone())
-                                    .or_insert_with(|| vec![canonical_symbol.clone(), sym.clone()]);
-                                if tests_recorded.insert(sym.clone()) {
-                                    tests_by_depth.entry(1).or_default().push(sym.clone());
-                                }
-                            }
-                        }
-                    }
+                for next in self.one_further(&curr, &nodes, &rev) {
+                    queue.extend(meet(&next, depth + 1, &|| Self::and_then(&path, &next)));
                 }
             }
         }
@@ -1915,6 +1961,22 @@ impl AstIndex {
 
     /// Recursively scan and parse a real repository directory into the Merkle AST CAS
     pub fn scan_directory(&self, root: &Path) -> std::io::Result<ScanSummary> {
+        self.scan(root, None)
+    }
+
+    /// The index of the tree with these files as they were: with another text, or not there.
+    /// Everything else is read as it is now, and there is no text to search in it.
+    pub fn as_it_was(root: &Path, was: &HashMap<String, Option<String>>) -> std::io::Result<Self> {
+        let index = Self::new();
+        index.scan(root, Some(was))?;
+        Ok(index)
+    }
+
+    fn scan(
+        &self,
+        root: &Path,
+        was: Option<&HashMap<String, Option<String>>>,
+    ) -> std::io::Result<ScanSummary> {
         // The absolute root the relative keys are resolved against. Symbol keys
         // are stored relative to it, so joining it back on is the only place the
         // filesystem sees an absolute path.
@@ -1922,19 +1984,36 @@ impl AstIndex {
         // Listed before they are read, so that a file changed in between looks
         // different the next time.
         let Listing {
-            files: listed,
+            files: mut listed,
             links_out,
         } = source_files(&abs_root)?;
+        if let Some(was) = was {
+            listed.retain(|file| !was.contains_key(&file.key));
+            let there = was
+                .iter()
+                .filter_map(|(key, text)| Some((key, text.as_ref()?)));
+            listed.extend(there.map(|(key, text)| sources::SourceFile {
+                key: key.clone(),
+                path: abs_root.join(key),
+                len: text.len() as u64,
+                modified: None,
+            }));
+            listed.sort();
+        }
         *self.scan_root.write().unwrap() = Some(abs_root.clone());
 
         // Read the files first, dropping what each contributed last time, so a
         // renamed symbol does not survive beside its new name.
         let texts: Vec<Option<String>> = listed
             .par_iter()
-            .map(|file| std::fs::read_to_string(&file.path).ok())
+            .map(|file| match was.and_then(|was| was.get(&file.key)) {
+                Some(text) => text.clone(),
+                None => std::fs::read_to_string(&file.path).ok(),
+            })
             .collect();
         let source = Source {
             scip: false,
+            parsers: PARSERS.to_string(),
             files: listed
                 .par_iter()
                 .zip(&texts)
@@ -1956,7 +2035,7 @@ impl AstIndex {
                 None => unread.push(file.key.clone()),
             }
         }
-        {
+        if was.is_none() {
             // Most of a tree is as it was when it is scanned again.
             let mut searched = self.zoekt_index.write().unwrap();
             let changed = files
@@ -2002,17 +2081,15 @@ impl AstIndex {
             })
             .collect();
         // What is derived from all files together starts over when these are all
-        // there are. A method that is gone would otherwise go on lending its
-        // return type to every call of its name.
+        // there are. A class that no longer extends another would otherwise go
+        // on doing so.
         let only_this = |sources: &Sources<PathBuf>| {
             sources
                 .as_ref()
                 .is_some_and(|all| all.keys().all(|root| *root == abs_root))
         };
         if unread.is_empty() && only_this(&self.sources.read().unwrap()) {
-            self.method_return_types.write().unwrap().clear();
             for derived in [
-                &self.file_call_names,
                 &self.type_hierarchy,
                 &self.interface_implementors,
                 &self.di_consumers,
@@ -2040,6 +2117,7 @@ impl AstIndex {
         // the symbol it names. Doing it per file resolved nothing that was
         // defined further down the walk.
         self.resolve_reference_edges();
+        self.drop_prototypes_of_what_is_defined();
         self.symbol_lines.write().unwrap().clear();
         self.rebuild_reverse_deps();
         self.sources
@@ -2070,6 +2148,10 @@ impl AstIndex {
             let mut into = into.write().unwrap();
             for (key, values) in taken(from) {
                 let list = into.entry(key).or_default();
+                if list.is_empty() {
+                    *list = values;
+                    continue;
+                }
                 for value in values {
                     if !list.contains(&value) {
                         list.push(value);
@@ -2097,12 +2179,21 @@ impl AstIndex {
         append(&self.interface_implementors, part.interface_implementors);
         append(&self.di_consumers, part.di_consumers);
         append(&self.di_providers, part.di_providers);
-        let mut returns = self.method_return_types.write().unwrap();
-        returns.extend(taken(part.method_return_types));
-        let mut calls = self.file_call_names.write().unwrap();
-        calls.extend(taken(part.file_call_names));
+        let mut gives = self.gives.write().unwrap();
+        for (of, given) in taken(part.gives) {
+            gives.entry(of).or_default().extend(given);
+        }
+        drop(gives);
+        let mut modules = self.modules.write().unwrap();
+        modules.extend(taken(part.modules));
+        let mut go_files = self.go_files.write().unwrap();
+        go_files.extend(taken(part.go_files));
+        let mut rust_files = self.rust_files.write().unwrap();
+        rust_files.extend(taken(part.rust_files));
         let mut mentions = self.pending_refs.write().unwrap();
         mentions.extend(taken(part.pending_refs));
+        let mut extents = self.extents.write().unwrap();
+        extents.extend(taken(part.extents));
     }
 
     /// A file's key: its path below the walk root, with forward slashes and no
@@ -2146,9 +2237,10 @@ impl AstIndex {
 
     /// Remove everything a single file contributed to the graph.
     fn forget_file(&self, file_path: &str) {
+        *self.loads.write().unwrap() = None;
         let previous = self.file_to_symbols.write().unwrap().remove(file_path);
-        self.file_call_names.write().unwrap().remove(file_path);
         self.pending_refs.write().unwrap().remove(file_path);
+        self.extents.write().unwrap().remove(file_path);
         self.file_roots.write().unwrap().remove(file_path);
         self.forgotten_files
             .write()
@@ -2250,6 +2342,18 @@ impl AstIndex {
         }
     }
 
+    /// Whether what a key has in front of its `::` is a file, and not a package and
+    /// a type.
+    ///
+    /// Keys always use forward slashes: `key_under_root` and `canonical_key` both
+    /// normalise, so a backslash never reaches here whatever host wrote the index.
+    fn is_file_keyed(owner: &str) -> bool {
+        owner.contains('/')
+            || owner.rsplit_once('.').is_some_and(|(_, ext)| {
+                !Self::JVM.contains(&ext) && Self::indexed_extensions().any(|known| known == ext)
+            })
+    }
+
     /// The last identifier in a symbol key: the name a caller writes.
     ///
     /// Two shapes reach here. A package-keyed symbol, `pkg.Class::method`,
@@ -2266,112 +2370,12 @@ impl AstIndex {
     /// this repository was all 49 tests, whatever was asked.
     fn simple_name_of(symbol: &str) -> &str {
         let owner = symbol.split("::").next().unwrap_or(symbol);
-        // Keys always use forward slashes: `key_under_root` and `canonical_key`
-        // both normalise, so a backslash never reaches here whatever host wrote
-        // the index.
-        let file_keyed = owner.contains('/')
-            || matches!(
-                owner.rsplit('.').next(),
-                Some("rs" | "py" | "js" | "ts" | "jsx" | "tsx" | "go" | "c" | "cpp" | "h")
-            );
-
-        if file_keyed {
+        if Self::is_file_keyed(owner) {
             return symbol.rsplit("::").next().unwrap_or(symbol);
         }
 
-        symbol
-            .split('.')
-            .next_back()
-            .unwrap_or(symbol)
-            .split("::")
-            .next()
-            .unwrap_or(symbol)
-    }
-
-    /// Turn the names each file mentioned into dependencies of the symbol that
-    /// mentioned them.
-    ///
-    /// Runs once the whole tree has been read, because a file that references a
-    /// symbol defined in a file scanned later cannot be resolved when it is
-    /// read. A reference is kept only when some indexed symbol answers to that
-    /// name: the point is a graph between things this index knows about, not a
-    /// record of every word in the source.
-    ///
-    /// Attribution is by line. Every reference belongs to the last symbol
-    /// declared above it, which is wrong for a nested function and right for
-    /// everything else, and the error it makes is charging a sibling rather
-    /// than charging all forty tests in the file.
-    fn resolve_reference_edges(&self) {
-        let pending: HashMap<String, Vec<(usize, String)>> =
-            std::mem::take(&mut *self.pending_refs.write().unwrap());
-        if pending.is_empty() {
-            return;
-        }
-
-        let known: HashSet<String> = {
-            let nodes = self.nodes.read().unwrap();
-            nodes
-                .keys()
-                .map(|k| Self::simple_name_of(k).to_string())
-                .collect()
-        };
-
-        let file_syms = self.file_to_symbols.read().unwrap().clone();
-        let lines = self.symbol_lines.read().unwrap().clone();
-        let mut added: HashMap<String, HashSet<String>> = HashMap::new();
-
-        for (file, refs) in pending {
-            // Symbols of this file, ordered by where they start, so the owner
-            // of a line is a binary search rather than a scan.
-            let mut declared: Vec<(usize, &String)> = file_syms
-                .get(&file)
-                .into_iter()
-                .flatten()
-                .filter_map(|s| lines.get(s).map(|ls| (s, ls)))
-                .flat_map(|(s, ls)| ls.iter().map(move |l| (*l, s)))
-                .collect();
-            if declared.is_empty() {
-                continue;
-            }
-            declared.sort();
-
-            for (line_no, name) in refs {
-                if !known.contains(&name) {
-                    continue;
-                }
-                let owner = match declared.partition_point(|(l, _)| *l <= line_no) {
-                    0 => continue, // above the first declaration: file preamble
-                    i => declared[i - 1].1,
-                };
-                if Self::simple_name_of(owner) == name {
-                    continue; // a symbol does not depend on itself
-                }
-                added.entry(owner.clone()).or_default().insert(name);
-            }
-        }
-
-        if added.is_empty() {
-            return;
-        }
-
-        let mut nodes = self.nodes.write().unwrap();
-        for (symbol, names) in added {
-            if let Some(node) = nodes.get_mut(&symbol) {
-                let mut fresh: Vec<String> = names
-                    .into_iter()
-                    .filter(|n| !node.dependencies.contains(n))
-                    .collect();
-                if fresh.is_empty() {
-                    continue;
-                }
-                fresh.sort();
-                // The node's hash is left as parsed. It covers the declaration
-                // and the imports the parser saw; a resolved edge is derived
-                // from that same text, so a caller that adds a call changes the
-                // caller's own hash already.
-                node.dependencies.extend(fresh);
-            }
-        }
+        // Of the owner, since a Kotlin test can have a dot in its name.
+        owner.rsplit('.').next().unwrap_or(owner)
     }
 
     /// Rebuild the reverse graph from the nodes that remain. Purging by file
@@ -2411,14 +2415,14 @@ impl AstIndex {
 
     /// Record every name a file mentions, with the line it was mentioned on.
     ///
-    /// Java is excluded: `parse_java_content` already collects referenced type
+    /// Java is excluded: `parse_jvm_content` already collects referenced type
     /// names and attaches them to its nodes, and doing it twice would double
-    /// the edges the Java tests pin.
+    /// the edges the Java tests pin. Go and Rust say themselves which one a name means.
     ///
     /// Comments and string literals are stripped first. Matching raw text made
     /// every doc comment that named a function into a call of it.
     fn record_references(&self, file_path: &str, ext: &str, content: &str) {
-        if matches!(ext, "java" | "kt" | "scala") {
+        if matches!(ext, "java" | "kt" | "scala" | "go" | "rs") {
             return;
         }
 
@@ -2446,12 +2450,17 @@ impl AstIndex {
             }
         }
 
-        refs.sort();
-        refs.dedup();
+        self.mention(file_path, refs);
+    }
+
+    /// Record names a file mentions, each with its line.
+    fn mention(&self, file_path: &str, refs: Vec<(usize, String)>) {
         self.pending_refs
             .write()
             .unwrap()
-            .insert(file_path.to_string(), refs);
+            .entry(file_path.to_string())
+            .or_default()
+            .extend(refs);
     }
 
     fn parse_by_language(
@@ -2466,109 +2475,72 @@ impl AstIndex {
         }
     }
 
-    /// Does this line declare a Kotlin `fun` or a Scala `def`?
+    /// Whether a file is a test's, by what its name and its directories are called.
     ///
-    /// Checked against the tokens before the parameter list rather than against
-    /// the whole line, so `foo(fun_arg)` and a string mentioning `def` do not
-    /// match. Modifiers are allowed before it: `private`, `override`, `suspend`,
-    /// `inline`, `@main` and the rest all sit to the left of the keyword.
-    ///
-    /// Expression bodies are the reason this cannot simply look for a brace.
-    /// `fun isOpen(depth: Int): Boolean = depth > 0` opens none, and it is the
-    /// commonest shape in both languages.
-    fn declares_fun_or_def(trimmed: &str) -> bool {
-        if !trimmed.contains('(') {
-            return false;
+    /// By whole words of them. `src/latest.c` has "test" in it, and so do
+    /// `contest/` and `inspector.js` have the marks that were once looked for
+    /// anywhere in the path.
+    fn is_test_path_or_file(file_path: &str) -> bool {
+        // A key has no slash in front, and `tests/a.rs` is as much in `tests/` as
+        // `crates/a/tests/a.rs` is.
+        let path = format!("/{}", file_path.replace('\\', "/"));
+        let (directories, name) = path.rsplit_once('/').unwrap_or(("", &path));
+        let mut parts = name.split('.');
+        let stem = parts.next().unwrap_or("");
+        let marks: Vec<&str> = parts.collect();
+        let lower = stem.to_lowercase();
+        let jvm = marks.last().is_some_and(|ext| Self::JVM.contains(ext));
+
+        let by_name = matches!(lower.as_str(), "test" | "tests")
+            || ["test_", "test-"].iter().any(|p| lower.starts_with(p))
+            || ["_test", "_tests", "_unittest", "-test", "_spec", "-spec"]
+                .iter()
+                .any(|s| lower.ends_with(s))
+            || ["Test", "Tests", "TestCase"]
+                .iter()
+                .any(|s| stem.ends_with(s))
+            || (jvm && ["IT", "Spec", "Suite"].iter().any(|s| stem.ends_with(s)))
+            // `cart.test.ts`, `cart.spec.tsx`, `login.cy.js`.
+            || marks.len() > 1
+                && marks[..marks.len() - 1]
+                    .iter()
+                    .any(|mark| matches!(*mark, "test" | "spec" | "e2e" | "cy"));
+        if by_name {
+            return true;
         }
-        trimmed
-            .split('(')
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .any(|t| t == "fun" || t == "def")
+        !path.contains("/src/main/")
+            && directories
+                .split('/')
+                .any(|d| matches!(d, "test" | "tests" | "__tests__" | "spec"))
     }
 
-    fn is_test_path_or_file(file_path: &str) -> bool {
-        let normalized = file_path.replace('\\', "/");
-        let file_name = normalized.split('/').next_back().unwrap_or("");
-        let fn_lower = file_name.to_lowercase();
-        let is_test_filename = fn_lower.starts_with("test_")
-            || fn_lower.ends_with("_test.rs")
-            || fn_lower.ends_with("_test.go")
-            || fn_lower.ends_with("_test.py")
-            || fn_lower.ends_with(".test.ts")
-            || fn_lower.ends_with(".spec.ts")
-            || fn_lower.ends_with(".test.js")
-            || fn_lower.ends_with(".spec.js")
-            || (file_name.ends_with("Test.java")
-                || file_name.ends_with("Tests.java")
-                || file_name.ends_with("TestCase.java")
-                || file_name.ends_with("IT.java"));
-
-        // If file is in src/main/, it is never in a test directory
-        if normalized.contains("/src/main/") && !is_test_filename {
-            return false;
-        }
-
-        let in_test_dir = normalized.contains("/src/test/")
-            || normalized.contains("/tests/")
-            || normalized.contains("/test/")
-            || normalized.contains("/__tests__/");
-
-        in_test_dir || is_test_filename
+    /// A test's title as a part of a symbol key: on one line, not without end, and
+    /// without the `::` that keys are taken apart at.
+    fn title_in_key(title: &str) -> String {
+        let words: Vec<&str> = title.split_whitespace().collect();
+        let mut title = words.join(" ").replace("::", ":");
+        title.truncate(title.floor_char_boundary(Self::LONGEST_NAME));
+        title
     }
 
     fn is_valid_identifier(name: &str) -> bool {
         let mut chars = name.chars();
         match chars.next() {
             Some(c) if c.is_alphabetic() || c == '_' => {
-                chars.all(|c| c.is_alphanumeric() || c == '_')
+                name.len() <= Self::LONGEST_NAME && chars.all(|c| c.is_alphanumeric() || c == '_')
             }
             _ => false,
         }
     }
 
-    fn is_java_keyword(word: &str) -> bool {
-        matches!(
-            word,
-            "catch"
-                | "return"
-                | "super"
-                | "this"
-                | "synchronized"
-                | "try"
-                | "if"
-                | "while"
-                | "for"
-                | "switch"
-                | "throw"
-                | "new"
-                | "else"
-                | "finally"
-                | "assert"
-                | "case"
-                | "default"
-                | "import"
-                | "package"
-                | "class"
-                | "interface"
-                | "enum"
-                | "record"
-                | "break"
-                | "continue"
-                | "instanceof"
-                | "do"
-                | "goto"
-                | "const"
-                | "throws"
-                | "public"
-                | "private"
-                | "protected"
-                | "static"
-                | "final"
-                | "abstract"
-        )
-    }
+    /// The longest name that is one, in bytes, and how much longer than the path of its
+    /// file a key may be.
+    ///
+    /// A key has the names of what is around it, so one long name was copied into the
+    /// key of everything below it: 60 MB of keys from a file of 67 KB, and a hundred
+    /// times that from one ten times as large.
+    pub(crate) const LONGEST_NAME: usize = 500;
+    const LONGEST_KEY: usize = 2_000;
 
     /// `content` with comments and string literals blanked, line for line, read
     /// as the language files with the extension `ext` are written in.
@@ -2576,1378 +2548,17 @@ impl AstIndex {
         strip::strip(content, ext)
     }
 
-    fn extract_di_field_type(line: &str) -> Option<String> {
-        let clean = line
-            .replace("@Inject", "")
-            .replace("@Autowired", "")
-            .replace("@Resource", "")
-            .replace(';', "");
-        let tokens: Vec<&str> = clean.split_whitespace().collect();
-        for &tok in &tokens {
-            if [
-                "private",
-                "protected",
-                "public",
-                "final",
-                "static",
-                "transient",
-                "volatile",
-                "val",
-                "var",
-            ]
-            .contains(&tok)
-            {
-                continue;
-            }
-            if tok.starts_with('@') {
-                continue;
-            }
-            let raw_type = tok.split('<').next().unwrap_or(tok).trim();
-            let simple = raw_type.split('.').next_back().unwrap_or(raw_type).trim();
-            if Self::is_valid_identifier(simple)
-                && simple.chars().next().is_some_and(|c| c.is_uppercase())
-            {
-                return Some(simple.to_string());
-            }
-        }
-        None
-    }
-
-    fn parse_java_content(&self, file_path: &str, content: &str, nodes_count: &mut usize) {
-        let is_test_file = Self::is_test_path_or_file(file_path);
-
-        // This parser reads Java, Kotlin and Scala. `object` and `trait` declare
-        // a type in the last two and nothing in Java, so they are recognised
-        // only for the extensions that have them.
-        //
-        // Gated on the extension rather than added to the list for everyone,
-        // because loosening a match here has form: a javadoc mention once
-        // hijacked an enclosing class name, and `new Foo(...)` was once indexed
-        // as a method. Java's behaviour cannot change if Java never sees the
-        // extra keywords.
-        //
-        // Without this a Scala file indexed nothing at all: `object ScalaGate`
-        // matched no type keyword, so no symbol existed to ask about and the
-        // Scala evaluator could not be reached through one.
-        let scala_or_kotlin = matches!(
-            std::path::Path::new(file_path)
-                .extension()
-                .and_then(|e| e.to_str()),
-            Some("scala") | Some("sc") | Some("kt") | Some("kts")
-        );
-        // Kotlin and Scala allow a definition with no enclosing type. Java does
-        // not, so the existing path simply skips anything with an empty
-        // `enclosing_class`, and every top-level `fun` and `def` went unindexed.
-        //
-        // The file stem stands in as the owner, which is close to what Kotlin
-        // does itself: a top-level `fun` in Gate.kt compiles into `GateKt`. It
-        // is validated as an identifier first, because the failure this parser
-        // has actually had is writing a machine-absolute path into a symbol
-        // name when the owner was empty.
-        let file_stem = std::path::Path::new(file_path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| Self::is_valid_identifier(s))
-            .unwrap_or("")
-            .to_string();
-
-        let type_keywords: &[&str] = if scala_or_kotlin {
-            &["class", "interface", "enum", "record", "object", "trait"]
-        } else {
-            &["class", "interface", "enum", "record"]
-        };
-        let mut imports = Vec::new();
-        let mut class_stack: Vec<(String, usize, bool)> = Vec::new(); // (class_name, open_brace_depth, is_managed_component)
-        let mut current_brace_depth: usize = 0;
-
-        // Extract package first
-        let mut package = String::new();
-        for line in content.lines() {
-            let tr = line.trim();
-            if tr.starts_with("package ") {
-                package = tr
-                    .replace("package ", "")
-                    .replace(';', "")
-                    .trim()
-                    .to_string();
-                break;
-            }
-        }
-
-        // Strip comments and string literals to eliminate false edges from prose/javadoc
-        let clean_code = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
-
-        // Scan stripped code for referenced type identifiers (same-package, imported, FQN, and .class literals)
-        let mut referenced_types: HashSet<String> = HashSet::new();
-        for word in clean_code.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '_') {
-            if !word.is_empty() {
-                if word.contains('.') {
-                    let parts: Vec<&str> = word.split('.').collect();
-                    for (idx, &part) in parts.iter().enumerate() {
-                        if !part.is_empty()
-                            && part.chars().next().unwrap().is_uppercase()
-                            && Self::is_valid_identifier(part)
-                        {
-                            referenced_types.insert(part.to_string());
-                            let prefix = parts[..=idx].join(".");
-                            referenced_types.insert(prefix);
-                        }
-                    }
-                } else if word.chars().next().unwrap().is_uppercase()
-                    && Self::is_valid_identifier(word)
-                {
-                    referenced_types.insert(word.to_string());
-                    if !package.is_empty() {
-                        referenced_types.insert(format!("{}.{}", package, word));
-                    }
-                }
-            }
-        }
-
-        // Sorted, because a node's hash covers its dependencies in the order they
-        // are listed, and a hash set gives a new order every time.
-        let mut referenced_types: Vec<String> = referenced_types.into_iter().collect();
-        referenced_types.sort();
-
-        // Record which methods this file calls, for accessor resolution.
-        self.file_call_names
-            .write()
-            .unwrap()
-            .insert(file_path.to_string(), Self::extract_call_names(&clean_code));
-
-        let lines: Vec<&str> = content.lines().collect();
-        let structure: Vec<&str> = clean_code.lines().collect();
-        let mut i = 0;
-        let mut pending_di_annotation = false;
-
-        while i < lines.len() {
-            let line = lines[i];
-            let trimmed = line.trim();
-
-            if trimmed.is_empty()
-                || trimmed.starts_with("//")
-                || trimmed.starts_with("/*")
-                || trimmed.starts_with('*')
-                || trimmed.starts_with("*/")
-            {
-                i += 1;
-                continue;
-            }
-
-            let is_di_annotation = trimmed == "@Inject"
-                || trimmed == "@Autowired"
-                || trimmed == "@Resource"
-                || trimmed.starts_with("@Inject ")
-                || trimmed.starts_with("@Inject(")
-                || trimmed.starts_with("@Autowired ")
-                || trimmed.starts_with("@Autowired(")
-                || trimmed.starts_with("@Resource ")
-                || trimmed.starts_with("@Resource(");
-
-            if (is_di_annotation || pending_di_annotation)
-                && let Some((class_name, _, _)) = class_stack.last()
-            {
-                let full_class = if package.is_empty() {
-                    class_name.to_string()
-                } else {
-                    format!("{}.{}", package, class_name)
-                };
-                if let Some(injected_type) = Self::extract_di_field_type(trimmed) {
-                    self.register_di_binding(&full_class, &injected_type);
-                    self.register_di_binding(class_name, &injected_type);
-                    pending_di_annotation = false;
-                } else if is_di_annotation {
-                    pending_di_annotation = true;
-                }
-            }
-
-            if trimmed.starts_with("import ") {
-                let imp = trimmed
-                    .replace("import ", "")
-                    .replace("static ", "")
-                    .replace(';', "")
-                    .trim()
-                    .to_string();
-                imports.push(imp);
-            } else if type_keywords
-                .iter()
-                .any(|k| trimmed.contains(&format!("{k} ")))
-                && (trimmed.starts_with("public ")
-                    || trimmed.starts_with("private ")
-                    || trimmed.starts_with("protected ")
-                    || trimmed.starts_with("abstract ")
-                    || trimmed.starts_with("final ")
-                    || trimmed.starts_with("static ")
-                    || trimmed.starts_with("sealed ")
-                    || trimmed.starts_with("non-sealed ")
-                    || trimmed.starts_with("@interface ")
-                    || type_keywords
-                        .iter()
-                        .any(|k| trimmed.starts_with(&format!("{k} "))))
-            {
-                let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-                if let Some(pos) = tokens.iter().position(|t| type_keywords.contains(t))
-                    && pos + 1 < tokens.len()
-                {
-                    let raw_name = tokens[pos + 1]
-                        .split('<')
-                        .next()
-                        .unwrap_or("")
-                        .split('(')
-                        .next()
-                        .unwrap_or("")
-                        .replace('{', "");
-                    let class_name = raw_name.trim();
-                    if Self::is_valid_identifier(class_name) {
-                        let open_c = trimmed.chars().filter(|&c| c == '{').count();
-                        let decl_depth = current_brace_depth + open_c.max(1);
-                        let mut is_managed = false;
-                        let mut p_idx = i;
-                        while p_idx > 0 {
-                            p_idx -= 1;
-                            let p = lines[p_idx].trim();
-                            if p.starts_with('@') {
-                                if p.starts_with("@Component")
-                                    || p.starts_with("@Service")
-                                    || p.starts_with("@Repository")
-                                    || p.starts_with("@Controller")
-                                    || p.starts_with("@RestController")
-                                    || p.starts_with("@Configuration")
-                                    || p.starts_with("@Bean")
-                                {
-                                    is_managed = true;
-                                    break;
-                                }
-                            } else if !p.is_empty() {
-                                break;
-                            }
-                        }
-                        class_stack.push((class_name.to_string(), decl_depth, is_managed));
-
-                        let full_symbol = if package.is_empty() {
-                            class_name.to_string()
-                        } else {
-                            format!("{}.{}", package, class_name)
-                        };
-
-                        let kind = if is_test_file
-                            && (class_name.ends_with("Test")
-                                || class_name.ends_with("Tests")
-                                || class_name.ends_with("TestCase"))
-                        {
-                            "test"
-                        } else {
-                            "class"
-                        };
-
-                        let mut node_deps = imports.clone();
-                        for ref_t in &referenced_types {
-                            if !node_deps.contains(ref_t)
-                                && ref_t != &full_symbol
-                                && ref_t != class_name
-                            {
-                                node_deps.push(ref_t.clone());
-                            }
-                        }
-
-                        // Extract OOP inheritance & interface implementations
-                        let mut in_ext_or_impl = false;
-                        for &token in &tokens[pos + 2..] {
-                            let clean = token.trim_matches(|c: char| {
-                                c == '{' || c == ',' || c == ';' || c == '(' || c == ')'
-                            });
-                            let base = clean.split('<').next().unwrap_or(clean).trim();
-                            let base_ident = base.split('.').next_back().unwrap_or(base).trim();
-                            if token == "extends"
-                                || token == "implements"
-                                || token == "with"
-                                || token == ":"
-                            {
-                                in_ext_or_impl = true;
-                            } else if in_ext_or_impl && Self::is_valid_identifier(base_ident) {
-                                self.register_inheritance(&full_symbol, base);
-                                self.register_inheritance(&full_symbol, base_ident);
-                                self.register_inheritance(class_name, base);
-                                self.register_inheritance(class_name, base_ident);
-                                if !node_deps.contains(&base.to_string()) {
-                                    node_deps.push(base.to_string());
-                                }
-                                if base_ident != base
-                                    && !node_deps.contains(&base_ident.to_string())
-                                {
-                                    node_deps.push(base_ident.to_string());
-                                }
-                            }
-                        }
-
-                        self.index_node_at(
-                            &full_symbol,
-                            kind,
-                            trimmed,
-                            &Self::body_of(&lines, &structure, i),
-                            node_deps,
-                            Some((i, i)),
-                        );
-                        self.file_to_symbols
-                            .write()
-                            .unwrap()
-                            .entry(file_path.to_string())
-                            .or_default()
-                            .push(full_symbol.clone());
-                        *nodes_count += 1;
-                    }
-                }
-            } else if ((scala_or_kotlin && Self::declares_fun_or_def(trimmed))
-                || trimmed.starts_with("public ")
-                || trimmed.starts_with("private ")
-                || trimmed.starts_with("protected ")
-                || trimmed.starts_with("static ")
-                || trimmed.starts_with("default ")
-                || trimmed.starts_with("@Test")
-                || trimmed.starts_with("@Override")
-                || trimmed.starts_with("@ParameterizedTest")
-                || trimmed.starts_with("@RepeatedTest")
-                || trimmed.starts_with("@TestFactory")
-                || trimmed.starts_with("@BeforeEach")
-                || trimmed.starts_with("@AfterEach")
-                || trimmed.starts_with("void ")
-                || trimmed.starts_with("boolean ")
-                || trimmed.starts_with("int ")
-                || trimmed.starts_with("long ")
-                || trimmed.starts_with("double ")
-                || trimmed.starts_with("float ")
-                || trimmed.starts_with("byte ")
-                || trimmed.starts_with("short ")
-                || trimmed.starts_with("char ")
-                || trimmed.starts_with("String ")
-                || trimmed.starts_with("CompletableFuture"))
-                && trimmed.contains('(')
-            {
-                // Where the declaration starts, before the join below walks
-                // `i` to the end of a wrapped parameter list. Reporting the
-                // last line as the position would point a caller at the line
-                // the parameters happen to close on.
-                let decl_start = i;
-                let mut full_sig = trimmed.to_string();
-                let mut is_annotated_test = full_sig.contains("@Test")
-                    || full_sig.contains("@ParameterizedTest")
-                    || full_sig.contains("@RepeatedTest")
-                    || full_sig.contains("@TestFactory");
-
-                if !is_annotated_test {
-                    let mut prev_idx = decl_start;
-                    while prev_idx > 0 {
-                        prev_idx -= 1;
-                        let prev_line = lines[prev_idx].trim();
-                        if prev_line.starts_with('@') {
-                            if prev_line.starts_with("@Test")
-                                || prev_line.starts_with("@ParameterizedTest")
-                                || prev_line.starts_with("@RepeatedTest")
-                                || prev_line.starts_with("@TestFactory")
-                            {
-                                is_annotated_test = true;
-                                break;
-                            }
-                        } else if !prev_line.is_empty() {
-                            break;
-                        }
-                    }
-                }
-
-                // A wrapped parameter list once dropped a method entirely, so
-                // the signature is joined until the list closes.
-                while !full_sig.contains(')') && i + 1 < lines.len() {
-                    i += 1;
-                    full_sig.push(' ');
-                    full_sig.push_str(lines[i].trim());
-                }
-
-                let signature_clean = full_sig.split('{').next().unwrap_or(&full_sig).trim();
-                let sig_tokens: Vec<&str> = signature_clean
-                    .split('(')
-                    .next()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .collect();
-
-                let method_name = signature_clean
-                    .split('(')
-                    .next()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .last()
-                    .unwrap_or("")
-                    .trim();
-
-                let (enclosing_class, is_managed_component) =
-                    match class_stack.last().map(|(c, _, m)| (c.as_str(), *m)) {
-                        Some((class, m)) => (class, m),
-                        // Only Kotlin and Scala reach the fallback: for Java an
-                        // empty owner still means the line was not a method, and
-                        // inventing one would resurrect the symbols this parser used
-                        // to produce from `new Foo(...)` and `catch` clauses.
-                        None if scala_or_kotlin => (file_stem.as_str(), false),
-                        None => ("", false),
-                    };
-                let is_valid_name = Self::is_valid_identifier(method_name)
-                    && !Self::is_java_keyword(method_name)
-                    && (method_name
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_lowercase() || c == '_' || c == '$')
-                        || (!enclosing_class.is_empty() && enclosing_class == method_name));
-
-                if !enclosing_class.is_empty() && is_valid_name {
-                    // Record return type for accessor resolution
-                    if sig_tokens.len() >= 2 {
-                        let raw_ret = sig_tokens[sig_tokens.len() - 2];
-                        let ret_clean = raw_ret
-                            .split('<')
-                            .next_back()
-                            .unwrap_or(raw_ret)
-                            .split(',')
-                            .next_back()
-                            .unwrap_or(raw_ret)
-                            .replace('>', "")
-                            .replace("[]", "");
-                        let ret_ident = ret_clean.trim();
-                        if Self::is_valid_identifier(ret_ident)
-                            && ret_ident.chars().next().is_some_and(|c| c.is_uppercase())
-                        {
-                            let mut mrt = self.method_return_types.write().unwrap();
-                            mrt.insert(method_name.to_string(), ret_ident.to_string());
-                            if !package.is_empty() {
-                                mrt.insert(
-                                    format!("{}.{}", package, method_name),
-                                    ret_ident.to_string(),
-                                );
-                            }
-                        }
-                    }
-
-                    let full_symbol = if !package.is_empty() {
-                        format!("{}.{}::{}", package, enclosing_class, method_name)
-                    } else {
-                        format!("{}::{}", enclosing_class, method_name)
-                    };
-
-                    let is_test_method =
-                        is_annotated_test || (is_test_file && method_name.starts_with("test"));
-                    let kind = if is_test_method { "test" } else { "method" };
-
-                    let mut node_deps = imports.clone();
-                    for ref_t in &referenced_types {
-                        if !node_deps.contains(ref_t) && ref_t != &full_symbol {
-                            node_deps.push(ref_t.clone());
-                        }
-                    }
-
-                    // Where the declaration itself starts, below annotations.
-                    let declared = (decl_start..i)
-                        .find(|&l| {
-                            structure
-                                .get(l)
-                                .is_some_and(|s| !Self::is_only_attributes(s))
-                        })
-                        .unwrap_or(i);
-
-                    let is_constructor = method_name == enclosing_class;
-                    if (full_sig.contains("@Autowired")
-                        || full_sig.contains("@Inject")
-                        || (is_constructor && is_managed_component))
-                        && let Some(params_part) =
-                            full_sig.split('(').nth(1).and_then(|s| s.split(')').next())
-                    {
-                        for param in params_part.split(',') {
-                            if let Some(injected) = Self::extract_di_field_type(param) {
-                                let full_class = if !package.is_empty() {
-                                    format!("{}.{}", package, enclosing_class)
-                                } else {
-                                    enclosing_class.to_string()
-                                };
-                                self.register_di_binding(&full_class, &injected);
-                                self.register_di_binding(enclosing_class, &injected);
-                            }
-                        }
-                    }
-
-                    self.index_node_at(
-                        &full_symbol,
-                        kind,
-                        signature_clean,
-                        &Self::body_of(&lines, &structure, declared),
-                        node_deps,
-                        Some((decl_start, i)),
-                    );
-                    self.file_to_symbols
-                        .write()
-                        .unwrap()
-                        .entry(file_path.to_string())
-                        .or_default()
-                        .push(full_symbol.clone());
-                    *nodes_count += 1;
-                }
-            }
-
-            // Count braces on the current line (or the last line of a multiline signature)
-            let curr_line = structure.get(i).copied().unwrap_or("");
-            let open_count = curr_line.chars().filter(|&c| c == '{').count();
-            let close_count = curr_line.chars().filter(|&c| c == '}').count();
-
-            current_brace_depth += open_count;
-            current_brace_depth = current_brace_depth.saturating_sub(close_count);
-
-            while let Some((_, depth, _)) = class_stack.last() {
-                if current_brace_depth < *depth {
-                    class_stack.pop();
-                } else {
-                    break;
-                }
-            }
-
-            i += 1;
-        }
-    }
-
-    /// A Rust symbol carries the type it is declared under.
-    ///
-    /// Keyed by file and short name alone, two impls in one file collide. This
-    /// repository declares `search` on both `AstIndex` and `ZoektIndex` in
-    /// `lib.rs`: the second overwrote the first, leaving one node holding the
-    /// second's dependencies and hash under a name an agent reads as the first.
-    /// The blast radius then missed a test that really fails, because
-    /// `looks_like_a_pattern` is called from `AstIndex::search` and the edge
-    /// went to a node that no longer existed.
-    ///
-    /// Modules are not tracked, so two same-named functions in two `mod` blocks
-    /// of one file still share a key. `symbol_lines` keeps every declaration
-    /// line for exactly that case, so the calls inside each are still charged
-    /// to the right key even when the key cannot tell them apart.
-    /// Whether a test attribute sits above the declaration on `line_no`.
-    ///
-    /// `#[test]` is conventionally written on its own line, so reading only the
-    /// declaration meant a Rust function counted as a test solely because its
-    /// name began with `test_`. This repository mostly does not name them that
-    /// way: 305 attributes over `crates/`, 95 with that prefix, so 210 of its
-    /// own tests were indexed as ordinary functions. That understated
-    /// `total_tests_in_repo` by a factor of three, and worse, made those tests
-    /// unselectable, because the blast-radius walk only records a node whose
-    /// kind is `test`. A test the selector cannot see is a recall failure, and
-    /// recall is the direction that reports a pass for code that never ran.
-    ///
-    /// The walk stops at the first line that is neither an attribute, a doc
-    /// comment, nor blank, so a function does not inherit the annotation of
-    /// whatever happens to sit above it. `lines` is the comment- and
-    /// string-stripped text, which is what keeps an attribute written inside a
-    /// fixture string from counting; this repository writes a great deal of
-    /// Rust inside string literals.
-    ///
-    /// The JVM parser has read its `@Test` this way all along; this is the same
-    /// rule for Rust.
-    fn rust_test_attribute_above(lines: &[&str], line_no: usize) -> bool {
-        let above = lines[Self::above_start(lines, line_no)..line_no].join(" ");
-        above.split('#').any(|attribute| {
-            // The path of the attribute: `tokio::test` in `[tokio::test(...)]`.
-            let path: String = attribute
-                .trim_start()
-                .trim_start_matches('[')
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | ':'))
-                .collect();
-            let name = path.rsplit("::").next().unwrap_or("");
-            // `test`, and the ones named after it: rstest, test_case,
-            // wasm_bindgen_test, proptest.
-            matches!(name, "bench" | "quickcheck") || name.contains("test")
-        })
-    }
-
-    fn parse_rust_content(&self, file_path: &str, content: &str, nodes_count: &mut usize) {
-        let mut uses = Vec::new();
-
-        // Braces are counted on comment- and string-stripped text: a brace in a
-        // format string would otherwise open a block that never closes, and
-        // every function below it would be filed under the wrong type.
-        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
-        let counted: Vec<&str> = clean.lines().collect();
-        let raw: Vec<&str> = content.lines().collect();
-        let mut owner_stack: Vec<(String, usize)> = Vec::new();
-        let mut depth: usize = 0;
-
-        for (line_no, line) in content.lines().enumerate() {
-            let braces = counted.get(line_no).copied().unwrap_or("");
-            let trimmed = line.trim();
-            // What counts as a declaration is read from the stripped text, not
-            // from the raw line. A repository whose subject is parsing writes
-            // source inside string literals constantly, and matching the raw
-            // line indexed those fixtures: `blast_radius.rs::looks_like_a_pattern`
-            // existed as a symbol because a test writes a Rust fixture as a
-            // string. That is not only a larger index. It made the real
-            // `looks_like_a_pattern` ambiguous, so `axiom symbol` refused a
-            // real function by its real name.
-            //
-            // The raw line is still what gets stored, so a signature keeps the
-            // string a declaration genuinely contains.
-            let decl = braces.trim();
-
-            let opens = braces.matches('{').count();
-            let closes = braces.matches('}').count();
-
-            if !(trimmed.is_empty()
-                || trimmed.starts_with("//")
-                || trimmed.starts_with("/*")
-                || trimmed.starts_with('*')
-                || trimmed.starts_with("*/"))
-            {
-                if let Some(owner) = Self::rust_owner_opened_by(decl) {
-                    if decl.contains("trait ") {
-                        let symbol = Self::rust_symbol_in(file_path, &owner_stack, &owner);
-                        self.index_node_at(
-                            &symbol,
-                            "trait",
-                            trimmed,
-                            &Self::body_of(&raw, &counted, line_no),
-                            uses.clone(),
-                            Some((line_no, line_no)),
-                        );
-                        *nodes_count += 1;
-                    } else if (decl.starts_with("impl ")
-                        || decl.starts_with("impl<")
-                        || decl.contains(" impl ")
-                        || decl.contains(" impl<"))
-                        && decl.contains(" for ")
-                    {
-                        let after_impl = if let Some(pos) = decl.find("impl") {
-                            decl[pos + 4..].trim_start()
-                        } else {
-                            ""
-                        };
-                        let after_gen = Self::skip_angle_group(after_impl);
-                        let parts: Vec<&str> = after_gen.split(" for ").collect();
-                        if parts.len() == 2 {
-                            let tr = parts[0].split('<').next().unwrap_or(parts[0]).trim();
-                            let tr_name = tr.rsplit("::").next().unwrap_or(tr).trim();
-                            let tokens: Vec<&str> = parts[1].split_whitespace().collect();
-                            let mut st_name = "";
-                            let mut raw_st = "";
-                            for tok in tokens {
-                                let clean = tok
-                                    .trim_matches(|c: char| {
-                                        c == '&'
-                                            || c == '*'
-                                            || c == '{'
-                                            || c == '('
-                                            || c == ')'
-                                            || c == ';'
-                                    })
-                                    .split('<')
-                                    .next()
-                                    .unwrap_or(tok)
-                                    .trim();
-                                if clean.starts_with('\'')
-                                    || clean == "mut"
-                                    || clean == "const"
-                                    || clean.is_empty()
-                                {
-                                    continue;
-                                }
-                                let ident = clean.rsplit("::").next().unwrap_or(clean).trim();
-                                if Self::is_valid_identifier(ident) {
-                                    st_name = ident;
-                                    raw_st = clean;
-                                    break;
-                                }
-                            }
-                            if Self::is_valid_identifier(tr_name)
-                                && Self::is_valid_identifier(st_name)
-                            {
-                                self.register_inheritance(st_name, tr_name);
-                                if tr != tr_name || raw_st != st_name {
-                                    self.register_inheritance(raw_st, tr);
-                                }
-                            }
-                        }
-                    }
-                    owner_stack.push((owner, depth + opens.max(1)));
-                } else if decl.starts_with("use ") {
-                    uses.push(decl.replace("use ", "").replace(';', "").trim().to_string());
-                } else if decl.contains("fn ") {
-                    let before_paren = decl
-                        .split('(')
-                        .next()
-                        .unwrap_or("")
-                        .split('{')
-                        .next()
-                        .unwrap_or("");
-                    let before_gen = before_paren.split('<').next().unwrap_or("");
-                    let words: Vec<&str> = before_gen.split_whitespace().collect();
-                    if words.len() >= 2 && words[words.len() - 2] == "fn" {
-                        let name = words[words.len() - 1].trim();
-                        if Self::is_valid_identifier(name) {
-                            let symbol = Self::rust_symbol_in(file_path, &owner_stack, name);
-                            let is_test = name.starts_with("test_")
-                                || Self::rust_test_attribute_above(&counted, line_no);
-                            let kind = if is_test { "test" } else { "function" };
-
-                            self.index_node_at(
-                                &symbol,
-                                kind,
-                                trimmed,
-                                &Self::body_of(&raw, &counted, line_no),
-                                uses.clone(),
-                                Some((line_no, line_no)),
-                            );
-                            *nodes_count += 1;
-                        }
-                    }
-                } else if decl.contains("struct ")
-                    || decl.contains("enum ")
-                    || decl.contains("trait ")
-                {
-                    let before_body = decl
-                        .split('{')
-                        .next()
-                        .unwrap_or("")
-                        .split(';')
-                        .next()
-                        .unwrap_or("");
-                    let before_gen = before_body.split('<').next().unwrap_or("");
-                    let words: Vec<&str> = before_gen.split_whitespace().collect();
-                    if words.len() >= 2 {
-                        let prev = words[words.len() - 2];
-                        if prev == "struct" || prev == "enum" || prev == "trait" {
-                            let name = words[words.len() - 1].trim();
-                            if Self::is_valid_identifier(name) {
-                                let kind = if prev == "trait" {
-                                    "trait"
-                                } else if prev == "enum" {
-                                    "enum"
-                                } else {
-                                    "struct"
-                                };
-                                let symbol = Self::rust_symbol_in(file_path, &owner_stack, name);
-                                self.index_node_at(
-                                    &symbol,
-                                    kind,
-                                    trimmed,
-                                    &Self::body_of(&raw, &counted, line_no),
-                                    uses.clone(),
-                                    Some((line_no, line_no)),
-                                );
-                                *nodes_count += 1;
-                            }
-                        }
-                    }
-                }
-            }
-
-            depth += opens;
-            depth = depth.saturating_sub(closes);
-            while let Some((_, closes_at)) = owner_stack.last() {
-                if depth < *closes_at {
-                    owner_stack.pop();
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    /// The type whose methods a line opens, when it opens one.
-    ///
-    /// `impl Foo`, `impl<T> Foo<T>`, `impl Trait for Foo` and `trait Foo` all
-    /// name the owner of the methods below them. The generic list is skipped
-    /// with a depth counter rather than split on the closing angle, because
-    /// `impl<T: Into<String>> Foo` closes two of them before the type starts.
-    /// A Rust symbol key, scoped by every block it sits inside.
-    ///
-    /// Joining the whole stack rather than taking its top is what makes two
-    /// modules declaring the same function two symbols. Before this, both were
-    /// `file.rs::helper`, the second `index_node_at` overwrote the first, and
-    /// the surviving node carried the second declaration's hash under a name
-    /// that reads as either. A verdict cache keys on that hash, so a change to
-    /// the first would not have moved it: a pass reported for code that changed,
-    /// which is exactly what `closure_hash` returning `Option` exists to
-    /// prevent, arriving by a route where the closure still looks complete.
-    ///
-    /// `#[cfg]`-guarded twins remain one key on purpose. `#[cfg(windows)] fn
-    /// worth_retrying` and its `#[cfg(unix)] `sibling are one name in one scope,
-    /// and only one of them is ever compiled, so a single node with both
-    /// declaration lines recorded is the honest answer rather than a gap.
-    fn rust_symbol_in(file_path: &str, owners: &[(String, usize)], name: &str) -> String {
-        if owners.is_empty() {
-            return format!("{file_path}::{name}");
-        }
-        let scope: Vec<&str> = owners.iter().map(|(o, _)| o.as_str()).collect();
-        format!("{}::{}::{}", file_path, scope.join("::"), name)
-    }
-
-    fn rust_owner_opened_by(trimmed: &str) -> Option<String> {
-        // `mod foo;` declares a module in another file and opens no scope here,
-        // so it must not become an owner: doing so would file every symbol
-        // below it under a module whose body is somewhere else.
-        if trimmed.ends_with(';') {
-            return None;
-        }
-
-        let after_keyword = [
-            "impl",
-            "trait",
-            "pub trait",
-            "pub(crate) trait",
-            "mod",
-            "pub mod",
-            "pub(crate) mod",
-        ]
-        .iter()
-        // `implements_something()` also starts with `impl`. A declaration
-        // is followed by a space or by its generic list, never by more
-        // identifier.
-        .filter_map(|kw| trimmed.strip_prefix(*kw))
-        .find(|rest| rest.starts_with(' ') || rest.starts_with('<'))?;
-
-        let rest = Self::skip_angle_group(after_keyword.trim_start()).trim_start();
-        // `impl Trait for Type`: the methods belong to the type, which is what
-        // a caller changing one of them would name.
-        let target = match rest.rfind(" for ") {
-            Some(at) => &rest[at + " for ".len()..],
-            None => rest,
-        };
-
-        let tokens: Vec<&str> = target.split_whitespace().collect();
-        for tok in tokens {
-            let clean = tok
-                .trim_matches(|c: char| {
-                    c == '&' || c == '*' || c == '{' || c == '(' || c == ')' || c == ';'
-                })
-                .split('<')
-                .next()
-                .unwrap_or(tok)
-                .trim();
-            if clean.starts_with('\'') || clean == "mut" || clean == "const" || clean.is_empty() {
-                continue;
-            }
-            let ident = clean.rsplit("::").next().unwrap_or(clean).trim();
-            if Self::is_valid_identifier(ident) {
-                return Some(ident.to_string());
-            }
-        }
-        None
-    }
-
-    /// Everything after a leading generic list, with nesting counted.
-    fn skip_angle_group(s: &str) -> &str {
-        if !s.starts_with('<') {
-            return s;
-        }
-        let mut depth = 0usize;
-        for (i, c) in s.char_indices() {
-            match c {
-                '<' => depth += 1,
-                '>' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return &s[i + 1..];
-                    }
-                }
-                _ => {}
-            }
-        }
-        s
-    }
-
-    fn parse_python_content(&self, file_path: &str, content: &str, nodes_count: &mut usize) {
-        let mut imports = Vec::new();
-        let mut current_class = String::new();
-        let raw: Vec<&str> = content.lines().collect();
-
-        // Read from the stripped text like the rest. This parser matched the raw
-        // line after the others had stopped, so the example in a docstring was a
-        // declaration, and a line of it at the margin ended the body around it.
-        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
-        let stripped: Vec<&str> = clean.lines().collect();
-
-        for (line_no, line) in stripped.iter().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            // Stored, and split into names, as it was written.
-            let trimmed = raw.get(line_no).copied().unwrap_or("").trim();
-
-            let is_indented = line.starts_with(' ') || line.starts_with('\t');
-            if !is_indented && !trimmed.starts_with("class ") {
-                current_class.clear();
-            }
-
-            if trimmed.starts_with("import ") || trimmed.starts_with("from ") {
-                imports.push(trimmed.to_string());
-            } else if trimmed.starts_with("class ") {
-                let name = trimmed
-                    .replace("class ", "")
-                    .split('(')
-                    .next()
-                    .unwrap_or("")
-                    .replace(':', "")
-                    .trim()
-                    .to_string();
-                if Self::is_valid_identifier(&name) {
-                    current_class = name.clone();
-                    let symbol = format!("{}::{}", file_path, name);
-                    if trimmed.contains('(')
-                        && trimmed.contains(')')
-                        && let Some(bases_str) =
-                            trimmed.split('(').nth(1).and_then(|s| s.split(')').next())
-                    {
-                        for base in bases_str.split(',') {
-                            let base_clean = base.trim();
-                            let base_raw =
-                                base_clean.split('[').next().unwrap_or(base_clean).trim();
-                            let base_name =
-                                base_raw.split('.').next_back().unwrap_or(base_raw).trim();
-                            if Self::is_valid_identifier(base_name) {
-                                self.register_inheritance(&symbol, base_name);
-                                self.register_inheritance(&symbol, base_raw);
-                                self.register_inheritance(&name, base_name);
-                                self.register_inheritance(&name, base_raw);
-                            }
-                        }
-                    }
-                    let kind = if name.contains("Test") {
-                        "test"
-                    } else {
-                        "class"
-                    };
-                    self.index_node_at(
-                        &symbol,
-                        kind,
-                        trimmed,
-                        &Self::body_in(&raw, &stripped, line_no, true),
-                        imports.clone(),
-                        Some((line_no, line_no)),
-                    );
-                    *nodes_count += 1;
-                }
-            } else if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
-                let name = trimmed
-                    .split('(')
-                    .next()
-                    .unwrap_or("")
-                    .replace("async def ", "")
-                    .replace("def ", "")
-                    .trim()
-                    .to_string();
-
-                if Self::is_valid_identifier(&name) {
-                    let symbol = if is_indented && !current_class.is_empty() {
-                        format!("{}::{}::{}", file_path, current_class, name)
-                    } else {
-                        format!("{}::{}", file_path, name)
-                    };
-                    let is_test = name.starts_with("test_");
-                    let kind = if is_test { "test" } else { "function" };
-
-                    self.index_node_at(
-                        &symbol,
-                        kind,
-                        trimmed,
-                        &Self::body_in(&raw, &stripped, line_no, true),
-                        imports.clone(),
-                        Some((line_no, line_no)),
-                    );
-                    *nodes_count += 1;
-                }
-            }
-        }
-    }
-
-    fn parse_ts_js_content(&self, file_path: &str, content: &str, nodes_count: &mut usize) {
-        let mut imports = Vec::new();
-
-        // What counts as a declaration is read from the stripped text. Matching
-        // the raw line indexed `function ghost()` written inside a string, which
-        // is how a fixture in a test file became a symbol and made a real name
-        // ambiguous. The other parsers already avoided this; TypeScript was the
-        // one that did not. The raw line is still what gets stored, so a
-        // signature keeps any string the declaration genuinely contains.
-        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
-        let stripped: Vec<&str> = clean.lines().collect();
-        let raw: Vec<&str> = content.lines().collect();
-
-        for (line_no, line) in content.lines().enumerate() {
-            let trimmed = line.trim();
-            let decl = stripped.get(line_no).copied().unwrap_or("").trim();
-            if decl.starts_with("import ") {
-                imports.push(trimmed.to_string());
-            } else if decl.contains("function ")
-                || decl.starts_with("export function ")
-                || decl.starts_with("export async function ")
-                || decl.starts_with("async function ")
-            {
-                let name = decl
-                    .split('(')
-                    .next()
-                    .unwrap_or("")
-                    .split("function ")
-                    .last()
-                    .unwrap_or("")
-                    .split('<')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-
-                if !name.is_empty() && Self::is_valid_identifier(&name) {
-                    let symbol = format!("{}::{}", file_path, name);
-                    let is_test = name.starts_with("test")
-                        || file_path.contains("test")
-                        || file_path.contains("spec");
-                    let kind = if is_test { "test" } else { "function" };
-
-                    self.index_node_at(
-                        &symbol,
-                        kind,
-                        trimmed,
-                        &Self::body_of(&raw, &stripped, line_no),
-                        imports.clone(),
-                        Some((line_no, line_no)),
-                    );
-                    *nodes_count += 1;
-                }
-            } else if decl.starts_with("class ")
-                || decl.starts_with("export class ")
-                || decl.starts_with("export default class ")
-            {
-                let name = decl
-                    .split("class ")
-                    .last()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .split('<')
-                    .next()
-                    .unwrap_or("")
-                    .replace('{', "")
-                    .trim()
-                    .to_string();
-
-                if !name.is_empty() && Self::is_valid_identifier(&name) {
-                    let symbol = format!("{}::{}", file_path, name);
-                    let tokens: Vec<&str> = decl.split_whitespace().collect();
-                    let mut in_ext_or_impl = false;
-                    for &t in &tokens {
-                        let clean = t.trim_matches(|c: char| {
-                            c == '{' || c == ',' || c == ';' || c == '(' || c == ')'
-                        });
-                        let base = clean.split('<').next().unwrap_or(clean).trim();
-                        let base_ident = base.split('.').next_back().unwrap_or(base).trim();
-                        if t == "extends" || t == "implements" {
-                            in_ext_or_impl = true;
-                        } else if in_ext_or_impl && Self::is_valid_identifier(base_ident) {
-                            self.register_inheritance(&symbol, base);
-                            self.register_inheritance(&symbol, base_ident);
-                            self.register_inheritance(&name, base);
-                            self.register_inheritance(&name, base_ident);
-                        }
-                    }
-
-                    self.index_node_at(
-                        &symbol,
-                        "class",
-                        trimmed,
-                        &Self::body_of(&raw, &stripped, line_no),
-                        imports.clone(),
-                        Some((line_no, line_no)),
-                    );
-                    *nodes_count += 1;
-                }
-            } else if decl.starts_with("interface ")
-                || decl.starts_with("export interface ")
-                || decl.starts_with("export default interface ")
-            {
-                let name = decl
-                    .split("interface ")
-                    .last()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .split('<')
-                    .next()
-                    .unwrap_or("")
-                    .replace('{', "")
-                    .trim()
-                    .to_string();
-
-                if !name.is_empty() && Self::is_valid_identifier(&name) {
-                    let symbol = format!("{}::{}", file_path, name);
-                    let tokens: Vec<&str> = decl.split_whitespace().collect();
-                    let mut in_ext = false;
-                    for &t in &tokens {
-                        let clean = t.trim_matches(|c: char| {
-                            c == '{' || c == ',' || c == ';' || c == '(' || c == ')'
-                        });
-                        let base = clean.split('<').next().unwrap_or(clean).trim();
-                        let base_ident = base.split('.').next_back().unwrap_or(base).trim();
-                        if t == "extends" {
-                            in_ext = true;
-                        } else if in_ext && Self::is_valid_identifier(base_ident) {
-                            self.register_inheritance(&symbol, base);
-                            self.register_inheritance(&symbol, base_ident);
-                            self.register_inheritance(&name, base);
-                            self.register_inheritance(&name, base_ident);
-                        }
-                    }
-
-                    self.index_node_at(
-                        &symbol,
-                        "interface",
-                        trimmed,
-                        &Self::body_of(&raw, &stripped, line_no),
-                        imports.clone(),
-                        Some((line_no, line_no)),
-                    );
-                    *nodes_count += 1;
-                }
-            } else if decl.starts_with("type ") || decl.starts_with("export type ") {
-                let name = decl
-                    .split("type ")
-                    .last()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .split('<')
-                    .next()
-                    .unwrap_or("")
-                    .split('=')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-
-                if !name.is_empty() && Self::is_valid_identifier(&name) {
-                    let symbol = format!("{}::{}", file_path, name);
-                    self.index_node_at(
-                        &symbol,
-                        "type",
-                        trimmed,
-                        &Self::body_of(&raw, &stripped, line_no),
-                        imports.clone(),
-                        Some((line_no, line_no)),
-                    );
-                    *nodes_count += 1;
-                }
-            } else if decl.starts_with("enum ")
-                || decl.starts_with("export enum ")
-                || decl.starts_with("const enum ")
-                || decl.starts_with("export const enum ")
-            {
-                let name = decl
-                    .split("enum ")
-                    .last()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .replace('{', "")
-                    .trim()
-                    .to_string();
-
-                if !name.is_empty() && Self::is_valid_identifier(&name) {
-                    let symbol = format!("{}::{}", file_path, name);
-                    self.index_node_at(
-                        &symbol,
-                        "enum",
-                        trimmed,
-                        &Self::body_of(&raw, &stripped, line_no),
-                        imports.clone(),
-                        Some((line_no, line_no)),
-                    );
-                    *nodes_count += 1;
-                }
-            } else if (decl.starts_with("const ")
-                || decl.starts_with("export const ")
-                || decl.starts_with("let ")
-                || decl.starts_with("export let "))
-                && (decl.contains("=>")
-                    || decl.contains("= function")
-                    || decl.contains("= async function"))
-            {
-                let after_kw = if decl.contains("const ") {
-                    decl.split("const ").last().unwrap_or("")
-                } else {
-                    decl.split("let ").last().unwrap_or("")
-                };
-                let name = after_kw
-                    .split(':')
-                    .next()
-                    .unwrap_or("")
-                    .split('=')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-
-                if !name.is_empty() && Self::is_valid_identifier(&name) {
-                    let symbol = format!("{}::{}", file_path, name);
-                    let is_test = name.starts_with("test")
-                        || file_path.contains("test")
-                        || file_path.contains("spec");
-                    let kind = if is_test { "test" } else { "function" };
-
-                    self.index_node_at(
-                        &symbol,
-                        kind,
-                        trimmed,
-                        &Self::body_of(&raw, &stripped, line_no),
-                        imports.clone(),
-                        Some((line_no, line_no)),
-                    );
-                    *nodes_count += 1;
-                }
-            }
-        }
-    }
-
-    /// The receiver type and the method name on a Go `func` line.
-    ///
-    /// `func (a *Alpha) Search(q string) bool` is a method on `Alpha`. Taking
-    /// everything before the first `(` as the name gives the empty string here,
-    /// which is why methods were skipped entirely and a Go codebase held
-    /// package-level free functions and nothing else.
-    fn go_receiver_and_name(after_func: &str) -> (Option<String>, String) {
-        let rest = after_func.trim_start();
-        let Some(inner) = rest.strip_prefix('(') else {
-            let name = rest
-                .split('(')
-                .next()
-                .unwrap_or("")
-                .split('[')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            return (None, name);
-        };
-
-        let Some(end) = inner.find(')') else {
-            return (None, String::new());
-        };
-        // `a *Alpha` or `Alpha` or `s *Stack[T]`: the type is the last word, and a pointer
-        // receiver is the same type as a value one.
-        let raw_receiver = inner[..end]
-            .split_whitespace()
-            .next_back()
-            .unwrap_or("")
-            .trim_start_matches('*');
-        let receiver = raw_receiver
-            .split('[')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let name = inner[end + 1..]
-            .split('(')
-            .next()
-            .unwrap_or("")
-            .split('[')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-
-        let owner = Self::is_valid_identifier(&receiver).then_some(receiver);
-        (owner, name)
-    }
-
-    fn parse_go_content(&self, file_path: &str, content: &str, nodes_count: &mut usize) {
-        // Declarations are read from the stripped text for the same reason as
-        // every other parser: source written inside a string is not a
-        // declaration.
-        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
-        let stripped: Vec<&str> = clean.lines().collect();
-        let raw: Vec<&str> = content.lines().collect();
-
-        for (line_no, line) in content.lines().enumerate() {
-            let trimmed = line.trim();
-            let decl = stripped.get(line_no).copied().unwrap_or("").trim();
-
-            if let Some(after_func) = decl.strip_prefix("func ") {
-                let (owner, name) = Self::go_receiver_and_name(after_func);
-                if !Self::is_valid_identifier(&name) {
-                    continue;
-                }
-                let symbol = match &owner {
-                    Some(recv) => format!("{file_path}::{recv}::{name}"),
-                    None => format!("{file_path}::{name}"),
-                };
-                // Go's convention, and what `go test` runs.
-                let kind = if name.starts_with("Test") {
-                    "test"
-                } else {
-                    "function"
-                };
-                self.index_node_at(
-                    &symbol,
-                    kind,
-                    trimmed,
-                    &Self::body_of(&raw, &stripped, line_no),
-                    vec![],
-                    Some((line_no, line_no)),
-                );
-                *nodes_count += 1;
-            } else if let Some(after_type) = decl.strip_prefix("type ") {
-                // `type Alpha struct {` and `type Reader interface {`. A type
-                // alias, `type Meters float64`, is a declaration too and is
-                // indexed as one rather than being dropped for lacking a
-                // keyword.
-                let name = after_type
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .split('[')
-                    .next()
-                    .unwrap_or("")
-                    .trim_end_matches('{')
-                    .trim();
-                if !Self::is_valid_identifier(name) {
-                    continue;
-                }
-                let kind = if after_type.contains("interface") {
-                    "interface"
-                } else if after_type.contains("struct") {
-                    "struct"
-                } else {
-                    "type"
-                };
-                let symbol = format!("{file_path}::{name}");
-                self.index_node_at(
-                    &symbol,
-                    kind,
-                    trimmed,
-                    &Self::body_of(&raw, &stripped, line_no),
-                    vec![],
-                    Some((line_no, line_no)),
-                );
-                *nodes_count += 1;
-            }
-        }
-    }
-
     /// Identifiers appearing immediately before an opening parenthesis, i.e. the
     /// methods a file calls. Derived from already comment- and string-stripped
     /// source, so a name mentioned only in prose never reaches this set.
     fn extract_call_names(clean_code: &str) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
-        let bytes = clean_code.as_bytes();
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut start: Option<usize> = None;
 
-        for (i, &b) in bytes.iter().enumerate() {
-            let c = b as char;
+        for (i, c) in clean_code.char_indices() {
             if c.is_alphanumeric() || c == '_' || c == '$' {
-                if start.is_none() {
-                    start = Some(i);
-                }
+                start.get_or_insert(i);
                 continue;
             }
 
@@ -3955,244 +2566,13 @@ impl AstIndex {
                 && c == '('
             {
                 let name = &clean_code[s0..i];
-                if !name.is_empty()
-                    && !name.chars().next().unwrap().is_ascii_digit()
-                    && !names.iter().any(|n| n == name)
-                {
+                if !name.starts_with(|c: char| c.is_ascii_digit()) && seen.insert(name) {
                     names.push(name.to_string());
                 }
             }
         }
 
         names
-    }
-
-    fn parse_c_cpp_content(&self, file_path: &str, content: &str, nodes_count: &mut usize) {
-        let clean = Self::strip_comments_and_strings(content, Self::extension_of(file_path));
-        let stripped: Vec<&str> = clean.lines().collect();
-        let raw: Vec<&str> = content.lines().collect();
-
-        let mut includes = Vec::new();
-        let mut scope_stack: Vec<(String, usize)> = Vec::new();
-        let mut depth = 0usize;
-
-        for (line_no, line) in content.lines().enumerate() {
-            let trimmed = line.trim();
-            let decl = stripped.get(line_no).copied().unwrap_or("").trim();
-            let opens = decl.matches('{').count();
-            let closes = decl.matches('}').count();
-
-            if decl.starts_with("#include ") {
-                includes.push(trimmed.to_string());
-            } else if !decl.starts_with('#')
-                && !decl.starts_with("using ")
-                && !decl.starts_with("typedef ")
-            {
-                if decl.starts_with("namespace ") {
-                    let name = decl
-                        .split("namespace ")
-                        .last()
-                        .unwrap_or("")
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .replace('{', "")
-                        .trim()
-                        .to_string();
-                    if !name.is_empty() && name.split("::").all(Self::is_valid_identifier) {
-                        scope_stack.push((name, depth + opens.max(1)));
-                    }
-                } else if (!decl.contains('(')
-                    || decl.starts_with("class ")
-                    || decl.starts_with("struct ")
-                    || decl.starts_with("enum ")
-                    || decl.starts_with("template"))
-                    && (decl.contains("class ")
-                        || decl.contains("struct ")
-                        || decl.contains("enum "))
-                    && !decl.contains("return ")
-                    && (!decl.contains('(')
-                        || decl.contains('{')
-                            && decl.find('{').unwrap_or(0) < decl.find('(').unwrap_or(usize::MAX))
-                {
-                    let kind = if decl.contains("class ") {
-                        "class"
-                    } else if decl.contains("enum ") {
-                        "enum"
-                    } else {
-                        "struct"
-                    };
-
-                    let after_kw = if decl.contains("class ") {
-                        decl.split("class ").last().unwrap_or("")
-                    } else if decl.contains("enum ") {
-                        decl.split("enum ").last().unwrap_or("")
-                    } else {
-                        decl.split("struct ").last().unwrap_or("")
-                    };
-
-                    let name = after_kw
-                        .split(':')
-                        .next()
-                        .unwrap_or("")
-                        .split('{')
-                        .next()
-                        .unwrap_or("")
-                        .split(';')
-                        .next()
-                        .unwrap_or("")
-                        .split('<')
-                        .next()
-                        .unwrap_or("")
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-
-                    if !name.is_empty() && Self::is_valid_identifier(&name) {
-                        let prefix = scope_stack
-                            .iter()
-                            .map(|(s, _)| s.as_str())
-                            .collect::<Vec<_>>()
-                            .join("::");
-                        let symbol = if prefix.is_empty() {
-                            format!("{}::{}", file_path, name)
-                        } else {
-                            format!("{}::{}::{}", file_path, prefix, name)
-                        };
-
-                        if after_kw.contains(':')
-                            && let Some(bases_part) = after_kw.split(':').nth(1)
-                        {
-                            let bases_clean = bases_part
-                                .split('{')
-                                .next()
-                                .unwrap_or(bases_part)
-                                .split(';')
-                                .next()
-                                .unwrap_or(bases_part);
-                            for base_entry in bases_clean.split(',') {
-                                let base_words: Vec<&str> = base_entry.split_whitespace().collect();
-                                for w in base_words {
-                                    let clean_w = w.trim_matches(|c: char| {
-                                        c == '{'
-                                            || c == ';'
-                                            || c == ','
-                                            || c == '<'
-                                            || c == '>'
-                                            || c == '('
-                                            || c == ')'
-                                    });
-                                    let base_ident = clean_w
-                                        .split('<')
-                                        .next()
-                                        .unwrap_or(clean_w)
-                                        .split('.')
-                                        .next_back()
-                                        .unwrap_or(clean_w)
-                                        .trim();
-                                    if clean_w != "public"
-                                        && clean_w != "protected"
-                                        && clean_w != "private"
-                                        && clean_w != "virtual"
-                                        && clean_w != "internal"
-                                        && Self::is_valid_identifier(base_ident)
-                                    {
-                                        self.register_inheritance(&symbol, clean_w);
-                                        self.register_inheritance(&symbol, base_ident);
-                                        self.register_inheritance(&name, clean_w);
-                                        self.register_inheritance(&name, base_ident);
-                                    }
-                                }
-                            }
-                        }
-
-                        self.index_node_at(
-                            &symbol,
-                            kind,
-                            trimmed,
-                            &Self::body_of(&raw, &stripped, line_no),
-                            includes.clone(),
-                            Some((line_no, line_no)),
-                        );
-                        *nodes_count += 1;
-
-                        if opens > closes && (kind == "class" || kind == "struct") {
-                            scope_stack.push((name, depth + opens.max(1)));
-                        }
-                    }
-                } else if decl.contains('(')
-                    && (opens > 0 || decl.ends_with(';') || decl.contains("->"))
-                {
-                    let before_paren = decl.split('(').next().unwrap_or("").trim();
-                    let raw_token = before_paren
-                        .split_whitespace()
-                        .last()
-                        .unwrap_or("")
-                        .trim_start_matches('*')
-                        .trim_start_matches('&');
-
-                    let is_reserved = matches!(
-                        raw_token,
-                        "if" | "while" | "for" | "switch" | "catch" | "return" | "sizeof"
-                    );
-
-                    if !is_reserved && !raw_token.is_empty() {
-                        let name = if before_paren.contains("operator") {
-                            let op_part =
-                                before_paren.split("operator").last().unwrap_or("").trim();
-                            format!("operator{}", op_part)
-                        } else {
-                            raw_token.to_string()
-                        };
-
-                        let name_parts: Vec<&str> = name.split("::").collect();
-                        let all_valid = name_parts
-                            .iter()
-                            .all(|p| p.starts_with("operator") || Self::is_valid_identifier(p));
-
-                        if all_valid {
-                            let prefix = scope_stack
-                                .iter()
-                                .map(|(s, _)| s.as_str())
-                                .collect::<Vec<_>>()
-                                .join("::");
-                            let symbol = if prefix.is_empty() {
-                                format!("{}::{}", file_path, name)
-                            } else {
-                                format!("{}::{}::{}", file_path, prefix, name)
-                            };
-
-                            let is_test = name.starts_with("test_")
-                                || name.starts_with("Test")
-                                || file_path.contains("test");
-                            let kind = if is_test { "test" } else { "function" };
-
-                            self.index_node_at(
-                                &symbol,
-                                kind,
-                                trimmed,
-                                &Self::body_of(&raw, &stripped, line_no),
-                                includes.clone(),
-                                Some((line_no, line_no)),
-                            );
-                            *nodes_count += 1;
-                        }
-                    }
-                }
-            }
-
-            depth += opens;
-            depth = depth.saturating_sub(closes);
-            while let Some((_, closes_at)) = scope_stack.last() {
-                if depth < *closes_at {
-                    scope_stack.pop();
-                } else {
-                    break;
-                }
-            }
-        }
     }
 
     /// Parse an index file.
@@ -4317,7 +2697,6 @@ impl AstIndex {
             payload.nodes.remove(symbol);
         }
         for file in self.forgotten_files.read().unwrap().iter() {
-            payload.file_call_names.remove(file);
             payload.file_to_symbols.remove(file);
         }
 
@@ -4330,8 +2709,6 @@ impl AstIndex {
                 .map(|root| portable_root(root, &workspace))
                 .collect();
             if theirs.keys().all(|root| known.contains(root)) {
-                payload.method_return_types.clear();
-                payload.file_call_names.clear();
                 payload.type_hierarchy.clear();
                 payload.interface_implementors.clear();
                 payload.di_consumers.clear();
@@ -4341,12 +2718,6 @@ impl AstIndex {
 
         payload.format_version = INDEX_FORMAT_VERSION;
         payload.nodes.extend(self.nodes.read().unwrap().clone());
-        payload
-            .method_return_types
-            .extend(self.method_return_types.read().unwrap().clone());
-        payload
-            .file_call_names
-            .extend(self.file_call_names.read().unwrap().clone());
         payload
             .file_to_symbols
             .extend(self.file_to_symbols.read().unwrap().clone());
@@ -4503,8 +2874,6 @@ impl AstIndex {
             reverse_deps: RwLock::new(HashMap::new()),
             cas_cache: RwLock::new(HashMap::new()),
             zoekt_index: RwLock::new(zoekt),
-            method_return_types: RwLock::new(payload.method_return_types),
-            file_call_names: RwLock::new(payload.file_call_names),
             file_to_symbols: RwLock::new(payload.file_to_symbols),
             type_hierarchy: RwLock::new(payload.type_hierarchy),
             interface_implementors: RwLock::new(interface_implementors),
@@ -4515,13 +2884,20 @@ impl AstIndex {
             scan_root: RwLock::new(Some(workspace)),
             file_roots: RwLock::new(file_roots),
             symbol_to_file: RwLock::new(symbol_to_file),
-            // Both are scan-scoped. A loaded index already carries the edges
+            // These are scan-scoped. A loaded index already carries the edges
             // they were used to produce, in the nodes' own dependencies.
             symbol_lines: RwLock::new(HashMap::new()),
             pending_refs: RwLock::new(HashMap::new()),
+            extents: RwLock::new(HashMap::new()),
+            gives: RwLock::new(HashMap::new()),
+            modules: RwLock::new(HashMap::new()),
+            go_files: RwLock::new(HashMap::new()),
+            rust_files: RwLock::new(HashMap::new()),
             sources: RwLock::new(sources),
             recorded: RwLock::new(payload.recorded.into_iter().collect()),
             saved_as: RwLock::new(saved_as),
+            loads: RwLock::new(None),
+            services: RwLock::new(Vec::new()),
         };
         index.rebuild_reverse_deps();
         Ok(index)
@@ -4918,7 +3294,8 @@ impl AstIndex {
             }
 
             for dependency in &node.dependencies {
-                let name = dependency.trim();
+                // `a.Large::` stands for all of `a.Large`.
+                let name = dependency.trim().trim_end_matches("::");
                 if name.is_empty() {
                     continue;
                 }
@@ -4987,11 +3364,7 @@ impl AstIndex {
         if nodes.contains_key(name) {
             return Resolution::One(name.to_string());
         }
-        let mut matches: Vec<String> = nodes
-            .keys()
-            .filter(|k| Self::is_suffix_match(k, name))
-            .cloned()
-            .collect();
+        let mut matches: Vec<String> = Self::keys_named(nodes, name).into_iter().cloned().collect();
 
         // A `crate::`, `self::` or `super::` path names something in this tree
         // by definition, so failing to match one must not be read as "outside".
@@ -5291,11 +3664,9 @@ mod stripping {
 
     /// Stripping must not move a line.
     ///
-    /// Two things read the result by line number: `record_references` charges a
-    /// call to the last symbol declared above it, and `parse_rust_content`
-    /// counts braces to know which type a method belongs to. A swallowed
-    /// newline files everything below it under the wrong symbol, silently and
-    /// for the rest of the file.
+    /// The result is read by line number: `record_references` charges a call to
+    /// the symbol whose lines it is on. A swallowed newline files everything
+    /// below it under the wrong symbol, silently and for the rest of the file.
     #[test]
     fn stripping_preserves_every_line() {
         let cases: [(&str, &str, &str); 7] = [

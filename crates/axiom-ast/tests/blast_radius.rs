@@ -293,7 +293,7 @@ fn two_methods_of_the_same_name_in_one_file_are_two_symbols() {
         alpha
             .dependencies
             .iter()
-            .any(|d| d == "looks_like_a_pattern"),
+            .any(|d| d == "engine.rs::looks_like_a_pattern"),
         "Alpha::search calls looks_like_a_pattern, so the call must be recorded; got {:?}",
         alpha.dependencies
     );
@@ -305,7 +305,7 @@ fn two_methods_of_the_same_name_in_one_file_are_two_symbols() {
         !beta
             .dependencies
             .iter()
-            .any(|d| d == "looks_like_a_pattern"),
+            .any(|d| d == "engine.rs::looks_like_a_pattern"),
         "Beta::search does not call it; got {:?}",
         beta.dependencies
     );
@@ -405,18 +405,20 @@ fn a_lifetime_does_not_shift_every_line_below_it() {
     let index = AstIndex::new();
     index.scan_directory(dir.path()).expect("scan");
 
+    let depends = |on: &axiom_proto::AstNode, name: &str| {
+        let key = format!("holder.rs::{name}");
+        on.dependencies.contains(&key)
+    };
     let first = index.get_symbol("first_caller").expect("first_caller");
     assert!(
-        first.dependencies.contains(&"only_alpha".to_string())
-            && !first.dependencies.contains(&"only_beta".to_string()),
+        depends(&first, "only_alpha") && !depends(&first, "only_beta"),
         "first_caller calls only_alpha and not only_beta: {:?}",
         first.dependencies
     );
 
     let second = index.get_symbol("second_caller").expect("second_caller");
     assert!(
-        second.dependencies.contains(&"only_beta".to_string())
-            && !second.dependencies.contains(&"only_alpha".to_string()),
+        depends(&second, "only_beta") && !depends(&second, "only_alpha"),
         "second_caller calls only_beta and not only_alpha: {:?}",
         second.dependencies
     );

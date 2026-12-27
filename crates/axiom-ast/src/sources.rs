@@ -4,6 +4,7 @@ use crate::AstIndex;
 use crate::drift::{real_path, stays_below_root, without_prefix};
 use ignore::WalkState;
 use rayon::prelude::*;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -32,6 +33,35 @@ pub struct Listing {
 pub(crate) fn inside(root: &Path, key: &str) -> Option<PathBuf> {
     let path = root.join(key);
     (stays_below_root(key) && resolves_inside(root, &path)).then_some(path)
+}
+
+/// The directory that a file or a directory is in, which for one at the root is `""`.
+pub(crate) fn above(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(above, _)| above)
+}
+
+/// The text of each file called `name` that is in a directory of these files, or in one
+/// above it, by that directory. For what says how a language finds its packages.
+pub(crate) fn beside<'a>(
+    root: &Path,
+    files: impl Iterator<Item = &'a str>,
+    name: &str,
+) -> Vec<(String, String)> {
+    let mut directories: BTreeSet<&str> = BTreeSet::new();
+    for file in files {
+        let mut directory = above(file);
+        while directories.insert(directory) && !directory.is_empty() {
+            directory = above(directory);
+        }
+    }
+    let read = |directory: &str| {
+        let key = format!("{directory}/{name}");
+        let text = std::fs::read_to_string(inside(root, key.trim_start_matches('/'))?).ok()?;
+        Some((directory.to_string(), text))
+    };
+    let mut found: Vec<_> = directories.into_par_iter().filter_map(read).collect();
+    found.sort();
+    found
 }
 
 fn resolves_inside(root: &Path, path: &Path) -> bool {
@@ -75,11 +105,59 @@ pub(crate) fn files_named<'a>(
     files
 }
 
+/// Directories that a tool writes, or that others wrote, and that can be somebody's own
+/// module or package as well.
+const OUTPUT_DIRS: &[&str] = &["build", "dist", "target", "vendor"];
+
+/// Whether a directory with such a name has source in it: it is in a directory of source,
+/// and there is nothing beside it that a tool goes by.
+fn is_module(root: &Path, path: &Path) -> bool {
+    const MANIFESTS: &[&str] = &[
+        "build.gradle",
+        "build.gradle.kts",
+        "Cargo.toml",
+        "CMakeLists.txt",
+        "composer.json",
+        "go.mod",
+        "Makefile",
+        "package.json",
+        "pom.xml",
+        "pyproject.toml",
+        "setup.py",
+    ];
+    let above = path.strip_prefix(root).ok().and_then(Path::parent);
+    let mut names = above.into_iter().flatten();
+    let is_in_source = names.any(|name| name == "src" || name == "test" || name == "tests");
+    is_in_source
+        && !MANIFESTS
+            .iter()
+            .any(|name| path.with_file_name(name).exists())
+}
+
+/// Whether the walk goes into a directory with this name and path.
+fn is_entered(root: &Path, name: &str, path: &Path) -> bool {
+    !(name.starts_with('.')
+        || AstIndex::SKIP_DIRS.contains(&name)
+        || OUTPUT_DIRS.contains(&name) && !is_module(root, path))
+}
+
+/// Whether a scan of `root` would come by a file with this key, which may be gone. What a
+/// `.gitignore` names is not looked up.
+pub(crate) fn is_on_the_way(root: &Path, key: &str) -> bool {
+    let mut path = root.to_path_buf();
+    let directories = above(key).split('/').filter(|name| !name.is_empty());
+    let mut directories = directories.map(|name| {
+        path.push(name);
+        is_entered(root, name, &path)
+    });
+    directories.all(|is_entered| is_entered)
+}
+
 /// Every source file under `root`. The one walk there is: a scan,
 /// the fingerprint `axiom watch` polls and the check for a stale index have to
 /// mean the same files.
 ///
-/// `SKIP_DIRS`, hidden directories and whatever the project's own `.gitignore`
+/// `SKIP_DIRS`, `OUTPUT_DIRS`, hidden directories and whatever the project's own `.gitignore`
 /// and `.ignore` files name are left out, with `.ignore` deciding where the two
 /// disagree. They hold when the tree is not a git checkout too, so that a copy
 /// of it has the same index. The user's global git excludes are not read: they
@@ -108,6 +186,7 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
             out
         }
     };
+    let below = root.to_path_buf();
     let walk = ignore::WalkBuilder::new(root)
         .standard_filters(false)
         .parents(true)
@@ -122,7 +201,7 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
             }
             let name = entry.file_name().to_string_lossy();
             let skipped = entry.file_type().is_some_and(|kind| kind.is_dir())
-                && (name.starts_with('.') || AstIndex::SKIP_DIRS.contains(&name.as_ref()));
+                && !is_entered(&below, &name, entry.path());
             !skipped && !leads_out(entry)
         })
         .build_parallel();

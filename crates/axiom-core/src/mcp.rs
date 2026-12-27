@@ -69,7 +69,10 @@ happened and passed, and says whether axiom ran it or an agent reported it.
 
 axiom_apply_mutation records a Tree-CRDT change. With write_source it changes, adds \
 or deletes a symbol in its file, and keeps what other agents wrote there meanwhile. \
-axiom_search_regex searches source text.";
+axiom_search_regex searches source text.
+
+Before a change is finished, axiom_affected_tests names every test that the whole diff \
+can make fail, with the commands that run them. It says so when only a full run will do.";
 
 /// The identity a caller asked to be recorded as, or an error naming the field.
 ///
@@ -133,8 +136,18 @@ pub fn find_axiom_dir() -> PathBuf {
     PathBuf::from(".axiom")
 }
 
+/// The ledger of the workspace around the working directory: the nearest `.axiom` with a
+/// ledger or an index in it. One with an index and no ledger has attested nothing, and the
+/// ledger of a directory further out does not speak for it.
 pub fn attestation_ledger_path() -> PathBuf {
-    find_axiom_dir().join("attestations.json")
+    let is_workspace = |dir: &&std::path::Path| {
+        let holds = |name: &str| dir.join(name).is_file();
+        holds(".axiom/attestations.json") || holds(".axiom/index.json")
+    };
+    let here = std::env::current_dir().unwrap_or_default();
+    let nearest = here.ancestors().find(is_workspace);
+    let dir = nearest.map_or_else(find_axiom_dir, |dir| dir.join(".axiom"));
+    dir.join("attestations.json")
 }
 
 /// Every attestation issued so far. A missing ledger is an empty one: nothing
@@ -149,20 +162,40 @@ pub fn load_attestations_from(path: &std::path::Path) -> Result<Vec<ProvenanceAt
     read_log(path)
 }
 
+/// The records in the text of a ledger, or `None` when it has content and no record can be
+/// read from it.
+pub fn parse_attestations(text: &str) -> Option<Vec<ProvenanceAttestation>> {
+    let records = parse_records(text)?;
+    (!records.is_empty() || text.trim().is_empty()).then_some(records)
+}
+
 /// Every record in a log another process may be appending to. A missing or blank
 /// file is an empty log. One with content that yields no record is damaged, and
 /// is an error rather than an empty log, because the callers go on to write.
+///
+/// What is read is judged by itself, a few times over: a torn append is whole a
+/// moment later. The file must not be looked for in one step and read in the next.
+/// The first record of another agent can arrive between the two, and a log that
+/// was missing and then had content was taken for a damaged one.
 fn read_log<T: DeserializeOwned>(path: &std::path::Path) -> Result<Vec<T>> {
-    if let Some(records) = load_records(path) {
-        return Ok(records);
-    }
-    match std::fs::read_to_string(path) {
-        Ok(raw) if raw.trim().is_empty() => Ok(Vec::new()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Ok(_) => anyhow::bail!(
-            "{path:?} exists but no records could be read from it. Restore it, or move it aside to start a new one."
-        ),
-        Err(e) => anyhow::bail!("{path:?} could not be read: {e}"),
+    let mut attempt = 0;
+    loop {
+        let why = match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => format!("could not be read: {e}"),
+            Ok(raw) => match parse_records::<T>(&raw) {
+                Some(records) if !records.is_empty() || raw.trim().is_empty() => {
+                    return Ok(records);
+                }
+                _ => "exists but no records could be read from it. Restore it, or move it aside to start a new one."
+                    .to_string(),
+            },
+        };
+        attempt += 1;
+        if attempt > 5 {
+            anyhow::bail!("{path:?} {why}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2 * attempt));
     }
 }
 
@@ -188,36 +221,6 @@ fn parse_records<T: DeserializeOwned>(raw: &str) -> Option<Vec<T>> {
             .filter_map(|l| serde_json::from_str::<T>(l).ok())
             .collect(),
     )
-}
-
-/// Read a record file that another agent may be writing as we look at it, with
-/// brief retries. Under a lock the read is clean; `verify` and startup read
-/// without one, where a torn append can be caught and is settled by a retry.
-///
-/// `None` means the file is missing or empty. `Some(records)` may be empty for
-/// an empty file. A non-empty file that yields no records is corruption, and is
-/// returned as `None` so a caller wrapping it in a `Result` can say so.
-fn load_records<T: DeserializeOwned>(path: &std::path::Path) -> Option<Vec<T>> {
-    for attempt in 0..5 {
-        if !path.exists() {
-            return None;
-        }
-        match std::fs::read_to_string(path) {
-            Ok(raw) if raw.trim().is_empty() => return None,
-            Ok(raw) => match parse_records::<T>(&raw) {
-                Some(records) if !records.is_empty() => return Some(records),
-                // Non-empty file, nothing parsed: either mid-write, or corrupt.
-                _ => std::thread::sleep(std::time::Duration::from_millis(2 * (attempt + 1))),
-            },
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(2 * (attempt + 1))),
-        }
-    }
-    // After the retries, one last honest reading: parseable records if any, or
-    // None for a file that has content but yields none.
-    match std::fs::read_to_string(path).ok().as_deref() {
-        Some(raw) if !raw.trim().is_empty() => parse_records::<T>(raw).filter(|r| !r.is_empty()),
-        _ => None,
-    }
 }
 
 /// Does this file still hold a whole-file JSON array, the pre-JSONL format?
@@ -548,7 +551,7 @@ pub struct SourceWrite {
 
 /// Every source write recorded so far. A missing log is an empty one.
 pub fn load_source_writes(path: &std::path::Path) -> Vec<SourceWrite> {
-    load_records(path).unwrap_or_default()
+    read_log(path).unwrap_or_default()
 }
 
 /// An in-memory speculative mutation overlay before disk persistence or CRDT commit.
@@ -1172,7 +1175,7 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_get_blast_radius",
-                            "description": "The tests that reach a symbol, so a change can be checked without running everything. impacted_tests holds what to run: direct dependents, and tests reaching the symbol through an accessor. tests_by_depth also lists tests that reach it through another class, at depth 2 and beyond, which are not in impacted_tests because including them costs more precision than it gains; widen max_depth to move them into the answer. causal_paths provides the propagation path from target symbol to each test. An empty result means none were found in the index, which is not the same as nothing being affected. It is what to run first, not proof that nothing else breaks: run the whole suite before the change is finished.",
+                            "description": "The tests that reach a symbol, so a change can be checked without running everything. impacted_tests holds what to run: direct dependents, and tests reaching the symbol through an accessor. tests_by_depth also lists tests that reach it through another class, at depth 2 and beyond, which are not in impacted_tests because including them costs more precision than it gains; widen max_depth to move them into the answer. causal_paths provides the propagation path from target symbol to each test. An empty result means none were found in the index, which is not the same as nothing being affected. It is what to run first after one edit, not proof that nothing else breaks: ask axiom_affected_tests before the change is finished.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -1180,6 +1183,16 @@ impl AxiomMcpServer {
                                     "max_depth": { "type": "integer", "default": 1, "description": "Graph traversal depth (default 1 for targeted direct dependents)" }
                                 },
                                 "required": ["symbol_path"]
+                            }
+                        },
+                        {
+                            "name": "axiom_affected_tests",
+                            "description": "Every test that a change can make fail, so that the others can be left out. The change is all that is different between a git revision and the files as they are now, committed or not, untracked files included. Each changed line is charged to its symbol, or to everything in its file when it is in none, and those are followed as far as they go, in the code from before as well for what was removed. commands runs the tests: use those as they are, with axiom_run_tests. Where shown_in_part counts more of them than there are here, `axiom affected --format commands` prints all. When run_everything is true, run_everything_because says what could not be followed, such as a manifest, a data file nothing names or a language that is not read, and commands runs the whole suite. changed_and_untested lists changed symbols that no test leads to, which a green run says nothing about. recording is there when `axiom record` kept what each test of a Java project ran, and says how many tests that left out and added, or why it was not used. It follows the code as written: a test that gets to it by a name put together at run time, a network or a database is not seen.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "since": { "type": "string", "default": "HEAD", "description": "The git revision to compare with: HEAD for what is not committed yet, main or origin/main for a branch. A branch is compared with the commit where it left that revision" }
+                                }
                             }
                         },
                         {
@@ -1264,7 +1277,7 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_run_tests",
-                            "description": "Run the project's own test command and record the outcome so a provenance record can rest on it. Unlike axiom_record_verification, axiom runs the command itself and observes the exit code, so the record says 'executed', not 'reported'. Build the command from the tests axiom_get_blast_radius named, so only the affected tests run: for example 'cargo test --test e2e_test search_modes', or 'pytest tests/test_gate.py::test_is_open'. The command runs in the workspace root with a confined environment, so it cannot read the signing key, and is killed with everything it started if it outruns AXIOM_TEST_TIMEOUT_SECS (default 600). A non-zero exit is recorded as a failed check; attesting against a failed check is refused. tests_executed is the number of tests the output says ran, or null when it gives none; a command that succeeds having run zero answers NO_TESTS_RAN and records nothing.",
+                            "description": "Run the project's own test command and record the outcome so a provenance record can rest on it. Unlike axiom_record_verification, axiom runs the command itself and observes the exit code, so the record says 'executed', not 'reported'. Take the command from axiom_affected_tests, or build it from the tests axiom_get_blast_radius named, so only the affected tests run: for example 'cargo test --test e2e_test search_modes', or 'pytest tests/test_gate.py::test_is_open'. The command runs in the workspace root with a confined environment, so it cannot read the signing key, and is killed with everything it started if it outruns AXIOM_TEST_TIMEOUT_SECS (default 600). A non-zero exit is recorded as a failed check; attesting against a failed check is refused. tests_executed is the number of tests the output says ran, or null when it gives none; a command that succeeds having run zero answers NO_TESTS_RAN and records nothing.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -1816,9 +1829,13 @@ impl AxiomMcpServer {
                     .as_ref()
                     .and_then(|node| self.ast_index.language_of_symbol(&node.symbol_path));
 
+                let edition = indexed
+                    .as_ref()
+                    .and_then(|node| self.ast_index.edition_of_symbol(&node.symbol_path));
+
                 let mut report = self
                     .wasi_engine
-                    .execute_eval_in(symbol, snippet, language.as_deref())
+                    .execute_eval_as(symbol, snippet, language.as_deref(), edition.as_deref())
                     .await?;
 
                 if !matches!(report.status, CtopStatus::Passed) {
@@ -2236,6 +2253,22 @@ impl AxiomMcpServer {
                         Ok(json!({ "error": e, "query": query, "mode_requested": requested }))
                     }
                 }
+            }
+
+            "axiom_affected_tests" => {
+                let since = match args.get("since") {
+                    None | Some(Value::Null) => "HEAD",
+                    Some(_) => match required_line(&args, "since") {
+                        Ok(since) => since,
+                        Err(e) => return Ok(json!({ "error": e })),
+                    },
+                };
+                let workspace = self.axiom_dir.parent();
+                let workspace = workspace.unwrap_or(std::path::Path::new("."));
+                Ok(match crate::Affected::since(workspace, since) {
+                    Ok(affected) => affected.answer(),
+                    Err(why) => json!({ "error": why }),
+                })
             }
 
             "axiom_run_tests" => {

@@ -215,3 +215,30 @@ async fn patch_memory_keeps_what_other_servers_recorded() {
     );
     assert_eq!(std::fs::read_to_string(&path).expect("file"), "{ trunc");
 }
+
+/// The first record can arrive while somebody reads. The log was looked for once and read
+/// once more, so one that was missing the first time and there the second had "no records"
+/// in it, and an agent was told to move the others' work aside.
+#[test]
+fn a_log_that_was_not_there_yet_is_not_a_damaged_one() {
+    let dir = workspace().join("logs");
+    std::fs::create_dir_all(&dir).expect("directory");
+    let tree = axiom_core::mcp::axiom_crdt::TreeCrdt::new(1);
+    let op = tree.insert_node("root", "helper", "helper", "function", "fn x() {}");
+    for round in 0..300 {
+        let log = dir.join(format!("{round}.json"));
+        let read = std::thread::scope(|threads| {
+            let reader = threads.spawn(|| {
+                loop {
+                    match load_crdt_ops(&log) {
+                        Ok(ops) if ops.is_empty() => {}
+                        read => return read.map(|ops| ops.len()).map_err(|e| e.to_string()),
+                    }
+                }
+            });
+            append_crdt_op(&log, &op).expect("append");
+            reader.join().expect("reader")
+        });
+        assert_eq!(read, Ok(1), "round {round}");
+    }
+}

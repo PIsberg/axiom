@@ -120,19 +120,51 @@ fn the_attribute_is_still_found_under_other_attributes_and_a_doc_comment() {
     assert_eq!(kind_of(&index, "it_panics"), "test");
 }
 
-/// The old rule still holds, so nothing that was a test stops being one.
+/// A name that starts with `test_` made a test on its own, so this repository's
+/// `fn test_timeout() -> Duration` was one, and so was every `fn test_roundtrip(x: u8)`
+/// that the tests of a crate share. No runner knows either. The name still counts beside
+/// an attribute nobody here has heard of, which can be what makes the test.
 #[test]
-fn a_test_prefixed_name_is_still_a_test() {
+fn a_name_alone_makes_no_test() {
     let dir = TempDir::new("prefix");
+    let tests = [
+        "#[test]\nfn test_the_old_way() {}",
+        "#[parameterized(one = { 1 })]\nfn test_table(x: u8) {}",
+        "#[inline]\n#[apply(all_cases)]\nfn test_template(x: u8) {}",
+    ];
+    let others = [
+        "quickcheck! { fn by_macro(x: u8) -> bool { fn within() {} within(); x == x } }",
+        "fn test_timeout() -> u64 { 7 }",
+        "fn test_roundtrip(x: u8) { assert_eq!(x, x); }",
+        "#[track_caller]\n#[allow(dead_code)]\nfn test_equal(a: u8, b: u8) { assert_eq!(a, b); }",
+        "#[cfg(test)]\n#[cfg_attr(miri, inline)]\npub fn test_dir() -> u8 { 1 }",
+        "#[tracing::instrument]\nfn traced() {}",
+    ];
     dir.write(
         "suite.rs",
-        "#[test]\nfn test_the_old_way() {\n    assert!(true);\n}\n",
+        &[tests.join("\n"), others.join("\n")].join("\n"),
     );
 
     let index = AstIndex::new();
     index.scan_directory(dir.path()).expect("scan");
-
-    assert_eq!(kind_of(&index, "test_the_old_way"), "test");
+    for name in [
+        "test_the_old_way",
+        "test_table",
+        "test_template",
+        "by_macro",
+    ] {
+        assert_eq!(kind_of(&index, name), "test", "{name}");
+    }
+    for name in [
+        "test_timeout",
+        "test_roundtrip",
+        "test_equal",
+        "test_dir",
+        "traced",
+        "within",
+    ] {
+        assert_eq!(kind_of(&index, name), "function", "{name}");
+    }
 }
 
 /// The other direction, which is the one a loosened match gets wrong.
@@ -262,11 +294,14 @@ fn any_attribute_that_makes_a_test_is_one() {
         "#[test]\n#[cfg(\n    any(unix, windows)\n)]",
         "#[test]\n\n// Slow.\n#[should_panic(\n    expected = \"x\"\n)]",
         "#[inline] #[test]",
+        "#[cfg_attr(not(target_arch = \"wasm32\"), test)]",
+        "#[cfg_attr(all(unix, miri), inline, tokio::test(flavor = \"multi_thread\"))]",
     ];
     let others = [
         "#[cfg(test)]",
         "#[cfg(not(test))]",
         "#[cfg_attr(test, inline)]",
+        "#[cfg_attr(any(test, miri), allow(clippy::test))]",
         "#[allow(clippy::test)]",
         "#[doc = \"#[test]\"]",
     ];

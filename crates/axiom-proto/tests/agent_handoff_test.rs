@@ -38,6 +38,57 @@ fn test_agent_handoff_serialization_and_digest() {
     assert_eq!(deserialized, handoff);
 }
 
+/// The fields were hashed one after the other, so where one ended and the next began was not
+/// a part of it, and three of them were left out (#146).
+#[test]
+fn handoffs_that_differ_have_different_digests() {
+    let handoff = AgentHandoff {
+        handoff_id: "ab".to_string(),
+        sender_agent: "c".to_string(),
+        recipient_agent: None,
+        intent_op: AgentIntentOp::Refactor,
+        target_symbol: "auth::check".to_string(),
+        target_cas_hash: Some("x".to_string()),
+        pre_merkle_root: "pre".to_string(),
+        post_merkle_root: None,
+        blast_tests: vec!["t1".to_string(), "t2".to_string()],
+        ctop_hash: None,
+        context_payload: None,
+        timestamp: "2026-12-26T12:00:00Z".to_string(),
+    };
+    let mut digests = vec![handoff.compute_digest()];
+    let mut change = |edit: &dyn Fn(&mut AgentHandoff)| {
+        let mut other = handoff.clone();
+        edit(&mut other);
+        digests.push(other.compute_digest());
+    };
+    change(&|h| (h.handoff_id, h.sender_agent) = ("a".into(), "bc".into()));
+    change(&|h| h.blast_tests = vec!["t1t2".into()]);
+    change(&|h| h.blast_tests = vec!["t1".into()]);
+    change(&|h| h.target_cas_hash = None);
+    change(&|h| (h.target_cas_hash, h.pre_merkle_root) = (None, "xpre".into()));
+    change(&|h| h.post_merkle_root = Some("t1".into()));
+    change(&|h| h.ctop_hash = Some("t3".into()));
+    change(&|h| h.recipient_agent = Some("d".into()));
+    change(&|h| h.context_payload = Some("do something else".into()));
+    change(&|h| h.timestamp = "2026-12-27T12:00:00Z".into());
+    let count = digests.len();
+    digests.sort();
+    digests.dedup();
+    assert_eq!(digests.len(), count);
+}
+
+/// The wire form cuts the root short, and cut it in the middle of a letter.
+#[test]
+fn a_root_that_is_not_ascii_is_no_panic() {
+    let json = serde_json::json!({
+        "handoff_id": "h", "sender_agent": "a", "intent_op": "REFACTOR",
+        "target_symbol": "s", "pre_merkle_root": "0123456789aå", "timestamp": "t"
+    });
+    let handoff: AgentHandoff = serde_json::from_value(json).unwrap();
+    assert!(handoff.to_dense_wire().contains("PRE: 0123456789aå"));
+}
+
 #[test]
 fn test_provenance_attestation_from_typed_handoff() {
     let handoff = AgentHandoff {

@@ -301,6 +301,45 @@ fn test_git_hook_verify_trusted_key_validation() {
     );
 }
 
+/// Whoever can add a file could name it like the key that is trusted, and put their own in
+/// it: a value was read as a file whenever there was one.
+#[test]
+fn a_file_with_the_name_of_the_trusted_key_is_not_that_key() {
+    let dir = TempDir::new("shadow");
+    let (_, trusted) = axiom_proto::signing::generate_keypair();
+    let (own, own_public) = axiom_proto::signing::generate_keypair();
+    let mut records = chain(1);
+    records[0]
+        .sign_with("auth::step_0", "prompt", &own)
+        .unwrap();
+    write_ledger(dir.path(), &records);
+    std::fs::write(dir.path().join(&trusted), &own_public).unwrap();
+    let verify = |key: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .current_dir(dir.path())
+            .args(["verify", "--symbol", "auth::step_0", "--prompt", "prompt"])
+            .args(["--trusted-key", key])
+            .output()
+            .expect("run verify");
+        out.status.success()
+    };
+    let (ok, said) = gate(dir.path(), &["--trusted-key", &trusted]);
+    assert!(!ok && said.contains("signer mismatch"), "{said}");
+    assert!(!verify(&trusted));
+
+    // A file is given by its path, and has to hold a key.
+    std::fs::write(dir.path().join("agent.pub"), format!("{own_public}\n")).unwrap();
+    let (ok, said) = gate(dir.path(), &["--trusted-key", "agent.pub"]);
+    assert!(ok, "{said}");
+    assert!(verify("agent.pub"));
+    std::fs::write(dir.path().join("agent.pub"), "").unwrap();
+    for no_key in ["agent.pub", "nosuch.pub"] {
+        let (ok, said) = gate(dir.path(), &["--trusted-key", no_key]);
+        assert!(!ok && said.contains(no_key), "{said}");
+        assert!(!verify(no_key));
+    }
+}
+
 /// The hook compared the key a record names with the one it was given, and said
 /// that it had verified the signatures. The key is public, so anybody can name it.
 #[test]
@@ -420,4 +459,323 @@ fn a_record_that_was_not_checked_is_not_exported_or_let_through_a_strict_gate() 
     let exported: serde_json::Value = serde_json::from_str(&exported).unwrap();
     assert_eq!(exported.as_array().unwrap().len(), 1);
     assert_eq!(exported[0]["subject"][0]["name"], "auth::validate");
+}
+
+/// A chain of records that this test wrote, in a workspace of its own.
+fn chain(n: usize) -> Vec<ProvenanceAttestation> {
+    let mut records: Vec<ProvenanceAttestation> = Vec::new();
+    for i in 0..n {
+        let previous = records.last().map_or("", |r| &r.seal).to_string();
+        records.push(ProvenanceAttestation::generate(
+            axiom_proto::NewAttestation {
+                parent_merkle_root: "root_0",
+                commit_merkle_root: "root_1",
+                agent_identity: "agent",
+                prompt: "prompt",
+                symbol_path: &format!("auth::step_{i}"),
+                ctop_task_id: "task",
+                verified_by: "reported",
+                verification_detail: "cargo test",
+                previous_seal: &previous,
+            },
+        ));
+    }
+    records
+}
+
+fn write_ledger(workspace: &Path, records: &[ProvenanceAttestation]) {
+    std::fs::create_dir_all(workspace.join(".axiom")).unwrap();
+    let lines: Vec<String> = records
+        .iter()
+        .map(|r| serde_json::to_string(r).unwrap() + "\n")
+        .collect();
+    std::fs::write(workspace.join(".axiom/attestations.json"), lines.concat()).unwrap();
+}
+
+/// Whether the gate passed in this directory, and what it said.
+fn gate(dir: &Path, more: &[&str]) -> (bool, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .current_dir(dir)
+        .args(["git-hook", "--verify"])
+        .args(more)
+        .output()
+        .expect("run git-hook");
+    let text = [out.stdout, out.stderr].concat();
+    let text = String::from_utf8_lossy(&text).into_owned();
+    (out.status.success(), text)
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+        .args(args)
+        .output()
+        .expect("run git");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "git {args:?}: {said}");
+}
+
+/// Nothing in a ledger points at its last record, so what is left when that is removed is
+/// a whole chain. The commit before has the ledger as it was (#140).
+#[test]
+fn records_that_an_earlier_commit_has_cannot_be_removed() {
+    let dir = TempDir::new("truncated");
+    let root = dir.path();
+    let records = chain(3);
+    git(root, &["init", "-q"]);
+    write_ledger(root, &records[..1]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "one"]);
+    write_ledger(root, &records);
+    let (ok, said) = gate(root, &["--strict"]);
+    assert!(
+        ok && said.contains("holds all 1 record(s) of HEAD"),
+        "{said}"
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "three"]);
+
+    write_ledger(root, &records[..2]);
+    let (ok, said) = gate(root, &[]);
+    assert!(!ok && said.contains("auth::step_2"), "{said}");
+    // A gate in CI has the ledger it checks in HEAD, and is told what to compare with.
+    let (ok, said) = gate(root, &["--since", "HEAD^"]);
+    assert!(
+        ok && said.contains("holds all 1 record(s) of HEAD^"),
+        "{said}"
+    );
+
+    // Another chain is not this one, and neither is none.
+    for instead in [&chain(4)[..], &[]] {
+        write_ledger(root, instead);
+        let (ok, said) = gate(root, &[]);
+        assert!(!ok && said.contains("auth::step_0"), "{said}");
+    }
+    std::fs::remove_file(root.join(".axiom/attestations.json")).unwrap();
+    std::fs::write(root.join(".axiom/index.json"), "").unwrap();
+    let (ok, said) = gate(root, &[]);
+    assert!(!ok && said.contains("auth::step_0"), "{said}");
+
+    std::fs::remove_dir_all(root.join(".axiom")).unwrap();
+    let (ok, said) = gate(root, &[]);
+    assert!(!ok && said.contains("auth::step_0"), "{said}");
+
+    // One that is as it was committed shows nothing about what it was before.
+    write_ledger(root, &records);
+    let (ok, said) = gate(root, &["--strict"]);
+    assert!(ok && said.contains("is the one in HEAD"), "{said}");
+    // Asked for what cannot be had, it does not pass without it.
+    for rev in ["nosuch", "--all"] {
+        let (ok, said) = gate(root, &[&format!("--since={rev}")]);
+        assert!(!ok && said.contains(rev), "{said}");
+    }
+    // Nor is a repository that cannot be read one without a ledger.
+    std::fs::write(root.join(".git/HEAD"), "nonsense").unwrap();
+    let (ok, said) = gate(root, &["--strict"]);
+    assert!(!ok && said.contains("git"), "{said}");
+}
+
+/// The revision has the ledger under its name. A link in that place leads to another file,
+/// of which the revision may know nothing.
+#[cfg(unix)]
+#[test]
+fn a_link_does_not_stand_in_for_the_ledger() {
+    let dir = TempDir::new("link");
+    let root = dir.path();
+    let records = chain(2);
+    git(root, &["init", "-q"]);
+    write_ledger(root, &records);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "two"]);
+    std::fs::rename(root.join(".axiom"), root.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", root.join(".axiom")).unwrap();
+    let cut = serde_json::to_string(&records[0]).unwrap();
+    std::fs::write(root.join("elsewhere/attestations.json"), cut).unwrap();
+    let (ok, said) = gate(root, &[]);
+    assert!(!ok && said.contains("auth::step_1"), "{said}");
+
+    // Once the link is committed, the revision has no ledger to compare with.
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "link"]);
+    let (ok, said) = gate(root, &[]);
+    assert!(
+        !ok && said.contains("behind a link or a submodule"),
+        "{said}"
+    );
+}
+
+/// Where names differ by more than their case, git does not find a ledger that the system
+/// opens.
+#[test]
+fn a_ledger_under_another_case_is_not_one_that_is_not_there() {
+    for (from, to) in [
+        ("part", "Part"),
+        ("part/.axiom", "part/.Axiom"),
+        (
+            "part/.axiom/attestations.json",
+            "part/.axiom/Attestations.json",
+        ),
+        // HFS+ passes over this one.
+        ("part/.axiom", "part/.ax\u{200c}iom"),
+    ] {
+        let dir = TempDir::new("case");
+        let root = dir.path();
+        let part = root.join("part");
+        git(root, &["init", "-q"]);
+        write_ledger(&part, &chain(2));
+        std::fs::rename(root.join(from), root.join(to)).unwrap();
+        git(root, &["-c", "core.ignorecase=false", "add", "-A"]);
+        git(root, &["commit", "-q", "-m", "two"]);
+        write_ledger(&part, &chain(1));
+        let (ok, said) = gate(&part, &[]);
+        assert!(!ok && !said.contains("Not compared"), "{said}");
+    }
+}
+
+/// Nor does a repository in that place, of which the commit around it has a hash.
+#[test]
+fn a_submodule_does_not_stand_in_for_the_ledger() {
+    let dir = TempDir::new("submodule");
+    let root = dir.path();
+    let inner = root.join(".axiom");
+    git(root, &["init", "-q"]);
+    write_ledger(root, &chain(2));
+    git(&inner, &["init", "-q"]);
+    git(&inner, &["add", "-A"]);
+    git(&inner, &["commit", "-q", "-m", "two"]);
+    git(root, &["add", ".axiom"]);
+    git(root, &["commit", "-q", "-m", "around it"]);
+    let (ok, said) = gate(root, &[]);
+    assert!(
+        !ok && said.contains("behind a link or a submodule"),
+        "{said}"
+    );
+}
+
+/// The change that adds the ledger is checked against a commit that has none.
+#[test]
+fn a_commit_from_before_the_ledger_has_no_record_to_keep() {
+    let dir = TempDir::new("first");
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write_ledger(root, &chain(1));
+    let (ok, said) = gate(root, &["--strict"]);
+    assert!(ok && said.contains("no commit yet"), "{said}");
+    git(root, &["commit", "-q", "--allow-empty", "-m", "none"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "one"]);
+    let (ok, said) = gate(root, &["--strict", "--since", "HEAD^"]);
+    assert!(ok && said.contains("HEAD^ has no ledger"), "{said}");
+}
+
+/// Git tells the hook of a linked worktree where the repository is, and what asks git from
+/// another directory with that is told that the file is not there.
+#[test]
+fn the_hook_of_a_linked_worktree_compares_as_well() {
+    let dir = TempDir::new("worktree");
+    let main = dir.path().join("main");
+    let linked = dir.path().join("linked");
+    let records = chain(2);
+    write_ledger(&main, &records);
+    git(&main, &["init", "-q"]);
+    git(&main, &["add", "-A"]);
+    git(&main, &["commit", "-q", "-m", "two"]);
+    let axiom = env!("CARGO_BIN_EXE_axiom").replace('\\', "/");
+    let hook = main.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\n'{axiom}' git-hook --verify\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git(&main, &["worktree", "add", "-q", "../linked"]);
+
+    write_ledger(&linked, &records[..1]);
+    let out = Command::new("git")
+        .current_dir(&linked)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(["-c", "commit.gpgsign=false", "commit", "-aqm", "one"])
+        .output()
+        .expect("run git");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && said.contains("auth::step_1"),
+        "{said}"
+    );
+}
+
+/// The hook of a repository that ignores its ledger, or of none, has nothing to compare
+/// with. It goes on and does not say that it compared.
+#[test]
+fn a_ledger_that_is_in_no_commit_is_not_said_to_be_compared() {
+    let dir = TempDir::new("uncommitted");
+    let root = dir.path();
+    write_ledger(root, &chain(2));
+    let (ok, said) = gate(root, &["--strict"]);
+    assert!(
+        ok && said.contains("Not compared with an earlier"),
+        "{said}"
+    );
+    git(root, &["init", "-q"]);
+    std::fs::write(root.join(".gitignore"), ".axiom/\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "none"]);
+    let (ok, said) = gate(root, &["--strict"]);
+    assert!(
+        ok && said.contains("Not compared with an earlier"),
+        "{said}"
+    );
+}
+
+/// Without git, the newest seal has to be kept somewhere else.
+#[test]
+fn a_seal_that_was_the_newest_once_has_to_be_there() {
+    let dir = TempDir::new("head");
+    let root = dir.path();
+    let records = chain(3);
+    write_ledger(root, &records[..2]);
+    let (ok, said) = gate(root, &[]);
+    let line = format!("Newest seal: {}", records[1].seal);
+    assert!(ok && said.contains(&line), "{said}");
+
+    let expect = ["--expect-head", records[1].seal.as_str()];
+    write_ledger(root, &records);
+    let (ok, said) = gate(root, &expect);
+    assert!(ok, "{said}");
+    for cut in [&records[..1], &[]] {
+        write_ledger(root, cut);
+        let (ok, said) = gate(root, &expect);
+        assert!(!ok && said.contains(&records[1].seal), "{said}");
+    }
+}
+
+/// The gate read the ledger beside the nearest index, so a damaged one in a workspace that
+/// was never scanned was passed over for that of the directory around it (#141).
+#[test]
+fn the_ledger_that_is_checked_is_the_nearest() {
+    let dir = TempDir::new("nested");
+    let outer = dir.path();
+    let inner = outer.join("inner");
+    write_ledger(outer, &chain(2));
+    std::fs::write(outer.join(".axiom/index.json"), "").unwrap();
+    write_ledger(&inner, &chain(3)[1..]);
+    let (ok, said) = gate(&inner, &["--strict"]);
+    assert!(!ok && said.contains("starts mid-way"), "{said}");
+
+    // One that passes says which it was.
+    write_ledger(&inner, &chain(3));
+    let (ok, said) = gate(&inner, &["--strict"]);
+    let path = Path::new("inner").join(".axiom").join("attestations.json");
+    assert!(ok && said.contains(path.to_str().unwrap()), "{said}");
+    assert!(said.contains("Verified 3"), "{said}");
+
+    // A workspace with an index and no ledger has attested nothing. That of the directory
+    // around it does not speak for it.
+    std::fs::remove_file(inner.join(".axiom/attestations.json")).unwrap();
+    std::fs::write(inner.join(".axiom/index.json"), "").unwrap();
+    let (ok, said) = gate(&inner, &["--strict"]);
+    assert!(!ok && said.contains("is empty"), "{said}");
 }

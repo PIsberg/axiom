@@ -28,7 +28,7 @@ use axiom_proto::{CtopReport, CtopStatus, DiagnosticSpan, FailedCheck};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -850,6 +850,15 @@ pub fn confine_environment(command: &mut Command) -> &mut Command {
     command
 }
 
+/// Whether the request that commands run for was taken back. One for the whole process,
+/// since `axiom serve` handles one request at a time.
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// End the command that runs now and start no other, until this is called with `false`.
+pub fn cancel_commands(cancelled: bool) {
+    CANCELLED.store(cancelled, Ordering::SeqCst);
+}
+
 /// What a child process did, once it either finished or was killed.
 #[derive(Debug)]
 pub struct Finished {
@@ -1023,7 +1032,16 @@ fn spawn_retrying_text_file_busy(command: &mut Command) -> std::io::Result<Child
     }
 }
 
+///
+/// An error of the kind `Interrupted` when [`cancel_commands`] ended it.
 pub fn run_with_timeout(mut command: Command, timeout: Duration) -> std::io::Result<Finished> {
+    let cancelled = || {
+        let kind = std::io::ErrorKind::Interrupted;
+        std::io::Error::new(kind, "the request it ran for was cancelled")
+    };
+    if CANCELLED.load(Ordering::SeqCst) {
+        return Err(cancelled());
+    }
     confine_environment(&mut command);
     crate::sandbox::prepare_command(&mut command);
 
@@ -1057,11 +1075,15 @@ pub fn run_with_timeout(mut command: Command, timeout: Duration) -> std::io::Res
         match child.try_wait()? {
             Some(status) => break Some(status),
             None => {
-                if Instant::now() >= deadline {
+                let is_cancelled = CANCELLED.load(Ordering::SeqCst);
+                if is_cancelled || Instant::now() >= deadline {
                     if let Some(sb) = sandbox.as_ref() {
                         sb.terminate();
                     }
                     kill_tree(&mut child);
+                    if is_cancelled {
+                        return Err(cancelled());
+                    }
                     timed_out = true;
                     break None;
                 }

@@ -1,6 +1,6 @@
 # axiom-vmm
 
-The evaluator. `src/native.rs` (2,051 lines) holds the toolchain recipes, `src/lib.rs` the tier
+The evaluator. `src/native.rs` (2,073 lines) holds the toolchain recipes, `src/lib.rs` the tier
 selection, `src/wasm.rs` the WebAssembly host, `src/artifact_cache.rs` the compiled-output cache, `src/daemon.rs` the pool and its
 telemetry, `src/sandbox.rs` the kernel-level containment, `src/unrun.rs` the checks a snippet declares and never
 calls, `src/test_count.rs` how many tests a runner says it ran.
@@ -99,6 +99,11 @@ grace after the child exits rather than to EOF, because a surviving grandchild h
 draining to EOF turned a two-second deadline into sixty. `Finished.drained` records when output
 may be short for that reason. `tests/process_tree.rs` pins it.
 
+A cancelled request ends the same way (#144). `cancel_commands` is one switch for the process, because
+`axiom serve` runs one request at a time, and `run_with_timeout` then answers with an error and never with
+`timed_out`, which would say something about the command. A command that does not go through it cannot be
+cancelled; a WebAssembly guest runs to its own deadline.
+
 `tests/eval_deadline.rs` passes its own two-second deadline to `native::evaluate` and never reads
 the environment variable, so raising `AXIOM_EVAL_TIMEOUT_SECS` in CI does not weaken the guard.
 
@@ -125,7 +130,7 @@ repository is developed on.
 ## Compiled artifacts are cached; verdicts never are
 
 `artifact_cache` keys the build step's output on the wrapped source, the shape of the build
-command, the toolchain's reported version and the platform, and on a hit restores the artifact
+command, the edition for Rust, the toolchain's reported version and the platform, and on a hit restores the artifact
 into the work directory and skips the compiler. The artifact still runs, so a failing snippet
 fails again from a hit and a nondeterministic one can still change its answer; a stored verdict
 would be the assertion-substring fallback in a new form.
@@ -188,9 +193,13 @@ declares without parameters is called at the end, because one that only defines 
 otherwise pass having run nothing. Nothing else is added. A `validate_token` helper used to be, which
 made a snippet calling it pass in a codebase with no such function.
 
-**A Rust snippet is compiled as edition 2024**, whatever its package says (`RUST_EDITION`). `rustc` alone
-means 2015, and `async fn`, `u8::try_from` and a let chain came back as `COMPILATION_ERROR`, which tells an
-agent that valid code is wrong. A `rustc` too old for the flag is `EvaluatorUnavailable`.
+**A Rust snippet is compiled as the edition of its symbol's package** (#145), which `edition_of_symbol` in
+axiom-ast reads from the nearest `Cargo.toml` in the tree, `edition.workspace = true` included. One that names no
+edition is 2015, as for cargo, and a snippet of no package is 2024 (`RUST_EDITION`). `rustc` alone means 2015, and
+`async fn`, `u8::try_from` and a let chain came back as `COMPILATION_ERROR`, which tells an agent that valid code
+is wrong; so did a variable called `gen` in a package of 2021. The hint of such an error names the edition, and the
+artifact cache's key has it. A `rustc` too old for the flag is `EvaluatorUnavailable`.
+`axiom-core/tests/snippets_have_the_edition_of_their_package.rs` pins it.
 
 **A TypeScript snippet cannot assume Node's type declarations.** A `node:assert` import runs under
 deno and is TS2591 under `tsc`, which has no Node type package, so the same snippet passes on one

@@ -4,9 +4,13 @@ use axiom_core::{AxiomMcpServer, mcp::JsonRpcRequest};
 use axiom_proto::RecordState;
 use clap::{Parser, Subcommand};
 
+mod affected;
 mod dashboard;
+mod demo;
 mod export;
+mod gate;
 mod mutate;
+mod record;
 mod serve;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -50,16 +54,45 @@ enum Commands {
         #[arg(long, default_value = "text", value_parser = ["text", "json", "dot"])]
         format: String,
     },
+    /// Every test that the change since a git revision can make fail, and how to run them
+    Affected {
+        /// HEAD for what is not committed yet, main for a branch. A branch is compared
+        /// with the commit where it left that revision
+        #[arg(long, default_value = "HEAD")]
+        since: String,
+        #[arg(short, long, default_value = ".")]
+        path: String,
+        /// text explains; commands prints what to run and nothing else; json is what
+        /// the tool of the server answers
+        #[arg(long, default_value = "text", value_parser = ["text", "commands", "json"])]
+        format: String,
+    },
+    /// Run the tests of a Java project once and keep what each of them ran
+    ///
+    /// axiom affected then leaves out the tests that did not run a method whose body changed.
+    /// Everything has to be committed. A class that fails counts as one that was not seen.
+    Record {
+        #[arg(short, long, default_value = ".")]
+        path: String,
+        /// The project's own command. With a JVM for each test class the recording says most:
+        /// -DreuseForks=false for Surefire, forkEvery = 1 and --no-daemon for Gradle
+        #[arg(short, long)]
+        test_command: String,
+    },
     /// Break symbols on purpose and check the graph predicted what really failed
     CacheValidate {
         #[arg(short, long, default_value = ".")]
         path: String,
-        /// The project's own test command, run once per mutation.
-        #[arg(short, long, default_value = "cargo test")]
+        /// The project's own test command, run once per mutation. It has to go on after a
+        /// failure, or the tests that it did not get to look as if they had passed.
+        #[arg(short, long, default_value = "cargo test --no-fail-fast")]
         test_command: String,
         /// How many symbols to mutate. Each one costs a full test run.
         #[arg(short, long, default_value_t = 5)]
         samples: usize,
+        /// Mutate this one, and no samples. Can be given more than once.
+        #[arg(long)]
+        symbol: Vec<String>,
         #[arg(short, long, default_value_t = 1)]
         depth: usize,
     },
@@ -75,7 +108,7 @@ enum Commands {
         #[arg(short, long, default_value_t = 100)]
         iterations: usize,
     },
-    /// Run live demonstration of Autonomous Agent loop vs Traditional Git+CI
+    /// Walk through one change as an agent makes it, in a workspace made up for it
     Demo,
     /// Run Tree-CRDT Autonomous Multi-Agent Swarm Simulation
     Swarm {
@@ -178,26 +211,17 @@ enum Commands {
         /// Public key, or a file holding one, that the records must be signed by
         #[arg(long)]
         trusted_key: Option<String>,
+        /// Require every record that the ledger has in this git revision. By default that
+        /// is HEAD, when the ledger is committed
+        #[arg(long)]
+        since: Option<String>,
+        /// Require the record with this seal, which --verify once printed as the newest
+        #[arg(long)]
+        expect_head: Option<String>,
         /// Export verified SLSA v1.0 provenance statements to specified file
         #[arg(long)]
         slsa: Option<String>,
     },
-}
-
-/// What a step of the demo actually got back, rather than what it hoped for.
-///
-/// The two evaluation steps used to print a fixed `FAILED` and a fixed `PASSED`
-/// beside a real latency. On a machine with no rustc both evaluations come back
-/// `EvaluatorUnavailable`, and the demo announced a sandbox self-correction pass
-/// that never happened, seconds before step 5 refused to seal anything. A demo
-/// that narrates a verdict it did not receive is the failure this engine exists
-/// to prevent, so the line reads the status out of the reply.
-fn ctop_status_of(payload: &serde_json::Value) -> (&'static str, String) {
-    match payload["status"].as_str().unwrap_or("UNKNOWN") {
-        "PASSED" => ("✅", "PASSED".to_string()),
-        "FAILED" => ("❌", "FAILED".to_string()),
-        other => ("⚠", other.to_string()),
-    }
 }
 
 /// Pull the payload out of a tool response.
@@ -266,7 +290,10 @@ async fn main() -> Result<()> {
     let server = Arc::new(match cli.command {
         // These read the index they are about to replace themselves. Loading it
         // here as well was a third of what scanning a large tree again took.
-        Commands::Scan { .. } | Commands::Watch { .. } => AxiomMcpServer::with_index(None)?,
+        Commands::Scan { .. }
+        | Commands::Watch { .. }
+        | Commands::Affected { .. }
+        | Commands::Record { .. } => AxiomMcpServer::with_index(None)?,
         _ => AxiomMcpServer::new()?,
     });
 
@@ -375,13 +402,24 @@ async fn main() -> Result<()> {
             }
         }
 
+        Commands::Affected {
+            since,
+            path,
+            format,
+        } => affected::print(std::path::Path::new(&path), &since, &format)?,
+
+        Commands::Record { path, test_command } => {
+            record::run(std::path::Path::new(&path), &test_command)?;
+        }
+
         Commands::CacheValidate {
             path,
             test_command,
             samples,
+            symbol,
             depth,
         } => {
-            run_cache_validate(&path, &test_command, samples, depth)?;
+            run_cache_validate(&path, &test_command, samples, &symbol, depth)?;
         }
 
         Commands::CacheAudit { path, depth } => {
@@ -671,209 +709,7 @@ async fn main() -> Result<()> {
             println!("  than timed, so this measures the Rust path only.");
         }
 
-        Commands::Demo => {
-            // The walkthrough talks about auth::service::validate_token, so put
-            // it there deliberately rather than relying on a server that seeds
-            // itself behind every user's back.
-            server.seed_demo_workspace();
-            // A snippet is compiled with nothing it did not bring.
-            let demo_source = "fn validate_token(token: &str) -> bool { token.len() > 10 }";
-
-            println!(
-                "================================================================================"
-            );
-            println!("   ⚡ AXIOM: THE AGENT-NATIVE AUTONOMOUS SOFTWARE ENGINE DEMONSTRATION ⚡");
-            println!(
-                "================================================================================\n"
-            );
-
-            let t0 = Instant::now();
-
-            // Step 1: Query AST Symbol over MCP
-            println!("🔹 [Step 1/5] Agent queries symbol graph over MCP (Zero Local Clones)...");
-            let req1 = JsonRpcRequest {
-                jsonrpc: "2.0".into(),
-                id: Some(serde_json::json!(1)),
-                method: "tools/call".into(),
-                params: Some(serde_json::json!({
-                    "name": "axiom_query_symbol",
-                    "arguments": { "symbol_path": "auth::service::validate_token" }
-                })),
-            };
-            let s1 = Instant::now();
-            let _resp1 = server.handle_request(req1).await;
-            let el1 = s1.elapsed().as_secs_f64() * 1000.0;
-            println!(
-                "   ↳ Received AST Node: 'auth::service::validate_token' in {:.3} ms",
-                el1
-            );
-
-            // Step 2: Blast-Radius Pruning
-            println!("\n🔹 [Step 2/5] Calculating topological blast radius across Merkle DAG...");
-            let req2 = JsonRpcRequest {
-                jsonrpc: "2.0".into(),
-                id: Some(serde_json::json!(2)),
-                method: "tools/call".into(),
-                params: Some(serde_json::json!({
-                    "name": "axiom_get_blast_radius",
-                    "arguments": { "symbol_path": "auth::service::validate_token", "max_depth": 5 }
-                })),
-            };
-            let s2 = Instant::now();
-            let resp2 = server.handle_request(req2).await;
-            let el2 = s2.elapsed().as_secs_f64() * 1000.0;
-
-            // Print what this workspace actually contains. The demo used to
-            // announce 5,000 tests and 99.98% pruned while running against two
-            // seeded symbols and one test.
-            let radius = tool_payload(&resp2);
-            if let Some(err) = radius.get("error").and_then(|e| e.as_str()) {
-                // Reporting zeros here would read as "nothing is affected" when
-                // the truth is that the query failed.
-                eprintln!("   demo could not compute a blast radius: {err}");
-                std::process::exit(1);
-            }
-            let targeted = radius["impacted_tests"]
-                .as_array()
-                .map(|a| a.len())
-                .unwrap_or(0);
-            let total = radius["total_tests_in_repo"].as_u64().unwrap_or(0);
-            let pruned = radius["pruned_test_percentage"].as_f64().unwrap_or(0.0);
-            println!(
-                "   ↳ Tests in this workspace: {} | Targeted: {}",
-                total, targeted
-            );
-            println!(
-                "   ↳ Pruned {:.2}% of them, computed in {:.3} ms",
-                pruned, el2
-            );
-
-            // Step 3: Agent proposes buggy patch -> Instant Sandbox catches bug
-            println!(
-                "\n🔹 [Step 3/5] Simulating Agent testing a BUGGY hypothesis (empty token) in sandbox..."
-            );
-            let s3 = Instant::now();
-            let req3 = JsonRpcRequest {
-                jsonrpc: "2.0".into(),
-                id: Some(serde_json::json!(3)),
-                method: "tools/call".into(),
-                params: Some(serde_json::json!({
-                    "name": "axiom_eval_patch",
-                    "arguments": {
-                        "symbol_path": "auth::service::validate_token",
-                        "code_snippet": format!("{demo_source}\nassert!(validate_token(\"\")); // BUG: empty token")
-                    }
-                })),
-            };
-            let resp3 = server.handle_request(req3).await;
-            let el3 = s3.elapsed().as_secs_f64() * 1000.0;
-            let failed_payload = tool_payload(&resp3);
-            let (mark3, status3) = ctop_status_of(&failed_payload);
-            println!(
-                "   ↳ Sandbox verdict on the buggy hypothesis: {mark3} CTOP_STATUS = {status3} (Sandbox latency: {el3:.3} ms)"
-            );
-            let hint = failed_payload["failed_checks"]
-                .as_array()
-                .and_then(|a| a.first())
-                .and_then(|c| c["hint"].as_str())
-                .unwrap_or("no hint reported");
-            println!("   ↳ Structured Diagnostic Hint: '{}'", hint);
-
-            // Step 4: Agent self-corrects -> Instant Sandbox passes
-            println!(
-                "\n🔹 [Step 4/5] Agent automatically self-heals using the diagnostic hint & re-tests..."
-            );
-            let s4 = Instant::now();
-            let req4 = JsonRpcRequest {
-                jsonrpc: "2.0".into(),
-                id: Some(serde_json::json!(4)),
-                method: "tools/call".into(),
-                params: Some(serde_json::json!({
-                    "name": "axiom_eval_patch",
-                    "arguments": {
-                        "symbol_path": "auth::service::validate_token",
-                        "code_snippet": format!("{demo_source}\nassert!(validate_token(\"secret_bearer_token_998\")); // FIXED")
-                    }
-                })),
-            };
-            let resp4 = server.handle_request(req4).await;
-            let el4 = s4.elapsed().as_secs_f64() * 1000.0;
-            let pass_payload = tool_payload(&resp4);
-            let task_id = pass_payload["task_id"].as_str().unwrap_or("").to_string();
-            let (mark4, status4) = ctop_status_of(&pass_payload);
-            println!(
-                "   ↳ Sandbox verdict after the self-correction: {mark4} CTOP_STATUS = {status4} (Sandbox latency: {el4:.3} ms)"
-            );
-
-            // Step 5: record the provenance of the change
-            println!("\n🔹 [Step 5/5] Recording the provenance of the change...");
-            let req5 = JsonRpcRequest {
-                jsonrpc: "2.0".into(),
-                id: Some(serde_json::json!(5)),
-                method: "tools/call".into(),
-                params: Some(serde_json::json!({
-                    "name": "axiom_attest_commit",
-                    "arguments": {
-                        "prompt": "Fix token validation threshold invariant",
-                        "symbol_path": "auth::service::validate_token",
-                        "ctop_task_id": task_id
-                    }
-                })),
-            };
-            let s5 = Instant::now();
-            let resp5 = server.handle_request(req5).await;
-            let el5 = s5.elapsed().as_secs_f64() * 1000.0;
-            let total_loop_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let attest_payload = tool_payload(&resp5);
-            if let Some(err) = attest_payload.get("error").and_then(|e| e.as_str()) {
-                eprintln!("   demo could not seal attestation: {err}");
-            } else {
-                println!(
-                    "   ↳ Hermetic commit sealed with Ed25519 signature in {:.3} ms",
-                    el5
-                );
-            }
-
-            println!(
-                "\n================================================================================"
-            );
-            println!("                         📊 PERFORMANCE BENCHMARK MATRIX");
-            println!(
-                "================================================================================"
-            );
-            println!(" Metric                    Legacy Git + CI (GitHub)      AXIOM Engine");
-            println!(
-                " -------------------------------------------------------------------------------"
-            );
-            println!(
-                " Workspace Sync            git clone (500 MB / ~12s)     MCP Graph Query (2 KB / {:.2} ms)",
-                el1
-            );
-            println!(
-                " Test Scope Selected       5,000 tests (Full suite)      1 test (Blast-Radius 99.98% pruned)",
-            );
-            println!(
-                " Sandbox Feedback Loop     300,000 ms (5 minutes)        {:.2} ms (compile and run)",
-                el4
-            );
-            println!(
-                " Self-Correction Total     600,000 ms (10 minutes)       {:.2} ms (End-to-End)",
-                total_loop_ms
-            );
-            println!(
-                " Provenance Security       Unsigned text commit          Prompt, symbol and check recorded together"
-            );
-            println!(
-                " Speedup Multiplier        1.0x (Baseline)               {:.0}x FASTER",
-                600000.0 / total_loop_ms.max(0.1)
-            );
-            println!(
-                "================================================================================\n"
-            );
-            println!(
-                "🎯 VERDICT: Autonomous AI Coding Agents iterate at MACHINE SPEED with ZERO merge conflicts."
-            );
-        }
+        Commands::Demo => demo::run().await?,
 
         Commands::Swarm { agents, ops } => {
             println!(
@@ -1064,11 +900,7 @@ async fn main() -> Result<()> {
 
             // Resolve the anchor before choosing a record, because which
             // record counts depends on it.
-            let expected = trusted_key.as_ref().map(|k| {
-                std::fs::read_to_string(k)
-                    .map(|c| c.trim().to_string())
-                    .unwrap_or_else(|_| k.trim().to_string())
-            });
+            let expected = trusted_key.as_deref().map(gate::public_key).transpose()?;
 
             // A record can be genuine and the ledger still be wrong, if one of
             // its neighbours has been removed. Report that before reporting the
@@ -1567,8 +1399,7 @@ async fn main() -> Result<()> {
         }
 
         Commands::ExportSlsa { symbol, out } => {
-            let ledger_path = server.ledger_path();
-            let records = axiom_core::mcp::load_attestations_from(&ledger_path)?;
+            let records = axiom_core::mcp::load_attestations()?;
             let filtered: Vec<_> = if let Some(sym) = &symbol {
                 records
                     .into_iter()
@@ -1598,6 +1429,8 @@ async fn main() -> Result<()> {
             verify,
             strict,
             trusted_key,
+            since,
+            expect_head,
             slsa,
         } => {
             if install {
@@ -1624,113 +1457,17 @@ async fn main() -> Result<()> {
             }
 
             if verify {
-                let ledger_path = server.ledger_path();
-                let records = match axiom_core::mcp::load_attestations_from(&ledger_path) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        eprintln!(
-                            "Error: Failed to read attestation ledger at {}: {}",
-                            ledger_path.display(),
-                            e
-                        );
-                        std::process::exit(1);
-                    }
+                let ledger = axiom_core::mcp::attestation_ledger_path();
+                let options = gate::Options {
+                    strict,
+                    trusted_key,
+                    since,
+                    expect_head,
+                    slsa,
                 };
-                if records.is_empty() {
-                    if strict {
-                        eprintln!(
-                            "❌ Strict verification failed: attestation ledger at {} is empty.",
-                            ledger_path.display()
-                        );
-                        std::process::exit(1);
-                    }
-                    eprintln!(
-                        "Warning: Attestation ledger at {} is empty.",
-                        ledger_path.display()
-                    );
-                } else {
-                    if let Err(e) = axiom_proto::verify_chain(&records) {
-                        eprintln!("❌ Attestation ledger chain verification failed: {}", e);
-                        std::process::exit(1);
-                    }
-
-                    let expected_key = trusted_key.as_ref().map(|k| {
-                        std::fs::read_to_string(k)
-                            .map(|c| c.trim().to_string())
-                            .unwrap_or_else(|_| k.trim().to_string())
-                    });
-
-                    // Records in the first format, whose seals and signatures need
-                    // their prompts. An edited record can be made to look like one,
-                    // so a gate that was asked for more than the links stops here.
-                    let unchecked = records
-                        .iter()
-                        .filter(|r| r.state() == RecordState::NeedsPrompt)
-                        .count();
-                    if unchecked > 0 && (strict || expected_key.is_some()) {
-                        eprintln!(
-                            "❌ {unchecked} record(s) cannot be checked: they are in the format of an older axiom, which needs their prompts."
-                        );
-                        eprintln!(
-                            "   Check each with 'axiom verify --prompt', then move {} aside: the next record starts a new ledger.",
-                            ledger_path.display()
-                        );
-                        std::process::exit(1);
-                    }
-
-                    if let Some(want_key) = &expected_key {
-                        for (idx, r) in records.iter().enumerate() {
-                            if r.signature.is_empty() {
-                                eprintln!(
-                                    "❌ Record {} ('{}') is unsigned; trusted key required.",
-                                    idx, r.symbol_path
-                                );
-                                std::process::exit(1);
-                            }
-                            if &r.public_key != want_key {
-                                eprintln!(
-                                    "❌ Record {} ('{}') signer mismatch: expected {}, got {}.",
-                                    idx,
-                                    r.symbol_path,
-                                    axiom_proto::signing::fingerprint(want_key),
-                                    axiom_proto::signing::fingerprint(&r.public_key)
-                                );
-                                std::process::exit(1);
-                            }
-                        }
-                        println!(
-                            "Verified signatures of {} record(s) against trusted key {}.",
-                            records.len(),
-                            axiom_proto::signing::fingerprint(want_key)
-                        );
-                    }
-
-                    println!(
-                        "Verified {} cryptographic attestation seal(s) in unbroken ledger chain.",
-                        records.len() - unchecked
-                    );
-                    if unchecked > 0 {
-                        println!(
-                            "Not checked: {unchecked} record(s) from an older axiom, whose seals need their prompts. Only their links were."
-                        );
-                    }
-
-                    if let Some(out_path) = &slsa {
-                        // A statement goes to somebody who sees no more than
-                        // that, so it is made only of what was checked.
-                        let statements: Vec<_> = records
-                            .iter()
-                            .filter(|r| r.state() == RecordState::Intact)
-                            .map(|r| r.to_slsa_statement())
-                            .collect();
-                        let json = serde_json::to_string_pretty(&statements)?;
-                        std::fs::write(out_path, json)?;
-                        println!(
-                            "Exported {} SLSA provenance statement(s) to {}",
-                            statements.len(),
-                            out_path
-                        );
-                    }
+                if let Err(e) = gate::verify(&ledger, &options) {
+                    eprintln!("❌ {e}");
+                    std::process::exit(1);
                 }
                 println!("Git / CI provenance verification passed.");
             }
@@ -1752,8 +1489,26 @@ enum Outcome {
     Failed {
         missed_by_closure: Vec<String>,
         missed_by_blast_radius: Vec<String>,
+        /// Those that `axiom affected` would not have run.
+        left_out: Vec<String>,
         total_failed: usize,
+        /// How many of those are in the index as no test.
+        unknown: usize,
+        by_depth: Vec<Reach>,
     },
+}
+
+/// How far the blast radius is followed to say what each depth would have given.
+const DEEPEST: usize = 8;
+/// Each of those depths, and then what `axiom affected` would have run.
+const SURVEYED: usize = DEEPEST + 1;
+
+/// What a blast radius has at one depth.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Reach {
+    /// The tests in it that failed.
+    failed: usize,
+    selected: usize,
 }
 
 /// Break a symbol, run the project's own tests, and compare what failed against
@@ -1765,6 +1520,7 @@ fn run_cache_validate(
     path: &str,
     test_command: &str,
     samples: usize,
+    named: &[String],
     depth: usize,
 ) -> anyhow::Result<()> {
     let root = std::path::Path::new(path);
@@ -1841,13 +1597,17 @@ fn run_cache_validate(
         return Ok(());
     }
 
-    let stride = (mutable.len() / samples.max(1)).max(1);
-    let chosen: Vec<String> = mutable
-        .iter()
-        .step_by(stride)
-        .take(samples)
-        .cloned()
-        .collect();
+    let mut chosen: Vec<String> = Vec::new();
+    for symbol in named {
+        let Some(node) = index.get_symbol(symbol) else {
+            anyhow::bail!("{symbol} names no symbol of this tree, or more than one");
+        };
+        chosen.push(node.symbol_path);
+    }
+    if chosen.is_empty() {
+        let stride = (mutable.len() / samples.max(1)).max(1);
+        chosen = mutable.into_iter().step_by(stride).take(samples).collect();
+    }
 
     // The suite as it is, before anything is broken. A test that is red already
     // fails under every mutation too, and would be reported each time as one the
@@ -1873,6 +1633,9 @@ fn run_cache_validate(
     let mut skipped = 0usize;
     let mut closure_holes: Vec<(String, String)> = Vec::new();
     let mut radius_holes: Vec<(String, String)> = Vec::new();
+    let mut all_left_out: Vec<(String, String)> = Vec::new();
+    let (mut all_failed, mut all_unknown) = (0usize, 0usize);
+    let mut all_by_depth = [Reach::default(); SURVEYED];
 
     for (n, symbol) in chosen.iter().enumerate() {
         use std::io::Write;
@@ -1903,14 +1666,25 @@ fn run_cache_validate(
             Some(Outcome::Failed {
                 missed_by_closure,
                 missed_by_blast_radius,
+                left_out,
                 total_failed,
+                unknown,
+                by_depth,
             }) => {
                 produced_failure += 1;
+                all_failed += total_failed;
+                all_unknown += unknown;
+                for (all, one) in all_by_depth.iter_mut().zip(by_depth) {
+                    all.failed += one.failed;
+                    all.selected += one.selected;
+                }
                 println!(
-                    "{total_failed} failed, {} missed by closure, {} by blast radius",
+                    "{total_failed} failed, {} missed by closure, {} by blast radius, {} by axiom affected",
                     missed_by_closure.len(),
-                    missed_by_blast_radius.len()
+                    missed_by_blast_radius.len(),
+                    left_out.len()
                 );
+                all_left_out.extend(left_out.into_iter().map(|t| (symbol.clone(), t)));
                 for t in missed_by_closure {
                     closure_holes.push((symbol.clone(), t));
                 }
@@ -1937,6 +1711,42 @@ fn run_cache_validate(
         return Ok(());
     }
 
+    println!(" What the blast radius has of the {all_failed} tests that failed, by depth:");
+    let row = |name: &str, reach: &Reach, rest: &str| {
+        let percent = reach.failed * 100 / all_failed;
+        let mean = reach.selected as f64 / produced_failure as f64;
+        println!(
+            "   {name}: {:>4} of {all_failed} ({percent}%), and {mean:>5.1} of {}{rest}",
+            reach.failed,
+            tests.len()
+        );
+    };
+    let depths = &all_by_depth[..DEEPEST];
+    let grows = depths
+        .iter()
+        .position(|reach| *reach == depths[DEEPEST - 1]);
+    for (n, reach) in depths[..=grows.unwrap_or(0)].iter().enumerate() {
+        let rest = [" tests to run for a change", ""][n.min(1)];
+        row(&format!("depth {}", n + 1), reach, rest);
+    }
+    row("axiom affected", &all_by_depth[DEEPEST], "");
+    if all_unknown > 0 {
+        println!("   {all_unknown} of them are in the index as no test, so no depth has them.");
+    }
+    println!();
+
+    if all_left_out.is_empty() {
+        println!(" axiom affected: every failing test would have run.");
+    } else {
+        println!(
+            " AXIOM AFFECTED LEAVES OUT {} test(s) that really failed:",
+            all_left_out.len()
+        );
+        for (symbol, test) in all_left_out.iter().take(20) {
+            println!("   changing {symbol} broke {test}");
+        }
+    }
+    println!();
     if radius_holes.is_empty() {
         println!(" Blast radius: every failing test was selected.");
     } else {
@@ -2002,13 +1812,23 @@ fn mutate_and_run(
     }
 
     let canonical = node.symbol_path;
-    let selected: std::collections::HashSet<String> = index
-        .compute_blast_radius(&canonical, depth)
-        .map(|r| r.impacted_tests.into_iter().collect())
-        .unwrap_or_default();
+    let radius = |depth: usize| {
+        let radius = index.compute_blast_radius(&canonical, depth);
+        radius.map(|r| r.impacted_tests).unwrap_or_default()
+    };
+    let selected = radius(depth);
+    let mut survey: Vec<Vec<String>> = (1..=DEEPEST).map(radius).collect();
+    let to_run = index.tests_to_run([canonical.as_str()]);
+    survey.push(to_run.into_iter().collect());
+    let mut by_depth = [Reach::default(); SURVEYED];
+    for (reach, tests) in by_depth.iter_mut().zip(&survey) {
+        reach.selected = tests.len();
+    }
 
     let mut missed_by_closure = Vec::new();
     let mut missed_by_blast_radius = Vec::new();
+    let mut left_out = Vec::new();
+    let mut unknown = 0;
 
     for name in &failed {
         // A failing test is reported by its short name, and several indexed
@@ -2017,14 +1837,13 @@ fn mutate_and_run(
         // the confident wrong answer this tool exists to catch.
         let matching: Vec<&String> = closures
             .keys()
-            .filter(|k| {
-                k.rsplit([':', '#', '.'])
-                    .next()
-                    .map(|s| s == name)
-                    .unwrap_or(false)
-            })
+            .filter(|key| key.rsplit([':', '#', '.']).next() == Some(name))
             .collect();
         if matching.is_empty() {
+            unknown += 1;
+            missed_by_closure.push(name.clone());
+            missed_by_blast_radius.push(name.clone());
+            left_out.push(name.clone());
             continue;
         }
         if !matching
@@ -2033,22 +1852,32 @@ fn mutate_and_run(
         {
             missed_by_closure.push(name.clone());
         }
-        if !matching.iter().any(|k| {
-            selected.contains(*k)
-                || selected.iter().any(|s| {
-                    s == *k
-                        || s.ends_with(&format!("::{}", name))
-                        || k.starts_with(&format!("{}::", s))
-                })
-        }) {
+        // A type is listed for the tests in it that no symbol stands for.
+        let has_it = |tests: &[String]| {
+            let is_it = |test: &String| {
+                let is_in = |key: &&&String| **key == test || key.starts_with(&format!("{test}::"));
+                matching.iter().any(|key| is_in(&key))
+            };
+            tests.iter().any(is_it)
+        };
+        if !has_it(&selected) {
             missed_by_blast_radius.push(name.clone());
+        }
+        for (reach, tests) in by_depth.iter_mut().zip(&survey) {
+            reach.failed += usize::from(has_it(tests));
+        }
+        if !survey.last().is_some_and(|tests| has_it(tests)) {
+            left_out.push(name.clone());
         }
     }
 
     Ok(Some(Outcome::Failed {
         missed_by_closure,
         missed_by_blast_radius,
+        left_out,
         total_failed: failed.len(),
+        unknown,
+        by_depth: by_depth.to_vec(),
     }))
 }
 
@@ -2067,8 +1896,13 @@ fn run_test_command(test_command: &str, root: &std::path::Path) -> anyhow::Resul
     Ok(combined)
 }
 
+/// Whether nothing was run because the project does not compile. Cargo builds every test
+/// before it runs the first, so where one has run, the compiler error is one that a test
+/// speaks of.
 fn did_not_compile(output: &str) -> bool {
-    output.contains("error[E") || output.contains("could not compile")
+    let is_a_result = |line: &str| line.trim_start().starts_with("test result: ");
+    (output.contains("error[E") || output.contains("could not compile"))
+        && !output.lines().any(is_a_result)
 }
 
 /// Test names a run reported as failing, in cargo's shape:

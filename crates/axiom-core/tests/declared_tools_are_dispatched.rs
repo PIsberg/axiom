@@ -76,6 +76,7 @@ async fn the_advertised_tool_set_is_the_documented_one() {
     names.sort();
 
     let mut expected = vec![
+        "axiom_affected_tests",
         "axiom_apply_mutation",
         "axiom_attest_commit",
         "axiom_eval_patch",

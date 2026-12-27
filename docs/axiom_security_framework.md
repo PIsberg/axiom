@@ -93,6 +93,25 @@ pins the fails-again and tampered cases.
 and the same process-tree kill, bounded by `AXIOM_TEST_TIMEOUT_SECS` (default
 600).
 
+**A name in the repository does not become part of a command.** `axiom_affected_tests`
+answers with commands that an agent runs as they are, and some of them hold the names of
+test files. Between double quotes a shell still runs `$(...)` and backticks, a runner
+takes a file called `--config=x` for an option, and a Java class goes in without quotes.
+PowerShell also ends a string at typographic quotes, and Windows makes `"` or `!` of a few
+letters when a program reads its arguments in a code page. So a command holds only names of
+letters, digits, spaces and `_-./:=@+,[]()`. A test with any other name, or in a file with
+one, is in no command and is listed in `tests_without_a_command`.
+`crates/axiom-core/tests/affected_tests_of_a_diff.rs` pins it.
+
+**A recording is trusted as far as whoever made it.** `axiom record` runs the test command
+as you would, unconfined, with an agent in each JVM that it compiles into a new directory of
+its own. What it keeps, `.axiom/ran.json`, decides which tests `axiom affected` leaves out,
+so take that file only from a run you trust, such as your own CI on the main branch. One
+that git tracks, or that is reached through a link, came with the code and is not used, and
+the answer says so. That holds for every name that opens the file: another case, letters
+that a file system takes for the same, and the short names of Windows such as `AXIOM~1`.
+A damaged one is an error, and the commit in it has to be a hash before git is asked for it.
+
 ### A verdict is never invented
 
 The failure mode this codebase treats as most serious is not an escape, it is a
@@ -122,8 +141,8 @@ Every indexed node is BLAKE3-hashed over its declaration and body, and the tree
 has a Merkle root that moves when any node's hash moves. A mutation produces a
 new root rather than overwriting the old one.
 
-Two limits worth stating plainly. Parsing is line-based heuristics per language,
-not Tree-sitter, unless you supply a SCIP index. And `.axiom/index.json` and
+Two limits worth stating plainly. Parsing is heuristics per language, not Tree-sitter,
+and resolves no names, unless you supply a SCIP index. And `.axiom/index.json` and
 `.axiom/attestations.json` are ordinary files: anything with write access to the
 workspace can edit them. What stops an edit going unnoticed is the seal and the
 chain, described next, not the filesystem.
@@ -163,14 +182,19 @@ being forged or edited; it does nothing about one being removed, since what is
 left still verifies and the history simply looks shorter. Each record naming its
 predecessor's seal means a deletion leaves the next record pointing at something
 that is not there, and `verify` reports it. The chain cannot catch truncation at
-the tail, because nothing points at the last record. Catching that needs the
-expected head stored where whoever can write the ledger cannot reach.
+the tail, because nothing points at the last record. `axiom git-hook --verify` has two
+things to compare with: the ledger in `HEAD`, or in the revision that `--since`
+names, whose records all have to be there still, and the seal given as
+`--expect-head`. When it has neither it says that it did not compare. Either is
+worth as much as the place it is kept in: whoever can rewrite the history can
+rewrite the ledger in it.
 
 Signing is optional and separates two claims. The seal shows a record has not
 been altered, and says nothing about who wrote it: anyone can recompute it. An Ed25519
 signature over the same fields says a particular key issued it, and cannot be
 moved onto a different record or taken off this one unseen.
-`axiom verify --trusted-key <pub>` requires a signature from the key you name; an
+`axiom verify --trusted-key <pub>` requires a signature from the key you name, given as
+its 64 hex digits or as the path of a file that holds them; an
 unsigned record does not satisfy it, because producing an unsigned record takes
 no key at all.
 
@@ -224,7 +248,7 @@ Tree-sitter or immutability sense.
 |    |    +-----------------------------------------------------+    |    |
 |    |    |  LAYER 3: MERKLE AST CORE              [PARTLY]     |    |    |
 |    |    |  BLAKE3 content addressing: built                   |    |    |
-|    |    |  Tree-sitter parsing: not built (line heuristics)   |    |    |
+|    |    |  Tree-sitter parsing: not built (token heuristics)  |    |    |
 |    |    |  Immutable store: it is a JSON file                 |    |    |
 |    |    +-----------------------------------------------------+    |    |
 |    +---------------------------------------------------------------+    |
@@ -261,7 +285,7 @@ would change the answer, the last column says so.
 | Reading the signing key out of the evaluation environment | **Contained.** `AXIOM_SIGNING_KEY` and `AXIOM_SIGNING_KEY_FILE` are refused to every child, including the probe. | No change; already enforced. |
 | A snippet that never terminates | **Contained.** Wall-clock deadline, whole process tree killed. | No change; already enforced. |
 | Editing a provenance record after the fact | **Detected, not prevented.** Every stored field is covered by the seal, and the signature covers the seal. Anyone with write access can still edit the file; `verify` fails on it. | No change. |
-| Deleting a provenance record | **Detected, except at the tail.** The chain breaks visibly. Truncating the last record leaves a consistent chain. | No: needs an external anchor for the head, which no layer here provides. |
+| Deleting a provenance record | **Detected.** The chain breaks visibly. At the tail it does not, and there it takes a committed ledger or `--expect-head` for `axiom git-hook --verify` to notice. | No: the anchor for the head is outside, in the git history or where the seal is kept. |
 | Backdoor inserted in code | **Not addressed.** The record says a check was seen to pass. It does not establish that the code is correct or that the check was adequate. | No. |
 | Host OS escape from an evaluation | **Not contained.** There is nothing to escape from: tier 2 already runs on the host. | Yes: that is the microVM's entire purpose. |
 

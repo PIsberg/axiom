@@ -1,17 +1,18 @@
 # axiom-ast
 
 The indexer: parsers, the symbol graph, blast radius, Zoekt search, disk I/O, SCIP ingestion.
-`src/lib.rs` is 5,388 lines as of 2026-12-24 and holds several indexes that must stay in
+`src/lib.rs` is 3,759 lines as of 2026-12-27 and holds several indexes that must stay in
 agreement: `nodes` (symbol to `AstNode`), `reverse_deps` (symbol to dependents), and the
-supporting `method_return_types` and `clean_file_texts` maps behind accessor inference. Anything
-that inserts into one usually has to update the others.
+type hierarchy and injection tables. Anything that inserts into one usually has to update the others.
+What only serves to work out edges at the end of a scan (`extents`, `gives`, `pending_refs`) is not saved.
 
 Read this before changing a parser, a symbol key, or the reference-resolution pass. Every entry
 below is an incident that reached main, with the test that now stops it.
 
-## Parsers are line-based heuristics, not ASTs
+## Parsers are heuristics, not compilers
 
-`parse_java_content` and its siblings walk lines and match on shape. That approach has already
+Every language is read as tokens with its brackets matched, through `src/tokens.rs` for all but C, after the
+line parsers they had were measured against a compiler. None of them is one. Going by lines has already
 produced: javadoc lines containing the words "the class Javadoc" hijacking the enclosing class
 name; methods filed under the last nested type because brace depth was not tracked; wrapped
 parameter lists dropping a method entirely; construction sites and `catch` clauses indexed as
@@ -35,7 +36,9 @@ tree's `.gitignore` names: reading past it made a repository of 709 source files
 343 MB of generated JSON in the trigram index. It never reads the user's global excludes, because the
 index has to be the same on every machine. A root that is not a directory is an error, since zero
 files from a mistyped path reads as an empty project, and a file that cannot be read is named in the
-summary and keeps what was known about it. `tests/scan_skips_vendor_dirs.rs` pins all of it.
+summary and keeps what was known about it. `build`, `dist`, `target` and `vendor` are left out by their names,
+and that hid `src/build/elf.rs` of the `object` crate and would hide a Java package `com.dist`. In `src` or
+`tests` one is source unless a manifest is beside it. `tests/scan_skips_vendor_dirs.rs` pins all of it.
 
 **Nothing outside the tree is read.** A repository can hold a link to anywhere on the machine it is
 cloned to, and an agent that may not open `~/.ssh` may still search the index. The walk follows a link to
@@ -78,27 +81,43 @@ adding a language or a literal:
 `tests/strings_are_not_code.rs` holds a file per shape, and Python's own half: that parser matched the
 raw line after the others had stopped, so an example in a docstring was a declaration.
 
-### The Java parser reads three languages, and the extras are gated on the extension
+A backslash takes the end of its line along, and in a Windows file that is two characters. The string ended after
+the first of them and its closing quote opened the next one. One such string hid 89 functions of CPython's
+`test_tokenize.py`, on Windows only.
 
-It matched only Java's shapes, so a Scala `object` indexed nothing at all and a `fun` or `def` was
-never a symbol: a Kotlin or Scala symbol was always a type. `object` and `trait` are now type
-keywords and `fun` and `def` declare methods, but only for `.kt`, `.kts`, `.scala` and `.sc`. Java
-never sees the extra keywords, which matters because `fun` and `def` are ordinary identifiers
-there and loosening a match in this parser has form.
+An identifier can have any letter in it. `extract_call_names` went by bytes, and the last one of `な` is a letter
+in Latin-1, so `な(` was cut in the middle of a character and one such file ended the scan.
 
-`declares_fun_or_def` looks at the tokens before the parameter list rather than at the whole line,
-so a call passing an argument named `fun_arg` does not match, and it cannot key on a brace because
-the commonest shape in both languages has none: a Kotlin `fun` with an expression body and no
-braces at all. A definition with no enclosing type, which Java cannot have, is owned by the file
-stem, close to what Kotlin does itself in compiling a top-level `fun` in Gate.kt into `GateKt`.
-The stem is validated as an identifier first: an empty owner is exactly the condition under which
-this parser once wrote machine-absolute paths into symbol names. `tests/jvm_symbols.rs` pins all
-of that, and pins the four failure modes alongside it.
+### Java, Kotlin and Scala are read by where a declaration can be
+
+`src/jvm.rs` replaced a parser that went by single lines and wanted a modifier, an annotation it knew and a brace on
+the same line. A package-private method, a parameterized test whose table takes several lines, a Kotlin test with a
+sentence for a name, a `data class` and every method of a class with its brace on the next line were not in the
+index. The other way round, what an anonymous class overrides was a method of the class around it.
+
+It reads tokens, only in a file and in a type, and passes over the body of a method. Java is told by shape, up to a
+brace or a semicolon; Kotlin and Scala by keyword, where lines and their indentation end what has no brace, Scala 3
+included. The keywords of the two are never looked for in Java, in which `fun` and `def` are ordinary names;
+`tests/jvm_symbols.rs` pins that, and `tests/jvm_layouts.rs` the shapes.
+
+Checked against javac's own parser (2026-12-25), on 2,766 files of JDK 21 and the 3,288 of a project with many
+tests. JDK: 28,251 of 43,745 methods before and 43,743 now, and 1,801 symbols that do not exist before and none now.
+The project: 8,596 of 8,679 tests before and all now. What is still missing is the compact constructor of a record,
+which is part of the record.
+
+- **A definition outside a type is the file's.** The name of the file is the owner, close to what Kotlin does itself
+  in compiling a top-level `fun` in Gate.kt into `GateKt`. It is checked to be a name first: an empty owner is
+  exactly the condition under which this parser once wrote machine-absolute paths into symbol names.
+- **An annotation makes a test when the last part of its name ends in `Test`**, as `@AsyncTest` and
+  `@org.junit.jupiter.api.Test` do. A class called `...Spec`, `...Suite` or `...IT` is a test as a whole, since what
+  is in it for ScalaTest and Kotest are calls.
+- **The hash of a method covers its annotations**, because a test is what it is given as well.
+- **A type that does not close has nothing in it that a write may replace.** With one brace missing, every method
+  below ends at the wrong one.
 
 ### A Rust test is marked by its attribute, not by its name
 
-`is_test` read only the declaration line, so `name.starts_with("test_") || decl.contains("#[test]")`
-was in practice just the name prefix: `#[test]` sits on the line above. This repository mostly
+`is_test` read only the declaration line, and `#[test]` sits on the line above. This repository mostly
 names its tests descriptively, so on 2026-09-11 it held 305 test attributes, 95 of them
 `test_`-prefixed, and indexed 94 tests. 210 of its own tests were filed as ordinary functions.
 
@@ -107,30 +126,192 @@ so a test the parser did not recognise could never be selected, and a change wou
 small, confident impacted set with the tests that actually cover it missing. That is a recall
 failure, and the fifth idea in the root CLAUDE.md is explicit about which direction is unsafe.
 
-`rust_test_attribute_above` reads the attributes `above_start` finds: whole ones, however many lines
-each takes, and nothing past the item before, so a plain function does not inherit the annotation of
-whatever sits above it. An attribute makes a test when the last part of its path is `bench`,
-`quickcheck` or has `test` in it. The list used to be three spellings with their closing bracket, so
-`#[tokio::test(flavor = "multi_thread")]` and `#[rstest]` made ordinary functions. It reads the
-stripped text, like every other decision here, because a fixture in this repository writes `#[test]`
-inside a string literal often enough to matter.
+An attribute makes a test when the last part of its path is `bench`, `quickcheck` or has `test` in it
+(`makes_test`), in a `cfg_attr` too, and `quickcheck! { ... }` makes one of each function in it. The list used to be
+three spellings with their closing bracket, so `#[tokio::test(flavor = "multi_thread")]` and `#[rstest]` made ordinary
+functions. A name that starts with `test_` made a test until 2026-12-27, and three functions of this repository were
+tests that no runner knows. It counts beside an attribute that is not known here, and for nothing else.
+`tests/rust_tests_are_recognised.rs` pins both directions, a fixture in a string literal and a function
+that follows a test included.
 
-`tests/rust_tests_are_recognised.rs` pins both directions, including the string-literal case and
-that a function following a test is not one.
+### C and C++ are read by their braces, and a call is not a declaration
 
-### A Go method belongs to its receiver
+`src/c_family.rs` replaced a parser that went by single lines and took one with a parenthesis that ended in
+`;` for a function. A call looks like that. So `helper(y);` in a body declared a second `helper`: the name was
+refused as ambiguous, and since the symbol stood where the call should have been, nothing led from a function
+to what it calls. A definition with its brace on the next line was not indexed at all (#137).
 
-A Go method declaration has no name before the first parenthesis, only the receiver.
-`parse_go_content` took everything before that paren as the name, which for a method is the empty
-string, so every method was skipped and `type` was not matched at all: a Go codebase held
-package-level free functions and nothing else, one symbol from a file declaring three.
-`go_receiver_and_name` reads the receiver out of the parenthesis and treats a pointer receiver as
-the same type as a value one. Structs, interfaces and aliases are all indexed, since matching only
-`struct` leaves the same gap one keyword narrower.
+Declarations are now read only where they can be, in a namespace, a type or the file, and a body is passed
+over. An `#else` starts from where its `#if` was, or the two spellings of one header open two braces and close
+one. A function at the margin while something is still open means that a macro held the brace, and reading
+starts again there. A prototype has the kind `declaration` and is dropped at the end of a scan when the tree
+defines the function, because the two are one function and one name.
 
-`tests/go_symbols.rs` is Go's equivalent of `jvm_symbols.rs`, and its absence is why this
-survived: `every_indexed_language_has_an_evaluator` checks Go is on both lists, and nothing
-checked that the parser finds what a Go file declares.
+Checked on zstd 1.6.0 against the 2,030 definitions `gcc -aux-info` lists (2026-12-25): the old parser had
+1,299 of them and 1,208 more that do not exist, this one has 1,817. Those still missing have names that a
+macro puts together, and the 162 it has beside them are in branches for other platforms or are renamed by a
+macro.
+
+### In JavaScript and TypeScript a test is a call, and set-up code belongs to every test it runs for
+
+`src/script.rs` replaced a parser that knew the lines a few keywords start. `it('adds up', () => ...)` is not
+one, so a project tested with Jest, Vitest, Mocha, Playwright or node:test had no tests in its index, only
+their helpers, and every blast radius in it was empty or named functions that nobody runs. The reader works on
+tokens with matched brackets. A case is keyed by its titles, `src/cart.test.ts::cart::adds up`, which is what
+`-t` takes, and only in a file that is a test's or binds the runner's name by an import. Methods, accessors,
+functions passed to a wrapper, assigned to `exports` or a prototype, and constants are symbols too.
+
+Checked against the TypeScript compiler's own tree of a 662-file project (2026-12-25): 4,951 of 4,954 cases,
+565 of 565 methods and 1,507 of 1,507 functions, where the parser before had none, none and 1,501. The three
+cases that are missing share a title with the one beside them, and one key.
+
+Four rules came with it:
+
+- **A title is any text, and mostly the name of what is tested.** `is_titled` tells such a test from a
+  declared one, and `keys_named` lets it answer to a short name only when nothing declared does. Without that
+  `it('sum')` made `sum` ambiguous, and the edge from the test to `sum` was dropped as a symbol depending on
+  itself.
+- **`src/extents.rs` says whose code a line is.** The last symbol declared above it is still the answer where a
+  parser records nothing. A `beforeEach`, the body of a `describe` and the top of the file are charged to every
+  test under them. They were charged to the test above. A line in a nested function counts for the functions
+  around it as well, and an import counts for nobody. Lines are all it knows, so where two symbols have one in
+  common, `const a = f(), b = g()` or `a, b = f()`, the last is charged and `on_one_line` gives the others all it has.
+- **A constructor is called by the name of its type.** `names_of` adds that name, for `constructor` and
+  `__init__` alike.
+- **What a bare name means is read from the file's own imports.** `app.get('/', handler)` uses `handler` without
+  calling it, and `{ list: listItems }` renames `list`. The reader knows both, which looking for `name(` does not.
+
+### Which Python tests there are, and what runs for them, takes all files
+
+`src/python.rs` replaced a parser that kept one class name. `testOpens` in a `TestCase` was a function nobody runs
+(#139), a nested class or function lost its owner, two functions called `wrapper` in one file were one symbol, and
+nothing led from a test to a fixture, to `setUp` or to a constant.
+
+Checked against Python's own `ast` (2026-12-25), on the 4,893 files of the standard library, networkx, numpy, scipy,
+scikit-learn, matplotlib, pyarrow and fsspec that Python 3.11 can read: 101,689 of 125,116 functions and 13,761 of 19,581 classes before, 23,044
+symbols that do not exist, and all of them now with none beside them. 12,437 module-level variables are new.
+
+A file is read statement by statement, with its indentation, and what depends on others waits for `settle`:
+
+- **Which methods are tests.** unittest runs `test*` in what inherits its `TestCase`, wherever that is written, and
+  pytest runs that and `Test*` classes. `FakeGate::test_mode` is neither. The test that pins this was checked
+  against what pytest collects.
+- **A class that inherits tests is one**, as for Java, since they run under its name.
+- **What runs for a test** is a dependency `x::`, all that `x` has and no step further away: `setUp` and the like of
+  its class and of those above, the fixtures it asks for by a parameter or a string, and the automatic ones. A
+  fixture is looked for in the class, the file and each `conftest.py` above, as pytest does, and anywhere when it is
+  in none of them, because it can be imported. A parameter with a default asks for none.
+- **A `pytest_*` hook is not a part of a test.** For one version it was, and one `.get(` in networkx's `conftest.py`
+  made every method called `get` select all 3,611 tests.
+- **A property is reached by its name**, as a method is, and what has two underscores on both sides by the name of
+  its type.
+
+Judged against what ran: the calls that 3,611 tests of networkx make themselves were recorded with `sys.setprofile`.
+Of the 6,283 to something the test names, 4,935 were in the graph and 6,260 are. Of all functions that a test runs,
+however deep, depth 1 selects 20% instead of 9%, and 48% of what it selects does run the function, where 59% did.
+What it cannot see is an operator on a value whose type nobody writes, `G[1]` or `len(G)`.
+
+### No file takes the server down or keeps it busy
+
+A repository can hold any file. A parser that calls itself for each bracket overflows its stack on a 60 KB file of
+open brackets, and that ends the process; one that reads on from each bracket to the end of the file takes
+minutes over it; one that copies what it has read at each `#if` runs out of memory. `script.rs` and
+`c_family.rs` did all three until an automated security review pointed at the first (2026-12-25). They now stop following
+declarations in declarations at a depth nobody writes, look ahead a number of steps that is proportional to the
+file, and store a declaration's own text and not its line, which in a minified file is all of it.
+`tests/hostile_sources.rs` gives every parser 60,000 levels of each shape. Add the shape there when a parser learns
+one. It hands the text over directly, because through the disk it times the virus scanner.
+
+Two more ways were found by looking for the pattern after a second review. **Two lists that multiply:**
+`Map<A, B, ...> a, b, ...;` kept each name with each type, and 40 KB of that ran for over ten minutes. Keep the
+two lists, and charge a limit for what is written and not for what is read: a third review found one name that
+3,000 imports end in, and one method that gives 3,000 types to each of its 3,000 callers. Set-up code and the tests
+it runs for are such a pair in every language, which is what `share` is for: the first test gets it all, and the
+others have what the first one has. An import that names 3,000 things and its 3,000 users are another, and so is
+`a0 = a1 = ... = 1` with the hash of the statement for each name; `Text::import` and `Text::body` keep a digest of
+what is long. **A name that is copied for everything below it:** a key has the names of what is around it, so a class
+with a name of 20 KB and 3,000 methods made 60 MB of keys. A name of over `LONGEST_NAME` bytes is none, a title
+is cut there, and `fits` holds every key to `LONGEST_KEY` beyond the path of its file.
+
+### A test is a test by the name of its file or directory, in whole words
+
+`is_test_path_or_file` is the one place that says which files are tests. C and TypeScript looked for "test"
+anywhere in the path, which `src/latest.c` and `src/inspector.ts` have, and the directories were looked for
+between two slashes, which `tests/a.rs` at the root does not have. Where a file declares its tests with a
+framework's macro, by GoogleTest, Catch2, doctest or Boost, those are the tests and its functions are helpers.
+The key has the name the framework runs the test by: `Suite.Name` or the title. JavaScript is the same.
+
+### In Go a name says what it means, and an edge is a key
+
+`src/go.rs` replaced a parser that knew `func` and `type` at the start of a line. A type in `type ( ... )`, every
+constant and variable, benchmarks, fuzz tests and examples were not in the index or not as what they are, and
+`t.Run` in a test led to each method called `Run` in the tree.
+
+Go is the one language here that can be resolved without a compiler: a name that stands alone is of the package,
+which is the directory, and one behind an import is of that package. So `settle` gives keys and not names, once
+every file is read, and `record_references` leaves Go alone. `go.mod` says which directory an import means, and
+without one it is the directory the path ends in.
+
+- **A method is looked for in the type of the value it is called on**, where that is written: a parameter, `var x T`,
+  `T{}`, `&T{}`, `new(T)`, a conversion, or what the function that made it says it returns, read in that function's
+  own file. `Local` keeps this block by block, because `x` in an `if` or a `case` can be something else. A value
+  that does not say it goes by the name of the method, as in the other languages, and that is never narrowed by a
+  guess.
+- **What nobody calls by name belongs to its type.** `String`, `ServeHTTP` and the like are called by Go's own
+  packages, so whoever mentions the type has them.
+- **What runs for a test**: `TestMain` and each `init` of the directory, what `var _ = Describe(...)` holds, and the
+  methods of a suite for the test that hands it over, with those of the types in it.
+- **A test is what `go test` runs**: in a `_test.go` file outside `testdata`, with the right parameter, and an
+  example only when it says what it prints.
+
+Checked against `go/parser` on Go 1.24's own source (2026-12-26), 6,976 files: 56,112 of 56,112 functions, 27,569 of
+27,576 methods, 13,514 of 13,514 types and 113,756 of 113,760 constants and variables, with none invented outside
+files that are wrong on purpose. The parser before had 27,442 methods, 12,452 types and 1,046 that do not exist.
+
+Judged against what ran: 1,113 tests of 23 packages were each run alone with coverage (2026-12-26). All are in the
+index, where 966 were. Of the 32,227 functions they ran, 2 cannot be reached from their test. At depth 1 the answer
+is right for 14.8% of what it selects, where it was 7.0%, and at depth 8 it has 96.8%, where it had 87.6%.
+Knowing the types of values halved what depth 1 selects. The 194 hits that left depth 1 with it are at depth 2 to 4,
+where the call is: they had been found by a name that something else shares.
+
+`tests/go_symbols.rs` and `tests/go_edges.rs` pin the two halves.
+
+### In Rust the modules and the `use` lines say what a name means
+
+`src/rust.rs` and `src/rust/names.rs` replaced a parser that went by lines and kept the names it saw. `Vec::new()`
+led to every `new` in the tree, so each test of this repository was selected for most changes, and constants, type
+aliases, macros and what is declared in a function were not in the index, so nothing led through a table such as
+`PARSERS` (#136). `settle` gives keys, as for Go, and `record_references` leaves Rust alone.
+
+- **A path is followed through what `mod`, `use`, globs, aliases and `Cargo.toml` say.** `crate::` is the crate that
+  the file is in, a library goes by the name in its manifest, and a workspace can call a package something else. A
+  `use` that leads nowhere can mean the one thing here that has the name, since a tree can be a part of one.
+- **A method is looked for in the type of the value it is called on**, by `Locals`, block by block, which Go has as
+  well. Where nothing says the type, it is any method that can be called there: one that takes `self`, that is not
+  private to a module elsewhere, and that is in a package this one needs. Those are the compiler's own rules, so
+  none of them loses an edge. `Files` that no `mod` leads to are not held to them.
+- **What nobody calls by name belongs to its type**: `fmt`, `drop` and whatever else a trait from outside asks for.
+- **A test that starts a program** by `CARGO_BIN_EXE_name` or `cargo_bin` depends on its `main`.
+- **A name from outside is a dependency too**, as in Go. The first version of both dropped it, and a verdict key was
+  given that no upgrade of a library moves. A glob or a trait from outside has no name to write down, so what is
+  unexplained beside one depends on the `use` itself.
+
+Checked against `syn` (2026-12-26) on 384 crates, 11,728 files: 566,322 of 566,339 declarations, and 2 that are not
+there. All that are missing but one are in a directory called `build` beside a manifest. The parser before had
+191,047 of them, one constant among 280,268 included, and 31,537 that do not exist.
+
+Judged against rust-analyzer's references in this repository: 5,476 of 5,509 uses of one declaration by another are
+in the graph, and 482 that are not uses, most of them `.as_str()` on something whose type nobody writes. Before
+there were 31,688 edges and 4,292 of them were right.
+
+**Measure the time on real crates and not only on hostile ones.** The first version took 20 seconds for typenum, which
+is 1.2 MB: every mention walked all impls that share a method's name. What is looked up by name is now a table by
+owner and name, and a list goes no further than what shows that there are more than `FEW`.
+
+What still goes by its name alone is what a macro writes, and the parts of a tuple or of a `match` on something whose
+type is not written.
+
+`tests/rust_symbols.rs` and `tests/rust_edges.rs` pin the two halves.
 
 ## Symbol keys
 
@@ -153,10 +334,10 @@ to it.
 
 `impl` and `trait` were tracked and `mod` was not, so two modules declaring the same function were
 one key: the second `index_node_at` overwrote the first and the surviving node carried the second
-declaration under a name that reads as either. `rust_symbol_in` joins the whole owner stack, so a
-function inside an `impl` inside a `mod` carries all three. A bare module declaration with no body
-opens no scope and must not become an owner, or every symbol below it is filed under a module
-whose body is in another file.
+declaration under a name that reads as either. A key has everything around it, so a
+function inside an `impl` inside a `mod` carries all three, and so does one inside a function. A bare module
+declaration with no body has nothing in it, or every symbol below it is filed under a module
+whose body is in another file. An `impl` is named by the first name in its type, `unit` when it has none.
 
 Twins guarded by mutually exclusive `cfg` attributes stay one key on purpose: they are one name in
 one scope and only one is ever compiled, so a single node with both declaration lines recorded is
@@ -234,22 +415,60 @@ of the file declares. `tests/source_extent.rs` pins the shapes.
 
 ## Dependency edges
 
-### Java has three mechanisms and everything else has a fourth
+### A Java method has what its own code can get to
 
-Java edges come from imports, from same-package and fully-qualified references, and from accessor
-return-type inference, since a test calling an accessor never names the type it returns. Comments
-and string literals are stripped first, because matching raw file text turned every javadoc
-mention into a dependency. `test_e2e_comment_stripping_and_class_literal_dependencies`,
+Every node of a Java, Kotlin or Scala file used to have every import and every type of that file, and the
+return type of an accessor was looked up when a question was asked, in one table for the whole tree that
+held one type per method name. All tests of a file were selected together, and `analyze()` on 90 detectors
+returned whichever was parsed last. Two steps replaced both (#142):
+
+- **`src/jvm_uses.rs` follows the names within the file.** A method has what its lines mention, what the
+  helpers, fields and nested types it mentions do in turn, and what is written on the types around it. A test
+  also has what runs for it without a mention: `@Before...` and `@After...` methods, initialised fields,
+  blocks, constructors, what overrides a method of a class above, and what `@MethodSource` names. A type has
+  everything in it and every import, which is what `closure_hash` needs.
+- **`Tree` works out what a call gives, when all files are read.** `door.check().verdict` names neither type.
+  Each type's methods, fields and record components are kept with the types they give, and looked up for the
+  types a declaration mentions and those above them, until nothing is added.
+
+A class called `...Test` was a test itself and stood for all that is in it, which selected whole classes again.
+It is a class now when its tests are in the index. One that extends a type with tests in it stays a test, since
+those run under its name and no symbol says so. A Kotlin or Scala function outside a type has the kind
+`function` and is reached by its name alone.
+
+Following is limited per file, or one in which every method calls every other takes the square of its size. No
+limit drops an edge in silence: a method that ran out has a dependency `pkg.Type::`, all of that type, and the
+walk treats it as just as near; a function in no type points in the same way at the first one that ran out,
+which has all that the file mentions; and of the declarations whose calls give too many types, the first has
+every type that any call gives, and the others point at that one. Measure what real files need before setting
+such a limit. The first was 200 steps for each word, and cut 2,600 methods of the JDK short. Set one for each
+declaration where the work is shared between threads: what is left of a common one depends on who came first.
+
+The walk has to follow a `::` when it meets the name in front of it and not when it goes on from there, or
+something else at that depth has led to the same place by then, one step further away.
+`a_call_that_gives_too_much_misses_nothing` found that.
+
+Judge a change here against bytecode and not by the size of the answer. On async-test-lib (2026-12-25), 6,249
+tests reach 18,246 types within their class according to `javap`. The edges held 14,389 of those before, with
+whole classes selected, and 18,230 now, while the tests selected for those types went from 83,369 to 67,771.
+The first version of this passed every fixture and had lost 1,259 real edges, all through types that a call
+returns and nobody writes down. Most of what is still selected in vain shares a short name such as `Builder`.
+The index of that project went from 223 to 41 MB, and of the JDK's 2,766 files from 243 to 77 MB.
+
+`tests/jvm_edges.rs` pins each way a test gets to a type. Comments and string literals are stripped first,
+because matching raw file text turned every javadoc mention into a dependency.
+`test_e2e_comment_stripping_and_class_literal_dependencies`,
 `test_e2e_same_package_dependencies_blast_radius` and
-`test_e2e_accessor_return_type_dependency_resolution` pin the three. Widening any of them
-re-admits comment noise; narrowing drops real dependents. Judge a change by measuring both
-directions against a real repository, not by the size of the result set.
+`test_e2e_accessor_return_type_dependency_resolution` pin that from the outside.
 
-Rust, Python, TypeScript, JavaScript, Go and C/C++ had none of that: their parsers recorded each
+### Everything else is resolved by name
+
+Python, TypeScript, JavaScript and C/C++ had none of that: their parsers recorded each
 file's import lines verbatim as every node's dependencies, so `reverse_deps` was keyed by strings
 naming crates outside the tree and nothing ever resolved to an indexed symbol. `record_references`
 and `resolve_reference_edges` supply the missing pass: references are collected per line while
-parsing, then, once the whole tree is read, each is charged to the last symbol declared above it
+parsing, then, once the whole tree is read, each is charged to the symbol whose code it is in, by the
+extents its parser recorded, or else to the last symbol declared above it,
 and kept only if some indexed symbol answers to that name. The pass runs at the end of
 `scan_directory` because a file that references a symbol defined further down the walk cannot be
 resolved when it is read. `tests/blast_radius.rs` pins it.
@@ -263,6 +482,57 @@ Its entries are in the order of the symbols, and everything else `compute_blast_
 map goes through `in_key_order`. Which path is given for a test is the first one the walk meets, so without
 that the same question had another answer in every process.
 `the_same_question_has_the_same_answer` pins it.
+
+### What may be left out is not what to run first
+
+`compute_blast_radius` stops at a depth, so a test it does not name may still fail. `tests_reaching` in
+`src/affected.rs` follows every edge from many symbols at once, and is what a run that leaves tests out has to ask.
+It adds one rule: a member that nobody names belongs to its type, because a base class outside the tree or a name in
+a string can call it. It goes through the users of a name once, since every method of a Java class has the name of
+its class.
+
+What a diff changed is worked out in `src/change.rs`: `file_change` cuts the old and the new text of a file into the
+lines of each symbol and the rest, and compares those. A type stands for its header and not for its methods, or an
+edit to the last line of a class changed the class and all who mention it. An import is given back as the names it
+brings in. Rust and Go resolve a name by what is declared around it, so there `differs_from` compares the graph with
+the one from before. `tests_to_run` adds the tests that read files by a path they put together
+(`WHERE_IT_IS`), which no edge can show. `tests/change.rs` and `tests/affected.rs` pin these.
+
+**What runs without a call is in `src/loads.rs`.** A view of Flask, a Spring controller behind `MockMvc`, a function
+that a module calls at its end, an `init` of Go, a hook of pytest and a set-up file of vitest all came back as changes
+without a test (2026-12-27, 13 of 20 small projects). `walk` asks it at each symbol. It is read from the texts when
+somebody asks, is not saved, and `compute_blast_radius` leaves it alone, because whoever loads a file is often
+everybody. Rules that are easy to lose:
+
+- **Only a call runs something on load**: a name that is called or given to a call outside every function body. What
+  is asked of a name from outside the tree is not ours, or `os.environ.get` runs each `get` there is.
+- **A decorator that is a function of a module keeps nothing.** `@app.route` hands a function over and
+  `@nx._dispatchable` does not. When `import networkx as nx` was misread, a change in networkx selected 92% of the
+  suite.
+- **A name can be another one on the way.** `from m import a as b`, a default import and `export { a as b }` are
+  followed, and a name that the file declares itself means that one.
+- **Who reads the tree is followed without it** (`tests_that_read_the_tree`). An extension that JUnit is told of by a
+  service file looks for its own directory, and it runs for every test. Followed by `loads`, that made each of them a
+  reader: a line in a workflow of async-test-lib selected 10,856 tests, where 10 have something to do with it.
+- **A container leads to what names it and not to the whole file.** The symbols on the lines whose code names something of
+  `STARTS_A_CONTAINER` count, and the file as one that is loaded. A comment, a string and an import start nothing. A
+  class with tests in it is not looked for either, unless its annotation makes a bean: `@DisplayName` on a test led
+  through every test that starts Spring. Without these two, a change to a test of async-test-lib at `4324b18cd`
+  selected 43.3% of the suite on average, and with them 22.3% (2026-12-27, 301 tests sampled).
+- **`untested` says whether it is certain.** In Rust, Go and C it is, unless the way led to a `main`. Elsewhere no edge
+  is no proof, and `axiom-core` makes it a reason to run everything.
+
+`tests/runs_on_load.rs` pins each, with what must not be selected beside it.
+
+Judged against what ran (2026-12-27): of the 94,996 pairs of a function of networkx and a test that runs it, 2 are
+missing, and a change to one function selects 16.6% of the suite on average and 0.8% would do. It was 12.1% before what
+runs on load counted.
+
+On async-test-lib a change selects 43.4% of the tests on average over all symbols, tests among them, and the references
+in its class files 32.7%, class by class. The mean hides two kinds of symbol. Of the main module 415 of 7,458 were asked
+at `4d90f66b8` (2026-12-27, without what runs on load): the median and the 25th percentile are both 98.5%. For a test
+the median is 0.17%. Part of the first is not real: types go by their last name, so a private record `Path` in one
+test links everybody who reads a file (#160).
 
 ### Three ways the pass has silently dropped an edge
 
@@ -377,10 +647,15 @@ change; `rescan()` brings one tree up to date in place. An index from before thi
 a root outside it nor a key that climbs out of its root is opened after a load: the index is a file
 somebody else may have written. The same goes for a document in a SCIP file.
 
+**An index is also out of date when the parsers change.** What a parser could not see is missing from the
+index it made, and the files being the same says nothing about that: after an upgrade a server went on
+answering from what the older version had understood. `build.rs` hashes `src/` into `AXIOM_PARSERS`, each
+scanned tree records it, and `drift()` reports a tree that another version read as `other_parsers` with no
+file changed. It is a hash and not a number, because a number has to be remembered.
+
 **A tree scanned again must give the index a first scan would.** What is derived from all files at once
-(`method_return_types`, the type hierarchy, the injection tables) starts over on a full scan, and
-`payload_to_update` does the same for what was saved, or a deleted method lends its return type to every
-later call of that name. `forget_file` clears a file's share of the graph, and `drop_file` its text as
+(the type hierarchy, the injection tables) starts over on a full scan, and
+`payload_to_update` does the same for what was saved, or a class goes on extending what it once did. `forget_file` clears a file's share of the graph, and `drop_file` its text as
 well. `tests/drift.rs` compares the two files line by line.
 
 **A symbol an agent recorded without writing it to a file is in no file.** `recorded` marks those, and

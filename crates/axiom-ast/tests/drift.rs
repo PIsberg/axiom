@@ -157,6 +157,44 @@ fn an_index_from_before_files_were_recorded_says_so() {
     assert!(AstIndex::new().drift().expect("known").is_empty());
 }
 
+/// What an index says about a file depends on who read it. One that another
+/// version of axiom saved lacks what that version could not see, and the files
+/// being the same is no reason to call it up to date.
+#[test]
+fn an_index_that_other_parsers_made_is_read_again() {
+    let tree = Tree::new();
+    assert!(tree.indexed("").drift().expect("known").is_empty());
+
+    let path = tree.0.join(".axiom/index.json");
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    // By a version that said which one it was, and by one from before that.
+    let mut by_another = saved.clone();
+    by_another["sources"]["."]["parsers"] = "another version".into();
+    let mut by_an_older = saved;
+    let source = by_an_older["sources"]["."].as_object_mut().unwrap();
+    assert!(source.remove("parsers").is_some(), "{raw}");
+
+    for mut index in [by_another, by_an_older] {
+        // What that version did not see.
+        index["nodes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("src/lib.py::lib");
+        std::fs::write(&path, index.to_string()).unwrap();
+        let index = load(&tree.0);
+        assert!(index.get_symbol("lib").is_none());
+        let drift = index.drift().expect("known");
+        assert_eq!(drift.len(), 1, "{drift:?}");
+        assert!(drift[0].other_parsers, "{drift:?}");
+        assert!(drift[0].changed.is_empty(), "no file changed: {drift:?}");
+
+        index.rescan(&drift[0]).expect("scan again");
+        assert!(index.get_symbol("lib").is_some());
+        assert!(index.drift().expect("known").is_empty());
+    }
+}
+
 /// An index is committed, so it can come from somebody else.
 #[test]
 fn an_index_does_not_reach_outside_its_tree() {

@@ -239,7 +239,7 @@ fn an_out_of_tree_name_is_covered_rather_than_treated_as_a_gap() {
     let dir = TempDir::new("outside");
     dir.write(
         "user.rs",
-        "use some_external_crate::Thing;\npub fn uses_outside_world() -> bool { true }\n",
+        "use some_external_crate::Thing;\npub fn uses_outside_world() -> bool { Thing::is_open() }\n",
     );
     dir.write(
         "user_test.rs",
@@ -394,15 +394,15 @@ fn an_in_crate_path_resolves_here_rather_than_counting_as_outside() {
         "auth.rs",
         "pub fn validate_token(token: &str) -> bool { token.len() > 10 }\n",
     );
-    // The `use` line is the only mention: no bare call to fall back on, which is
-    // the case that was silently unsound.
+    // It is not called, so there is no `validate_token(` to go by, which is the
+    // case that was silently unsound.
     dir.write(
         "auth_test.rs",
         "use crate::auth::validate_token;\n\
          \n\
          #[test]\n\
          fn test_uses_only_the_path() {\n\
-         \x20   assert!(true);\n\
+         \x20   assert!(tokens().any(validate_token));\n\
          }\n",
     );
 
@@ -443,8 +443,8 @@ fn an_external_path_is_still_charged_to_the_environment() {
         "use anyhow::Result;\n\
          \n\
          #[test]\n\
-         fn test_uses_anyhow() {\n\
-         \x20   assert!(true);\n\
+         fn test_uses_anyhow() -> Result<()> {\n\
+         \x20   Ok(())\n\
          }\n",
     );
 
@@ -458,6 +458,66 @@ fn an_external_path_is_still_charged_to_the_environment() {
         "a crate outside the tree must stay outside even when a local symbol \
          shares its last segment: {closure:?}"
     );
+}
+
+/// Which languages that holds for must not depend on how each one is read.
+///
+/// Go and Rust are resolved by what their own imports say, and the first version of
+/// that dropped a name as soon as it led out of the tree. Nothing was then left to
+/// refuse a key by, and one was given that no upgrade of a library moves.
+#[test]
+fn no_language_is_keyed_without_what_it_uses_from_outside() {
+    for (file, text) in [
+        (
+            "a_test.rs",
+            "use far::Gate;\n#[test]\nfn test_a() { Gate::open(); }\n",
+        ),
+        ("b_test.rs", "#[test]\nfn test_a() { far::gate::open(); }\n"),
+        ("c_test.rs", "#[test]\nfn test_a() { far::gate!(); }\n"),
+        (
+            "d_test.rs",
+            "use far::*;\n#[test]\nfn test_a() { open(); }\n",
+        ),
+        (
+            "e_test.rs",
+            "use far::Opens as _;\n#[test]\nfn test_a() { 1.open(); }\n",
+        ),
+        (
+            "f_test.rs",
+            "use far::*;\n#[test]\nfn test_a() { gate!(); }\n",
+        ),
+        (
+            "g_test.rs",
+            "#[test]\nfn test_a() { use far::Opens; [1].open(); }\n",
+        ),
+        (
+            "a_test.go",
+            "package a\n\nimport (\n\t\"far.org/gate\"\n\t\"testing\"\n)\n\nfunc TestA(t *testing.T) { gate.Open() }\n",
+        ),
+        (
+            "test_a.py",
+            "from far import gate\n\ndef test_a():\n    gate.open()\n",
+        ),
+        (
+            "a.test.ts",
+            "import { gate } from 'far';\ntest('a', () => { gate.open(); });\n",
+        ),
+        (
+            "ATest.java",
+            "import far.Gate;\nclass ATest {\n    @Test void a() { Gate.open(); }\n}\n",
+        ),
+    ] {
+        let dir = TempDir::new("languages");
+        dir.write(file, text);
+        let index = scan(&dir);
+        let tests = index.test_closures();
+        assert_eq!(tests.len(), 1, "{file}: {tests:?}");
+        for (test, closure) in tests {
+            assert!(!closure.outside.is_empty(), "{file}: {closure:?}");
+            let key = index.closure_hash(&test, &EnvironmentKey::uncovered());
+            assert!(key.is_none(), "{file}: {closure:?}");
+        }
+    }
 }
 
 /// Behind the selector, a cache saves exactly what it unsafely skips.

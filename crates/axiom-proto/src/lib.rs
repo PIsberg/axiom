@@ -225,27 +225,15 @@ pub struct AgentHandoff {
 }
 
 impl AgentHandoff {
-    /// Compute deterministic BLAKE3 digest of the structured handoff
+    /// A digest of everything the handoff says.
+    ///
+    /// Over its JSON, where each field has its name and its end, so no two that differ have
+    /// the same bytes. They were hashed one after the other before, and three were left out.
     pub fn compute_digest(&self) -> String {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(self.handoff_id.as_bytes());
-        hasher.update(self.sender_agent.as_bytes());
-        hasher.update(format!("{:?}", self.intent_op).as_bytes());
-        hasher.update(self.target_symbol.as_bytes());
-        if let Some(h) = &self.target_cas_hash {
-            hasher.update(h.as_bytes());
-        }
-        hasher.update(self.pre_merkle_root.as_bytes());
-        if let Some(r) = &self.post_merkle_root {
-            hasher.update(r.as_bytes());
-        }
-        for t in &self.blast_tests {
-            hasher.update(t.as_bytes());
-        }
-        if let Some(c) = &self.ctop_hash {
-            hasher.update(c.as_bytes());
-        }
-        format!("blake3_handoff_{}", hasher.finalize().to_hex())
+        let text = serde_json::to_vec(self).expect("a handoff has only text in it");
+        let mut hasher = blake3::Hasher::new_derive_key("axiom 2026-12-26 agent handoff v2");
+        hasher.update(&text);
+        format!("blake3_handoff_v2_{}", hasher.finalize().to_hex())
     }
 
     /// Render dense canonical wire representation for agent context and attestation prompts
@@ -256,7 +244,7 @@ impl AgentHandoff {
             self.sender_agent,
             self.intent_op,
             self.target_symbol,
-            &self.pre_merkle_root[..self.pre_merkle_root.len().min(12)],
+            self.pre_merkle_root.chars().take(12).collect::<String>(),
             self.blast_tests.len(),
             self.ctop_hash.as_deref().unwrap_or("NONE")
         )
@@ -924,7 +912,8 @@ pub mod signing {
 /// This does not detect a ledger truncated at the end. Nothing points at the
 /// last record, so removing it leaves a chain that is internally consistent.
 /// Catching that needs the expected head recorded somewhere the writer of the
-/// ledger cannot reach, which is outside what this file can do for itself.
+/// ledger cannot reach. `axiom git-hook --verify` takes it from the git history or
+/// from its caller.
 pub fn verify_chain(records: &[ProvenanceAttestation]) -> Result<(), String> {
     for (i, record) in records.iter().enumerate() {
         if let RecordState::Altered(how) = record.state() {

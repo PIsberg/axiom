@@ -33,22 +33,24 @@ snippet in that symbol's own language, and gets an answer in milliseconds.
 
 The blast radius walks the reverse dependency graph from a changed symbol to the
 tests that use it, so an agent runs those while it works instead of the whole
-suite. On a 35,452-symbol Java tree with 10,312 tests, a change to one symbol selects a
-median of **14 tests** and prunes a median of **99.9%** of the suite (seeded
-sample of 60 symbols), and the selection itself takes a median of 0.33 to 0.45 s
-(measured 2026-12-24). A class that most of the suite goes through selects most
-of it, 5,930 tests at the most here. The answers are specific to the
+suite. On a 38,920-symbol Java tree with 11,404 tests, a change to one symbol selects a
+median of **6 tests** and prunes a median of **99.9%** of the suite (seeded
+sample of 60 symbols, 8 of which no test reaches directly), and the selection itself
+takes a median of 0.24 s (measured 2026-12-27). A class that much of the suite uses
+selects more, 2,066 tests at the most here. The answers are specific to the
 symbol: the mean pairwise Jaccard overlap between two symbols' selections is
 0.01, so two different changes get two different test sets rather than one
 generic subset. The saving grows with the suite, which makes large, slow test
 suites exactly where the feature earns the most.
 
-It is a first pass and not a replacement for the suite, and that too is measured.
-`axiom cache-validate` breaks symbols on purpose and runs the project's own suite.
-On this repository on 2026-12-24 ten such changes made 240 tests fail, and the
-blast radius at depth 2 had picked 84 of them. Most of the others, 137, belong to
-two functions that nearly every request goes through. So run the whole suite once
-before a change is finished.
+The blast radius is a first pass. What may be left out at the end is what
+`axiom affected` answers, for a whole diff and with no limit on depth, and that is
+measured too. `axiom cache-validate` breaks symbols on purpose and runs the project's
+own suite. On this repository on 2026-12-27 ten such changes made 293 tests fail.
+The blast radius at depth 2 had 92 of them, and `axiom affected` had all 293 while
+it left out 59% of the suite. The selector had been changed after an earlier run on the
+same ten symbols, so this shows those holes closed and not how often it misses elsewhere
+([#153](https://github.com/PIsberg/axiom/issues/153)).
 
 ### Coordinate many agents on one codebase
 
@@ -97,6 +99,11 @@ measurements; the figures to quote are in
 * **Blast-radius test selection.** Reverse dependency reachability narrows a
   change to the tests that can reach the symbol, with deeper layers surveyed and
   reported separately so a caller can widen.
+* **The tests a diff can break.** `axiom affected` compares the files with a git
+  revision, follows every changed line to the tests behind it, and gives the
+  commands. Where a change cannot be followed, such as one to a manifest, it says
+  to run everything and names the reason. For Java, `axiom record` keeps what each
+  test really ran, which leaves out far more.
 * **Snippet evaluation in the symbol's own language.** Rust goes to `rustc`,
   WebAssembly to wasmtime, and Python, JavaScript, TypeScript, Go, Java, Kotlin
   and Scala to their own toolchains. Every verdict comes from a real run of the
@@ -128,7 +135,7 @@ which 10,312 are tests.
 
 | Operation | Measured | Notes |
 |---|---|---|
-| `axiom scan` | 3.7 to 6.3 s | Produces a 214 MB index. Paid once: a running server follows later edits by itself. |
+| `axiom scan` | 3.7 to 6.3 s | Produced a 214 MB index then, and a 42 MB one on 2026-12-27. Paid once: a running server follows later edits by itself. |
 | A server's first answer | 2.6 to 5.1 s | Loads that index and rebuilds the trigram index. Once per session. |
 | `axiom_search_regex`, warm | 127 to 166 ms median | Range across three runs, over MCP. Nearly all of it looks for edited files, which every call does first. `git grep` over the same tree: 0.96 s median. |
 | `axiom_query_symbol`, warm | 165 to 203 ms median | The same, and it reads the symbol's file. |
@@ -140,19 +147,25 @@ which 10,312 are tests.
 484 are tests. `axiom scan` took 77 to 236 ms, and a warm call takes a median of
 8 to 10 ms.
 
-The blast-radius figures and the latencies of both trees come from
+The latencies above are from 2026-12-24. The blast-radius figures were taken again on
+2026-12-27, after the parsers had been rewritten, on newer commits of both trees: 3,398
+files and 11,404 tests in Tree A, 156 files and 640 tests in Tree B. They come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
 which asks a running server about each non-test symbol in turn. Its output on
 this repository, at depth 1:
 
 ```text
-suite             484 tests
-non-test symbols  790
-reach >= 1 test   428 of 790 asked
-tests selected    mean 37.5, median 7, max 235
-pruned            mean 92.3%, median 98.6%
-mean Jaccard      0.03
+suite             640 tests
+non-test symbols  1889
+reach >= 1 test   507 of 1889 asked
+tests selected    mean 6.1, median 3, max 115
+pruned            mean 99.0%, median 99.5%
+mean Jaccard      0.01
 ```
+
+On 2026-12-24 a symbol here selected 37.5 tests on average. Fewer are selected now because
+a call leads to the function it means and no longer to each one of that name. The population
+is another one as well: 263 constants and statics were not symbols then.
 
 Figures before 2026-09-11 quoted a 71-test suite for this tree, which was an
 artefact rather than a measurement: a Rust function was only recognised as a
@@ -160,8 +173,8 @@ test when its own name began with `test_`, so 210 of this repository's own
 tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
-The two trees together show how the value scales: a median of 98.6% pruned on a
-484-test suite, 99.9% on a 10,312-test one, and the wall-clock saving grows with
+The two trees together show how the value scales: a median of 99.5% pruned on a
+640-test suite, 99.9% on an 11,404-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -235,9 +248,10 @@ axiom scan --path .
 
 This parses all source files into the Merkle AST store and writes the persistent
 index to `.axiom/index.json`. Files your `.gitignore` names are left out, along
-with hidden directories, `target`, `node_modules` and the like. To index something
-git ignores, generated source for example, put it back with a `!` line in a
-`.ignore` file. A link that leads out of the folder is not followed, and the
+with hidden directories, `node_modules` and the like, and `build`, `dist`,
+`target` and `vendor` unless they are a module in `src` or `tests`. To index
+something git ignores, generated source for example, put it back with a `!` line in
+a `.ignore` file. A link that leads out of the folder is not followed, and the
 summary names it.
 
 **Scan once.** From then on every answer is about the code as it is: before each
@@ -257,7 +271,7 @@ finds the index on its own.
 
 #### Precise indexing with SCIP, recommended where a build exists
 
-`axiom scan` without a SCIP index uses fast, build-free line parsers, which
+`axiom scan` without a SCIP index uses fast, build-free parsers, which
 index any tree instantly, including partial trees and mid-edit code. If your
 project has a build, you can hand axiom a **SCIP** index instead, produced by
 the language's own indexer running the real compiler, and the symbol graph, and
@@ -332,12 +346,13 @@ For Claude Code, Cursor and custom agents:
 
 ---
 
-## The Eight MCP Tools
+## The Nine MCP Tools
 
 | Tool | What it does |
 |---|---|
 | `axiom_query_symbol` | Symbol metadata: kind, signature, docstring, hash, line range, direct dependencies, and `source_text`, the symbol as its file reads now. On a miss it also returns `total_symbols_in_index`, which tells a real index from an empty one |
 | `axiom_get_blast_radius` | The tests that can reach a symbol, with deeper layers surveyed and reported separately |
+| `axiom_affected_tests` | Every test that the change since a git revision can make fail, with the commands that run them. When that cannot be told it says `run_everything` and why |
 | `axiom_eval_patch` | Compiles and runs a snippet in the symbol's own language and reports the real outcome |
 | `axiom_apply_mutation` | Records a mutation to the shared, commutative operation log. With `write_source` it also changes the symbol's file: `edit` replaces a symbol, adds one after it or deletes it. Other agents' edits are kept, and two changes to the same lines are refused as `CONFLICT` |
 | `axiom_run_tests` | Runs the project's own test command and records the outcome as an `executed` verification, or `NO_TESTS_RAN` when it ran none |
@@ -364,11 +379,13 @@ for the other.
 | `axiom search --query <STR> [--mode literal\|regex\|auto]` | Text search across the repository. Literal by default, so `.` and `(` match themselves; `--mode regex` compiles the query as a pattern, `--mode auto` picks regex only for queries that cannot be meant as literal text |
 | `axiom eval --symbol <SYM> -c <CODE>` | Compiles and runs a snippet in the symbol's own language and reports the real outcome |
 | `axiom blast-radius --symbol <SYM> [--depth N] [--format text\|json\|dot]` | The tests that can reach a symbol, and the percentage pruned. `json` is the whole answer with its causal paths; `dot` draws those paths for Graphviz, `\| dot -Tsvg > radius.svg` |
+| `axiom affected [--since REV] [--format text\|commands\|json]` | Every test that the change since a git revision can make fail, and the commands that run them, or what makes a full run necessary. `HEAD`, the default, is what is not committed yet; `main` is the whole branch |
 | `axiom symbol --path <SYM>` | AST node metadata, signature and direct dependencies |
-| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select |
+| `axiom record --test-command <CMD>` | Runs the tests of a Java project once and keeps which test ran which methods and read which files, in `.axiom/ran.json`. `axiom affected` then leaves out the tests that did not run a method whose body changed |
+| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select, and what each depth and `axiom affected` would have selected. `--symbol <SYM>` breaks that one instead of a sample |
 | `axiom cache-audit --path <DIR>` | Measures what a verdict cache would decide against what the blast radius selects, without caching anything or skipping any test. See [docs/verdict_cache_audit.md](docs/verdict_cache_audit.md) |
 | `axiom bench --iterations <N>` | Measures how long one Rust evaluation takes on this machine: min, median, max, mean |
-| `axiom demo` | Runs an end-to-end demonstration against a seeded fixture workspace |
+| `axiom demo` | Walks through one change as an agent makes it, against a seeded fixture in a temporary workspace, and prints how long each step took |
 | `axiom swarm --agents <N> --ops <M>` | Runs the Tree-CRDT concurrency simulation |
 | `axiom verify --symbol <SYM> --prompt <P> [--trusted-key K]` | Looks up the provenance record, checks the chain, and checks the signature against a signer you name |
 | `axiom keygen --out <PATH>` | Generates an Ed25519 keypair for signing provenance records. Keep the private key outside any workspace you index |
@@ -376,17 +393,18 @@ for the other.
 | `axiom watch --path <DIR>` | Polls a cheap fingerprint of the tree and re-scans the tree when it changes |
 | `axiom git-export` | Writes `.axiom/export.md` summarising the index and Merkle root |
 | `axiom export-slsa [--symbol <SYM>] [--out <PATH>]` | Exports cryptographic provenance ledger attestations as in-toto / SLSA v1.0 statement JSON |
-| `axiom git-hook [--install] [--verify] [--strict] [--trusted-key K] [--slsa FILE]` | Installs or executes Git and CI cryptographic attestation provenance verification |
+| `axiom git-hook [--install] [--verify] [--strict] [--trusted-key K] [--since REV] [--expect-head SEAL] [--slsa FILE]` | Installs the pre-commit hook, or checks the ledger of the nearest workspace and that nothing was cut from its end |
 | `axiom dashboard [--symbol <SYM>] [--depth N] [--once] [--color auto\|always\|never]` | Agents' source writes and where they collided, the provenance ledger's chain, and with `--symbol` the paths from that symbol to each test it reaches. Redraws every 2 s in a terminal, prints one frame in a pipe |
 
 ---
 
 ## Running Tests
 
-The suite is 481 test functions across 81 integration test files. 43 of those
+The suite is 640 test functions across 97 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 478 of the 481: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
-`execve` race that has no Windows equivalent, so it compiles to nothing there.
+Windows runs 635 of the 640: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+`execve` race that has no Windows equivalent, so its three compile to nothing there, and
+two tests about files behind a symbolic link are for Unix alone.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is
 the same on every machine:
 
@@ -541,6 +559,15 @@ still verify with `axiom verify --prompt`. This command cannot check them, so
 with `--strict` or `--trusted-key` it fails on them, and otherwise counts them as
 not checked and leaves them out of `--slsa`. Check each with its prompt, then
 move the ledger aside to start a new one.
+
+A chain cannot show that its last records were cut off, since nothing points at
+them. When the ledger is committed, the command compares it with the one in
+`HEAD` and fails unless every record there is still in it. In CI, where `HEAD`
+already has the ledger that is checked, name what to compare with:
+`--since origin/main`. The action in `.github/actions/axiom-gate` does that for a
+pull request. Without git, keep the `Newest seal` that the command prints
+where whoever writes the ledger cannot change it, and pass it as `--expect-head`
+the next time.
 
 ---
 

@@ -66,7 +66,7 @@ flowchart TB
 
     Prov[["axiom-proto: sealed, chained ProvenanceAttestation"]]
 
-    Agent <-->|8 tools| MCP
+    Agent <-->|9 tools| MCP
     CLI --> Dispatch
     MCP --> Dispatch
     Dispatch --> Ast
@@ -84,15 +84,16 @@ flowchart TB
 
 `crates/axiom-ast/src/lib.rs` is the bulk of the system, around 5,400 lines, and
 holds several maps that must stay in agreement: `nodes` (symbol to `AstNode`),
-`reverse_deps` (symbol to dependents), `symbol_to_file`, and the
-`method_return_types` and `clean_file_texts` maps behind accessor inference.
-Anything that inserts into one usually has to update the others.
+`reverse_deps` (symbol to dependents), `symbol_to_file`, the type hierarchy and
+the injection tables. Anything that inserts into one usually has to update the
+others.
 
-**Parsing is line-based heuristics, not Tree-sitter.** `parse_file_content`
-dispatches on file extension: Java (shared with Kotlin and Scala), Rust, Python,
-TypeScript/JavaScript, Go and C++ each have their own line parser that walks
-lines and matches on shape. There is no Tree-sitter dependency in the workspace.
-That approach has already produced javadoc text hijacking a class name, methods
+**Parsing is heuristics, not Tree-sitter.** `parse_file_content` dispatches on file
+extension: C and C++ (`c_family.rs`), TypeScript and JavaScript (`script.rs`), Python
+(`python.rs`), Go (`go.rs`), Rust (`rust.rs`) and Java, Kotlin and Scala (`jvm.rs`) are
+read as tokens with their brackets matched, since a call and a prototype, or a test and
+any other call, look alike on a line. There is no Tree-sitter dependency in the workspace.
+Going by lines has already produced javadoc text hijacking a class name, methods
 filed under the wrong nested type, `catch` clauses indexed as methods, and
 machine-absolute paths written into symbol names. Each of those is now pinned by
 a test, and each is one loosened match away from returning.
@@ -120,7 +121,8 @@ again leaves a committed index without a diff.
 **One walk decides what the source is.** `source_files` lists it for a scan and
 for the fingerprint `axiom watch` polls: every file with a source extension that
 the tree's own `.gitignore` and `.ignore` files do not name, outside hidden,
-vendored and build directories. The user's global git excludes are not read, since
+vendored and build directories. A `src/build` with no manifest beside it is a module
+and not such a directory. The user's global git excludes are not read, since
 they would make the index depend on the machine.
 
 $$\text{NodeHash}(N) = \text{BLAKE3}\big(\text{declaration}(N) \,\|\, \text{body}(N)\big)$$
@@ -144,16 +146,31 @@ radius at all.
 
 ### 2.3 Dependency edges
 
-**Java has three mechanisms and everything else has a fourth.** Java edges come
-from imports, from same-package and fully-qualified references, and from accessor
-return-type inference, because a test calling `ctx.sharedRaceConditionDetector()`
-never names the type. Precision trades against recall in both directions:
-widening re-admits comment noise, narrowing drops real dependents.
+**Java, Kotlin and Scala have a mechanism of their own.** `jvm_uses.rs` follows the
+names within a file: a method depends on what its lines mention and on what the
+helpers, fields and nested types it mentions do in turn, and a test also on what
+runs before it. Once every file is read, the types that its calls and field reads
+give are added, because a test calling `ctx.sharedRaceConditionDetector()` never
+names the type. A type depends on everything in it and on its imports.
 
-Rust, Python, TypeScript, JavaScript and Go go through `record_references` and
-`resolve_reference_edges`. References are collected per line while parsing, then,
-once the whole tree has been read, each is charged to the last symbol declared
-above it and kept only if some indexed symbol answers to that name. The pass runs
+**Go is resolved, not matched.** A name that stands alone is of the package and one
+behind an import is of that package, so `go.rs` works out which declaration each means
+once every file is read. A method is looked for in the type of the value it is called
+on where the source says that type, and by its name alone where it does not.
+
+**So is Rust**, by its modules, `use` lines and manifests (`rust/names.rs`). A method of a
+value whose type is not written is any that could be called there: one that takes
+`self`, is visible, and is in a package this one needs. Checked against rust-analyzer on
+this repository, 5,476 of 5,509 real uses are edges, and 482 edges are none.
+
+Python, TypeScript, JavaScript, C and C++ go through `record_references`
+and `resolve_reference_edges`. References are collected per line while parsing,
+then, once the whole tree has been read, each is charged to the symbol whose code
+it is in and kept only if some indexed symbol answers to that name. Whose code a
+line is comes from the parser where it records that (`extents.rs`), and is the last
+symbol declared above it otherwise. Set-up code is charged to every test it runs
+for. Python's `settle` adds what other files have a part in: which classes inherit a
+`TestCase`, and which fixture a parameter of a test means. The pass runs
 at the end of `scan_directory` rather than per file, because a file that
 references a symbol defined further down the walk cannot be resolved when it is
 read.
@@ -175,19 +192,53 @@ than be silently over- or under-served.
 
 **What it prunes is measured, not asserted.** Run
 `.github/scripts/blast_radius_stats.py` against a scanned tree; the README quotes
-its output for two trees. The short version: on a 10,312-test Java suite a symbol
-selects a median of 14 tests, and on this 484-test repository it selects a median
-of 7. The saving scales with the suite, and no fixed percentage holds across
+its output for two trees. The short version: on an 11,404-test Java suite a symbol
+selects a median of 6 tests, and on this 640-test repository it selects a median
+of 3 (2026-12-27, depth 1). The saving scales with the suite, and no fixed percentage holds across
 repositories.
 
 **Ground truth comes from `axiom cache-validate`, not from the graph's opinion of
 itself.** It breaks a symbol on purpose, runs the project's real suite, and
 reports each test that failed and was not selected. Its first run here found a
-real hole. Its latest, on 2026-12-24, found that depth 2 names 84 of the 240 tests
-that ten changes broke, so the selection says what to run first and not what is
-safe to leave out. `axiom cache-audit` compares two readings of the same graph,
+real hole. Its latest, on 2026-12-27, broke 293 tests with ten changes. Depth 2 names
+92 of them, so the blast radius says what to run first and not what is safe to leave
+out; `axiom affected` names all 293, with 41% of the suite to run. It had been changed
+after a first run on the same ten symbols, so other symbols are still to be tried (#153).
+`axiom cache-audit` compares two readings of the same graph,
 so a call the parsers never recorded is invisible to both walks at once; see
 [verdict_cache_audit.md](verdict_cache_audit.md).
+
+**A diff is another question than a symbol.** The blast radius ranks: what to run after
+an edit, with a depth so that the answer stays short. `axiom affected` leaves out: each
+test it does not name is a claim that this test cannot fail. So it has no depth, it
+follows what was removed in the graph from before the change, and a change it cannot
+follow makes it answer "run everything" with the reason. The graph from before is built
+from the files as they are with the old texts of the changed ones, so nothing is
+checked out.
+
+**A recorded run is a second witness.** In Java a class name is as far as an edge goes
+without a compiler, and a type that most of the code uses leads to most of the tests.
+`axiom record` runs the suite once with an agent in every JVM that sets a flag at the
+start of each method and notes the files that are opened. A test is then left out when
+either the graph or the recording shows that the change cannot reach it, and added when it
+was seen running or reading what changed. The recording may only speak about a method whose
+body changed and nothing else, since a test that did not run it cannot tell the difference.
+A new method, a signature or a constant can matter to code that ran and is the graph's.
+The recording is of a commit, and what changed since that commit is asked of it, not only
+what the diff has.
+
+```mermaid
+flowchart LR
+    Diff[git diff, untracked files] --> Lines[Changed lines by symbol]
+    Lines --> Now[Graph as it is]
+    Lines --> Before[Graph from before, for what is gone]
+    Now --> Tests[Tests that reach it, at any depth]
+    Before --> Tests
+    Recording[What each test ran, for a changed body] --> Tests
+    Diff --> Why[Manifest, data, unread source] --> All[Run everything, and why]
+    Tests --> Commands[Commands for the project's runners]
+    All --> Commands
+```
 
 ### 2.5 Trigram search
 
@@ -333,12 +384,12 @@ never measured against anything.
 
 | Described | Reality |
 |---|---|
-| Tree-sitter parsing into normalised syntax nodes | Line-based heuristics per language. No Tree-sitter dependency. SCIP ingestion is the precise path instead. |
+| Tree-sitter parsing into normalised syntax nodes | A token reader per language. No Tree-sitter dependency. SCIP ingestion is the precise path instead. |
 | Tier 2 MicroVM snapshot engine: KVM/Firecracker, `<3MB vmlinux`, `userfaultfd` paging, `virtio-fs` DAX, `micro-init` over `AF_VSOCK` port 5200 | Not built. Those languages run as ordinary child processes on the host. |
 | Zero-syscall memory cycling via `MADV_DONTNEED` | Not built. There is no guest RAM to cycle. |
 | `<0.1ms` and `<15ms` sandbox latencies | A snippet is compiled and run. Rust median 220 ms on the development machine, or 125 ms when the compiled artifact is reused; `rustc` dominates. Measure with `axiom bench`. |
 | Global CAS reuse of pre-compiled bytecode for `0ms` compilation | Built differently. The compiled artifact of a snippet is kept on disk and reused for the same source under the same toolchain (`crates/axiom-vmm/src/artifact_cache.rs`). It still runs, and nothing takes 0 ms. |
-| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 14 of 10,312 on a Java tree, 7 of 484 here. Some symbols reach no test at all. |
+| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 6 of 11,404 on a Java tree, 3 of 640 here. Some symbols reach no test at all. |
 | Optimistic staging pipeline re-evaluating merged CRDT deltas | Not built. The CRDT converges; nothing type-checks the merged result. |
 | Synthetic dependency edges for `@Inject` and `@Provides` | Built for Java's annotations, read from the source like everything else (`crates/axiom-ast/tests/synthetic_di_blast_radius.rs`). |
 | SLSA Level 4+ attestation | A provenance record tying a prompt, a symbol and a check together. Not SLSA at any level. |

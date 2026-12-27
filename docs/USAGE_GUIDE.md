@@ -64,7 +64,7 @@ sequenceDiagram
 
 ## 3. MCP Tool Reference
 
-Eight tools. Every response below is what the current build returns; the shapes
+Nine tools. Every response below is what the current build returns; the shapes
 were captured from a running server rather than written from memory.
 
 A tool that cannot answer returns an `error` field rather than a plausible
@@ -167,9 +167,11 @@ symbols rose from 0.00 to 0.19.
 
 **Agent directive**: while you work, run the tests in `impacted_tests` rather
 than the whole suite. That is direct references plus calls through an accessor
-returning the type. Run the whole suite once before the change is finished: when
-`axiom cache-validate` broke ten symbols of this repository on 2026-12-24, 240
-tests failed and depth 2 had named 84 of them.
+returning the type. Before the change is finished, run what
+[`axiom_affected_tests`](#39-axiom_affected_tests) names: when `axiom cache-validate`
+broke ten symbols of this repository on 2026-12-27, 293 tests failed, depth 2 had
+named 92 of them and `axiom_affected_tests` all 293. The selector had been changed
+after those same ten symbols failed, so that does not say how it does on others.
 
 `tests_by_depth` goes further than `impacted_tests` does. Depth 2 and beyond are
 tests that reach the symbol through another function or class; they are surveyed
@@ -183,28 +185,61 @@ same as nothing being affected: if the change matters, run the suite. It is the
 usual answer for a private helper several calls below anything a test names:
 check `tests_by_depth` before concluding nothing covers it.
 
+This answers for one symbol and says what to run first. What may be left out at the
+end is another question, and [`axiom_affected_tests`](#39-axiom_affected_tests)
+answers that one.
+
 ### What the graph is built from
 
 Two mechanisms, and which one applies depends on the language.
 
 Java, Kotlin and Scala symbols are keyed by package, `pkg.Class::method`, and
-the edges come from imports, from same-package and fully-qualified references,
-and from accessor return-type inference, so a test calling
-`ctx.sharedRaceConditionDetector()` still reaches `RaceConditionDetector`.
+each method has edges of its own: what its code mentions, what the helpers, fields
+and nested types it uses in the same file mention, and the types that its calls
+return, so a test calling `ctx.sharedRaceConditionDetector()` still reaches
+`RaceConditionDetector`. A test also has what runs before and after it. A test
+class is listed only when it runs tests the index does not have one by one: those
+it inherits, or the cases of a ScalaTest or Kotest spec.
 
-Rust, Python, TypeScript, JavaScript and Go symbols are keyed by file path,
-`src/lib.rs::write_atomically`, and the edges come from call sites and type
+Rust, Python, TypeScript, JavaScript, Go, C and C++ symbols are keyed by file
+path, `src/lib.rs::write_atomically`, and the edges come from call sites and type
 mentions in comment-stripped source, attributed to the function they sit in
-rather than to the file. Attribution by line is wrong for a nested function; the
-error it makes is charging a sibling rather than charging every test in the file.
+rather than to the file.
 
-Measured on this repository on 2026-12-24 with
-`.github/scripts/blast_radius_stats.py`, 790 non-test symbols against 484 tests at
-depth 1: 428 symbols reach at least one test, and those select a mean of 37.5 and
-a median of 7, pruning a mean of 92.3% and a median of 98.6%. Mean pairwise
-Jaccard overlap between two symbols' answers is 0.03. The 362 symbols that reach
-no test are the honest answer for a helper nothing exercises directly, not a
-claim that changing one is safe.
+In Rust a name is looked up the way the compiler does, through `mod`, `use` and
+`Cargo.toml`, so `Vec::new()` leads nowhere and `Gate::new()` to that one. A method
+means the one of the type its value has, where the source says that type, and else each
+that could be called there. Constants, type aliases, macros and what is declared in a
+function are symbols as well, `src/lib.rs::parse::LIMIT`, and a test that starts the
+program depends on its `main`.
+
+In Go a name is looked up in its package and its imports, so `gate.New` means that
+package's `New` and no other. A method means the one of the type its value has, where
+the source says that type. A test is what `go test` runs, benchmarks, fuzz tests and
+examples with an output included, and has `TestMain`, each `init` of its directory
+and the suites it hands over.
+
+A Python test is what pytest or unittest runs, `tests/test_gate.py::TestGate::test_opens`,
+with what runs for it: the `setUp` of its class and of those above, the fixtures it
+asks for, from its file or a `conftest.py`, and the automatic ones. A class is listed
+as a test when it inherits some.
+
+A test that a call or a macro declares is keyed by its titles, as its runner names
+it: `src/cart.test.ts::cart::adds up` for `it('adds up')` in `describe('cart')`, and
+`tests/gate.cc::GateTest.Opens` for `TEST(GateTest, Opens)`. What a `beforeEach`, a
+`describe` or the top of the file does is charged to every test it is done for. A
+title does not stand in for a symbol: `sum` means the function, also where a test
+is called `sum`. A Kotlin test is keyed by the name between its backticks,
+`com.example.GateTest::opens when it is deep`, and a ScalaTest or Kotest spec is one
+test, its class.
+
+Measured on this repository on 2026-12-27 with
+`.github/scripts/blast_radius_stats.py`, 1889 non-test symbols against 640 tests at
+depth 1: 507 symbols reach at least one test, and those select a mean of 6.1 and
+a median of 3, pruning a mean of 99.0% and a median of 99.5%. Mean pairwise
+Jaccard overlap between two symbols' answers is 0.01. The 1,382 symbols that reach
+no test are the honest answer for what nothing exercises directly, not a claim that
+changing one is safe.
 
 Figures taken before 2026-09-11 quoted a suite of 94 for this tree and a
 population of around 700. Both were artefacts of the same defect: a Rust
@@ -258,7 +293,7 @@ is in `engine`.
 
 | Language of the symbol | Toolchain | `engine` |
 | --- | --- | --- |
-| Rust | `rustc --edition 2024`, then the compiled binary | `tier1_native_rustc` |
+| Rust | `rustc` with the edition that the symbol's `Cargo.toml` names, or 2024 without one, then the compiled binary | `tier1_native_rustc` |
 | WAT or wasm snippet | wasmtime Cranelift | `tier1_wasi_cranelift` |
 | Python | `python3`, else `python` | `tier2_native_python` |
 | JavaScript | `node` | `tier2_native_node` |
@@ -630,6 +665,136 @@ the exit code; `reported` means an agent said so. Prefer this over
 resting on `executed` carries an observation and one resting on `reported`
 carries a claim.
 
+### 3.9 `axiom_affected_tests`
+
+Every test that a change can make fail, so that the others can be left out.
+
+* **Request**: `{"since": "main"}`
+* **Response**:
+  ```json
+  {
+    "since": "9d808ce0641b2c208d21e13a8504388c2b994680",
+    "changed_files": ["src/lib.rs"],
+    "changed_symbols": ["src/lib.rs::price"],
+    "changed_symbols_total": 1,
+    "affected_tests": ["tests/cart.rs::total_adds_the_postage"],
+    "affected_tests_total": 1,
+    "tests_in_project": 2,
+    "run_everything": false,
+    "run_everything_because": [],
+    "commands": ["cargo test -p shop --test cart -- total_adds_the_postage"],
+    "tests_without_a_command": [],
+    "changed_and_untested": [],
+    "assumed_not_read_by_a_test": []
+  }
+  ```
+
+The change is all that is different between the revision and the files as they are
+now: committed, staged, neither, and files git does not know yet. `since` defaults to
+`HEAD`, which is what is not committed. A branch is compared with the commit where it
+left `main`, so what others did there meanwhile is not counted.
+
+**What it follows.** Every changed line belongs to a symbol, or to none, and then it
+stands for the whole file. From there it goes as far as the graph does, with no depth.
+What was removed or renamed is followed in the code from before. An `import` counts
+for the names it brings in, and in Rust and Go a name that means something else since
+the change is a change in each place that uses it. A test that reads files of the
+project by a path it puts together is always run.
+
+Some code runs and is called by nobody, so it counts for the tests that make it run:
+
+* what a file of Python, JavaScript, TypeScript or Go does while it is loaded, for every
+  test that loads it, however far away. That includes `conftest.py`, the settings and
+  apps of Django, the set-up files in the configuration of vitest, jest and mocha, and a
+  program that a test starts by its name;
+* what a decorator hands to an object, such as `@app.route` of Flask, for every test that
+  loads the file;
+* what has an annotation in Java, Kotlin or Scala, for every test that starts a container:
+  Spring, Quarkus, Micronaut, Arquillian or Weld. A class that has tests in it only counts
+  when its annotation makes a bean of it, such as `@TestConfiguration`;
+* what `META-INF/services` or a `module-info.java` provides, for whoever uses the service.
+
+**When it cannot tell, it says so.** `run_everything` is true, `run_everything_because`
+has the reasons, and `commands` runs the whole suite. The reasons are a manifest, a lock
+file or another part of the build; a file that is neither source nor documentation and
+that no source names; source in a language that is not read or in a directory that is
+skipped; code in no symbol of a file that has none; a pytest hook; and a changed symbol
+that nothing leads from to a test. That last one can mean that it has no test, or that
+something runs it that the code does not show, as a template or a name in a string does.
+Rust, Go and C leave less room for that, so there it is only a reason when a program's
+`main` uses the symbol. The tests that are known to be reached are still listed, because
+they are worth running first.
+
+* `commands`: run them as they are, with `axiom_run_tests`. They cover cargo, pytest,
+  go, Maven, Gradle, vitest, jest, mocha, Playwright, jasmine and `node --test`. Each
+  starts the build that the test is a part of, which in a repository with several is not
+  always the one at the top: a `pom.xml` that no other names as a module, a Gradle build
+  with its own settings, a crate that the workspace leaves out. The builds with a changed
+  file in them come first. Another one may use what was installed of your code and not
+  what you changed, so install it before you run those. Where a command would name more
+  than 50 tests and at least half of a build, it runs all of it.
+* `tests_without_a_command`: tests that no known runner has, which is all of C and C++,
+  Java that neither Maven nor Gradle builds, and those whose name, or that of their file,
+  has anything in it but letters, digits, spaces and `_-./:=@+,[]()`, since that may not be
+  safe in every shell.
+* `shown_in_part`: only there when a list was cut, with how many it really has. The lists
+  end at 100, and `commands` at 40; `axiom affected --format commands` prints them all.
+* `changed_and_untested`: changed symbols that no test leads to. A green run says nothing
+  about them. Where one may still be run by a test, everything is.
+* `assumed_not_read_by_a_test`: documentation and the settings of an editor, an agent or
+  a CI service that changed. No test names them, so they were left out.
+
+**What it does not see.** It reads the code as it is written. A test that gets to the
+code by a name put together at run time, through a network, a database or a program that
+something else built does not show up. Keep a full run on the main branch, where it
+costs nobody a wait.
+
+#### With a recorded run (Java)
+
+In Java a class that many others use leads to most of the suite, and no reading of the
+code can say less. A run can:
+
+```bash
+axiom record --test-command "mvn test -DreuseForks=false"
+```
+
+This runs your own command once, with everything committed, and keeps in
+`.axiom/ran.json` which test ran which methods and opened which files of the project. A test
+that failed stopped early, so it counts as one that nobody saw: the classes are taken from
+the reports that Surefire and Gradle write, and when the command fails and no report says
+where, nothing is kept. `-Dmaven.test.failure.ignore=true` or `--continue` lets the modules
+behind a failure run as well. It works by an agent that each JVM below it loads through
+`JAVA_TOOL_OPTIONS`, so no build file changes; it needs a JDK of 11 or later. After that
+`axiom_affected_tests` uses it by itself:
+
+* **A changed method body** is only for the tests that ran that method. Everything else, a
+  signature, a field, an import, a new method, another language, goes by the code as
+  before, and so does a test that the recording has not seen, such as one with a tag that
+  was left out. A body that nothing in the code leads to is for those that it has not seen,
+  and no reason to run everything.
+* **A test that ran or read what changed is added**, also when nothing in the code leads to
+  it: by reflection, or because it reads the sources by a path.
+
+The answer then has `recording`, with the commit it is of (`at`), `tests_left_out` and
+`tests_added`, or `not_used` with the reason. It stays right as commits are added, because
+all that changed since is taken into account, and it says less with each of them. When the
+build changed since, it cannot say anything until the next recording, so make one where the
+whole suite runs anyway, on the main branch, and hand the file on as a build artifact or in
+a cache. One that is committed is not used: whoever sends a change could send a recording
+along that says no test runs it.
+
+What a JVM ran is charged to each test that ran in it, and to the test that started it.
+So the recording tells apart what your build runs apart: with one JVM for all tests it says
+nothing. Surefire has `-DreuseForks=false` for a JVM per test class, unless the `pom.xml`
+says otherwise, and Gradle `forkEvery = 1`, with `--no-daemon` so that the JVMs are below
+the command. What was killed before it could write is taken to have run everything.
+
+Two things it cannot know: a method that a test runs only now and then, by a race or by
+chance, and a child process that is started without the environment. The first is rare but
+real: two recordings of the same commit of async-test-lib, whose tests are about races,
+had 117,668 and 117,631 pairs of a test class and a method it ran, and 63 pairs were in
+only one of them (2026-12-27).
+
 ---
 
 ## 4. CLI Reference Commands
@@ -640,16 +805,19 @@ carries a claim.
 | `axiom eval --symbol <SYM> -c <CODE>` | Compiles and runs a snippet in the symbol's own language, exiting non-zero if it fails or if nothing could be run. Not a sandbox outside WebAssembly |
 | `axiom symbol --path <SYM>` | Queries AST node metadata and type signatures |
 | `axiom blast-radius --symbol <SYM> [--depth N] [--format text\|json\|dot]` | The tests that can reach a symbol, and the percentage pruned. `json` is the whole answer with its causal paths; `dot` draws those paths for Graphviz, `\| dot -Tsvg > radius.svg` |
-| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select. Tests that fail without a change are left out |
+| `axiom affected [--since REV] [--format text\|commands\|json]` | Every test that the change since a git revision can make fail, and the commands that run them, or what makes a full run necessary. `--format commands` prints the commands alone, for a script. `HEAD`, the default, is what is not committed yet; `main` is the whole branch |
+| `axiom record --test-command <CMD>` | Runs the tests of a Java project once and keeps in `.axiom/ran.json` what each of them ran and read, for `axiom affected` to leave out more. See [3.9](#39-axiom_affected_tests) |
+| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select. Tests that fail without a change are left out. Ends with a table of what each depth and `axiom affected` would have found, and how many tests they select. `--symbol <SYM>`, more than once if need be, breaks that one instead of a sample |
 | `axiom cache-audit --path <DIR>` | Measures what a verdict cache would decide against what the blast radius selects, without caching anything or skipping any test |
 | `axiom bench --iterations <N>` | Measures how long one Rust evaluation takes on this machine, reporting min, median, max and mean |
-| `axiom demo` | Runs live end-to-end agent workflow demonstration |
+| `axiom demo` | Walks through query, blast radius, evaluation and record on a fixture in a temporary workspace, and prints how long each took |
 | `axiom swarm --agents <N> --ops <M>` | Runs multi-agent Tree-CRDT swarm simulation |
 | `axiom verify --symbol <SYM> --prompt <P> [--trusted-key K]` | Looks the provenance record up, checks the chain, and checks the signature against a signer you name |
 | `axiom keygen --out <PATH>` | Generates an Ed25519 keypair for signing provenance records. Keep the private key outside any workspace you index |
+| `axiom git-hook --verify [--strict] [--trusted-key K] [--since REV] [--expect-head SEAL] [--slsa FILE]` | Checks every seal, link and signature in the ledger of the nearest workspace and prints which file that was. Fails when a record that `HEAD` (or `--since`) has, or the record with the seal of `--expect-head`, is gone |
 | `axiom mcp-config` | Outputs ready-to-copy JSON configuration for AI IDEs |
 | `axiom scan --path <DIR>` | Scans and indexes a real codebase into the Merkle AST store. Follows the tree's `.gitignore` files; a `.ignore` file overrides them |
-| `axiom scan --scip <FILE> --path <DIR>` | Ingests a precise SCIP index instead of the heuristic line scan |
+| `axiom scan --scip <FILE> --path <DIR>` | Ingests a precise SCIP index instead of the heuristic scan |
 | `axiom search --query <STR> [--mode literal\|regex\|auto]` | Trigram text search across the repository. Literal by default |
 | `axiom watch --path <DIR> [--interval-ms N] [--once]` | Re-indexes the tree when it changes, polling a cheap fingerprint between scans |
 | `axiom git-export` | Writes .axiom/export.md summarising the index. It does not touch git |

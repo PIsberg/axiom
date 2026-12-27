@@ -8,6 +8,14 @@ inputs:
     description: "Fail if the attestation ledger is empty or any record has invalid seals"
     required: false
     default: "true"
+  since:
+    description: "Git revision whose ledger records must all still be there. For a pull request, the commit it goes to when none is given"
+    required: false
+    default: ""
+  expect-head:
+    description: "Seal of a record that must be in the ledger, once printed as its newest"
+    required: false
+    default: ""
   slsa:
     description: "Output path for verified SLSA v1.0 provenance statements"
     required: false
@@ -23,8 +31,9 @@ runs:
     - name: Resolve Axiom Binary
       id: resolve-axiom
       shell: bash
+      env:
+        BIN: ${{ inputs.axiom-binary }}
       run: |
-        BIN="${{ inputs.axiom-binary }}"
         if [ -n "$BIN" ] && [ -f "$BIN" ]; then
           echo "axiom_bin=$BIN" >> "$GITHUB_OUTPUT"
         elif command -v axiom >/dev/null 2>&1; then
@@ -45,17 +54,27 @@ runs:
 
     - name: Run Cryptographic Provenance Gate
       shell: bash
+      # Through the environment and an array, so an input is an argument whatever is in it.
+      env:
+        AXIOM: ${{ steps.resolve-axiom.outputs.axiom_bin }}
+        STRICT: ${{ inputs.strict }}
+        TRUSTED_KEY: ${{ inputs.trusted-key }}
+        SINCE: ${{ inputs.since }}
+        BASE: ${{ github.event.pull_request.base.sha }}
+        EXPECT_HEAD: ${{ inputs.expect-head }}
+        SLSA: ${{ inputs.slsa }}
       run: |
-        AXIOM="${{ steps.resolve-axiom.outputs.axiom_bin }}"
-        ARGS="git-hook --verify"
-        if [ "${{ inputs.strict }}" = "true" ]; then
-          ARGS="$ARGS --strict"
+        # HEAD has the ledger that is checked here, so it is compared with that of the branch
+        # that the change goes to. A shallow checkout does not have the commit.
+        if [ -z "$SINCE" ] && [ -n "$BASE" ]; then
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --quiet --no-tags --depth=1 origin "$BASE"
+          SINCE="$BASE"
         fi
-        if [ -n "${{ inputs.trusted-key }}" ]; then
-          ARGS="$ARGS --trusted-key ${{ inputs.trusted-key }}"
-        fi
-        if [ -n "${{ inputs.slsa }}" ]; then
-          ARGS="$ARGS --slsa ${{ inputs.slsa }}"
-        fi
-        echo "Executing: $AXIOM $ARGS"
-        $AXIOM $ARGS
+        ARGS=(git-hook --verify)
+        [ "$STRICT" != "true" ] || ARGS+=(--strict)
+        [ -z "$TRUSTED_KEY" ] || ARGS+=("--trusted-key=$TRUSTED_KEY")
+        [ -z "$SINCE" ] || ARGS+=("--since=$SINCE")
+        [ -z "$EXPECT_HEAD" ] || ARGS+=("--expect-head=$EXPECT_HEAD")
+        [ -z "$SLSA" ] || ARGS+=("--slsa=$SLSA")
+        echo "Executing: $AXIOM ${ARGS[*]}"
+        "$AXIOM" "${ARGS[@]}"
