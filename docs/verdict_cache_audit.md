@@ -476,3 +476,41 @@ Three causes were found:
 The selector of main was compared on the same tree. It names no test that this
 version does not, at depth 1 or 2, so these holes are not new. The earlier run
 that found none had six real failures to look at.
+
+## The same ten symbols, asked what may be left out (2026-12-27)
+
+`cache-validate --depth 2` with each of those symbols named, on commit ba3e3f4. The
+parsers had been rewritten in between, and `axiom affected` is asked as well. It
+follows every edge and stops at no depth. Six tests were red before anything was
+changed and are left out: five that compare numbers in the docs with the tree, and
+one with a time limit, on a machine that was busy.
+
+| Symbol that was broken | Tests that failed | Not in the blast radius | Not in `axiom affected` |
+|---|---|---|---|
+| `AstIndex::is_behind` | 56 | 53 | 0 |
+| `AstIndex::get_symbol` | 200 | 121 | 0 |
+| `AstIndex::register_inheritance` | 16 | 15 | 0 |
+| `IndexLock::drop` | 5 | 0 | 0 |
+| `Stripper::is_python_template` | 1 | 1 | 0 |
+| `blast_radius_dot` | 1 | 1 | 0 |
+| `AxiomMcpServer::resource` | 10 | 10 | 0 |
+| `TreeOp::decode_batch` | 3 | 0 | 0 |
+| `artifact_cache::enabled` | 0 | 0 | 0 |
+| `is_refused_secret` | 1 | 0 | 0 |
+| Total | 293 | 201 | 0 |
+
+What each depth would have found, and what it costs:
+
+| | Of the 293 | Tests to run for a change, of 620 |
+|---|---|---|
+| depth 1 | 48 (16%) | 8.6 |
+| depth 2 | 92 (31%) | 20.2 |
+| depth 3 | 154 (52%) | 46.4 |
+| depth 5 | 251 (85%) | 113.1 |
+| depth 8 | 288 (98%) | 174.7 |
+| `axiom affected` | 293 (100%) | 254.7 |
+
+The last 5 tests cost 80 more for each change than depth 8 does, and that is the
+price of leaving out the other 59% of the suite without a miss here. It is ten
+symbols of one repository, half of them ones that most of it goes through. A verdict
+cache is no nearer: the keys of 42 of the 293 tests did not move.

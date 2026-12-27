@@ -498,8 +498,8 @@ brings in. Rust and Go resolve a name by what is declared around it, so there `d
 the one from before. `tests_to_run` adds the tests that read files by a path they put together
 (`WHERE_IT_IS`), which no edge can show. `tests/change.rs` and `tests/affected.rs` pin these.
 
-Judged against what ran (2026-12-27): of the 94,996 pairs of a function of networkx and a test that runs it, 11 are
-missing, and a change to one function selects 12.0% of the suite on average and 0.8% would do. On async-test-lib the
+Judged against what ran (2026-12-27): of the 94,996 pairs of a function of networkx and a test that runs it, 2 are
+missing, and a change to one function selects 12.1% of the suite on average and 0.8% would do. On async-test-lib the
 median symbol selects 0.4% of the tests and a quarter of them 98.5%. The references in its class files give 0.5% and
 79%, so most of that is no fault of the graph: no answer that is worked out from code alone does much better.
 
