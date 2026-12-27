@@ -22,6 +22,7 @@ thread_local! {
     static PARSING_FILE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+mod affected;
 mod c_family;
 mod drift;
 mod edit;
@@ -1610,6 +1611,42 @@ impl AstIndex {
         path
     }
 
+    /// What is one step further away from a change than `name`: whoever names it, what
+    /// implements it, and what it is injected into.
+    ///
+    /// The graph is keyed by the name a caller writes and its values are full symbol paths,
+    /// so the next step is looked up under both. Looking up only the path found nothing
+    /// after the first one: `reverse_deps` has an entry for `write_atomically`, never for
+    /// `crates/axiom-ast/src/lib.rs::write_atomically`.
+    fn one_further(
+        &self,
+        name: &str,
+        nodes: &HashMap<String, AstNode>,
+        rev: &HashMap<String, Vec<Arc<str>>>,
+    ) -> Vec<Arc<str>> {
+        let mut further = Vec::new();
+        // Nobody calls a test by its title, and whoever calls something of the same name
+        // does not call the test.
+        if nodes.get(name).is_some_and(Self::is_titled) {
+            return further;
+        }
+        for key in Self::names_of(name) {
+            further.extend(self.users_of(key, rev));
+        }
+        further
+    }
+
+    /// Whoever uses this one name.
+    fn users_of(&self, key: &str, rev: &HashMap<String, Vec<Arc<str>>>) -> Vec<Arc<str>> {
+        let mut users: Vec<Arc<str>> = rev.get(key).into_iter().flatten().cloned().collect();
+        users.extend(self.get_implementors(key).into_iter().map(Arc::from));
+        users.extend(self.get_di_consumers(key).into_iter().map(Arc::from));
+        for parent in self.get_supertypes(key) {
+            users.extend(self.get_di_consumers(&parent).into_iter().map(Arc::from));
+        }
+        users
+    }
+
     pub fn compute_blast_radius(
         &self,
         symbol_path: &str,
@@ -1700,51 +1737,8 @@ impl AstIndex {
             }
 
             if depth < survey_depth {
-                // The graph is keyed by the name a caller writes, and its
-                // values are full symbol paths, so the next hop has to be
-                // looked up under both. Looking up only the path found nothing
-                // after the first step: `reverse_deps` has an entry for
-                // `write_atomically`, never for
-                // `crates/axiom-ast/src/lib.rs::write_atomically`. Every
-                // transitive layer was silently empty for any language whose
-                // symbols are keyed by file.
-                //
-                // Nobody calls a test by its title, and whoever calls something
-                // of the same name does not call the test.
-                if nodes.get(&curr).is_some_and(Self::is_titled) {
-                    continue;
-                }
-                for key in Self::names_of(&curr) {
-                    if let Some(callers) = rev.get(key) {
-                        for caller in callers {
-                            queue
-                                .extend(meet(caller, depth + 1, &|| Self::and_then(&path, caller)));
-                        }
-                    }
-
-                    // OOP Interface & Class Hierarchy Propagation:
-                    // If key is an interface or base class, traverse all derived subclasses/implementors
-                    for impl_cls in self.get_implementors(key) {
-                        queue.extend(meet(&impl_cls, depth + 1, &|| {
-                            Self::and_then(&path, &impl_cls)
-                        }));
-                    }
-
-                    // Synthetic Dependency Graph Ingestion (DI & Reflection):
-                    // 1. If key is an injected service or interface, traverse all consuming components
-                    for di_consumer in self.get_di_consumers(key) {
-                        queue.extend(meet(&di_consumer, depth + 1, &|| {
-                            Self::and_then(&path, &di_consumer)
-                        }));
-                    }
-                    // 2. If key implements interfaces/superclasses, traverse consumers of those interfaces
-                    for parent in self.get_supertypes(key) {
-                        for di_consumer in self.get_di_consumers(&parent) {
-                            queue.extend(meet(&di_consumer, depth + 1, &|| {
-                                Self::and_then(&path, &di_consumer)
-                            }));
-                        }
-                    }
+                for next in self.one_further(&curr, &nodes, &rev) {
+                    queue.extend(meet(&next, depth + 1, &|| Self::and_then(&path, &next)));
                 }
             }
         }

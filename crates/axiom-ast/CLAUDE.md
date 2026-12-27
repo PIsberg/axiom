@@ -483,6 +483,19 @@ map goes through `in_key_order`. Which path is given for a test is the first one
 that the same question had another answer in every process.
 `the_same_question_has_the_same_answer` pins it.
 
+### What may be left out is not what to run first
+
+`compute_blast_radius` stops at a depth, so a test it does not name may still fail. `tests_reaching` in
+`src/affected.rs` follows every edge from many symbols at once, and is what a run that leaves tests out has to ask.
+It adds one rule: a member that nobody names belongs to its type, because a base class outside the tree or a name in
+a string can call it. It goes through the users of a name once, since every method of a Java class has the name of
+its class.
+
+Judged against what ran (2026-12-27): of the 94,996 pairs of a function of networkx and a test that runs it, 11 are
+missing, and a change to one function selects 12.0% of the suite on average and 0.8% would do. On async-test-lib the
+median symbol selects 0.4% of the tests and a quarter of them 98.5%. The references in its class files give 0.5% and
+79%, so most of that is no fault of the graph: no answer that is worked out from code alone does much better.
+
 ### Three ways the pass has silently dropped an edge
 
 All three were found through one missing call: `AstIndex::search` calls `looks_like_a_pattern` and
