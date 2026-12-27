@@ -293,8 +293,14 @@ fn quoted(path: &str) -> String {
     }
 }
 
-/// Commands with as many of the arguments each as there is room for.
-fn in_parts(start: &str, between: &str, arguments: impl Iterator<Item = String>) -> Vec<String> {
+/// Commands with as many of the arguments each as there is room for. `around` has what is in
+/// front of them and what is behind.
+fn in_parts(
+    around: (&str, &str),
+    between: &str,
+    arguments: impl Iterator<Item = String>,
+) -> Vec<String> {
+    let (start, end) = around;
     let mut commands: Vec<String> = Vec::new();
     for argument in arguments {
         match commands.last_mut() {
@@ -304,6 +310,9 @@ fn in_parts(start: &str, between: &str, arguments: impl Iterator<Item = String>)
             }
             _ => commands.push(format!("{start}{argument}")),
         }
+    }
+    for command in &mut commands {
+        command.push_str(end);
     }
     commands
 }
@@ -398,7 +407,11 @@ fn cargo(manifests: &Manifests, workspace: &str, build: &Build) -> Vec<String> {
             // that its file is.
             Some(names) => {
                 let start = format!("{start}{package}{target} -- ");
-                commands.extend(in_parts(&start, " ", names.iter().map(|name| quoted(name))));
+                commands.extend(in_parts(
+                    (&start, ""),
+                    " ",
+                    names.iter().map(|name| quoted(name)),
+                ));
             }
         }
     }
@@ -444,7 +457,7 @@ fn pytest(build: &Build) -> Vec<String> {
             true => vec![quoted(of.file)],
             false => of.names.iter().map(|name| quoted(name)).collect(),
         });
-    in_parts("python -m pytest ", " ", arguments)
+    in_parts(("python -m pytest ", ""), " ", arguments)
 }
 
 fn go(module: &str, build: &Build) -> Vec<String> {
@@ -491,10 +504,11 @@ fn maven(dir: &str, build: &Build) -> Vec<String> {
     if build.is_everything {
         return vec![start];
     }
-    // A module that has none of them would end the build.
-    let start = format!("{start} -Dsurefire.failIfNoSpecifiedTests=false -Dtest=");
+    // A module that has none of them would end the build. Without the quotes PowerShell splits
+    // the one at its dot, and cannot read the other for its commas.
+    let start = format!("{start} \"-Dsurefire.failIfNoSpecifiedTests=false\" \"-Dtest=");
     let classes = classes(build).into_iter().map(str::to_string);
-    in_parts(&start, ",", classes)
+    in_parts((&start, "\""), ",", classes)
 }
 
 fn gradle(dir: &str, build: &Build) -> Vec<String> {
@@ -507,7 +521,7 @@ fn gradle(dir: &str, build: &Build) -> Vec<String> {
     }
     let classes = classes(build).into_iter();
     let classes = classes.map(|class| format!("--tests {class}"));
-    in_parts(&format!("{start} "), " ", classes)
+    in_parts((&format!("{start} "), ""), " ", classes)
 }
 
 /// By file, which is what all of these runners take.
@@ -527,5 +541,5 @@ fn script(manifests: &Manifests, dir: &str, build: &Build) -> Vec<String> {
         dir => format!("cd {} && ", quoted(dir)),
     };
     let files = build.files.iter().map(|of| quoted(below(dir, of.file)));
-    in_parts(&format!("{at}{runner} "), " ", files)
+    in_parts((&format!("{at}{runner} "), ""), " ", files)
 }

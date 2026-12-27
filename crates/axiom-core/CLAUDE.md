@@ -108,7 +108,9 @@ comes up, the default is a reason, never silence.
   goes into a command that `can_be_said` did not pass; the rest goes to `by_hand`. It lists what a name may have in
   it. The list of what it may not have lacked three characters that PowerShell takes for a double quote, and there are
   letters that a code page of Windows makes a quote or a `!` of (`is_letter`). A new runner goes
-  through it too, and gets a case in `a_class_name_or_an_option_is_no_part_of_a_command_either`.
+  through it too, and gets a case in `a_class_name_or_an_option_is_no_part_of_a_command_either`. An option with a dot
+  or a comma in it stands in double quotes: PowerShell made two arguments of `-Dsurefire.failIf...` and refused
+  `-Dtest=ATest,BTest`. In quotes both arrive whole in bash, cmd, PowerShell 5.1 and 7 (2026-12-27).
 - **A test is run by the build it is a part of.** Of the 515 `pom.xml` files of async-test-lib three are
   modules of the root. Maven that is started there with `-Dtest=` and a class of one of the others finds no
   test and exits 0, which is a green run of nothing. `Manifests::build_of` goes up only as far as a manifest

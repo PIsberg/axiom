@@ -346,7 +346,7 @@ fn each_runner_is_told_in_its_own_way() {
     };
     assert_eq!(
         java("pom.xml"),
-        ["mvn test -Dsurefire.failIfNoSpecifiedTests=false -Dtest=GateTest"]
+        ["mvn test \"-Dsurefire.failIfNoSpecifiedTests=false\" \"-Dtest=GateTest\""]
     );
     assert_eq!(
         java("build.gradle.kts"),
@@ -550,15 +550,15 @@ fn a_test_is_run_by_the_build_that_it_is_a_part_of() {
     repository.edit("rust/gate/src/lib.rs", "    1", "    2");
     let found = repository.affected();
     assert_eq!(found.reasons, [""; 0]);
-    let tests = "test -Dsurefire.failIfNoSpecifiedTests=false";
+    let tests = "test \"-Dsurefire.failIfNoSpecifiedTests=false\"";
     assert_eq!(
         found.commands,
         [
-            format!("mvn {tests} -Dtest=CoreTest,WebTest"),
+            format!("mvn {tests} \"-Dtest=CoreTest,WebTest\""),
             "cargo test --manifest-path rust/Cargo.toml -p in --test a -- opens".to_string(),
             "./gradlew -p mobile test --tests AppTest".to_string(),
-            format!("mvn -f old {tests} -Dtest=OldTest"),
-            format!("mvn -f plugin {tests} -Dtest=PluginTest"),
+            format!("mvn -f old {tests} \"-Dtest=OldTest\""),
+            format!("mvn -f plugin {tests} \"-Dtest=PluginTest\""),
             "cargo test --manifest-path rust/out/Cargo.toml -p out --test a -- opens".to_string(),
         ]
     );
@@ -633,9 +633,9 @@ fn a_manifest_that_is_a_link_out_of_the_tree_is_not_read() {
     std::os::unix::fs::symlink(outside.0.join("pom.xml"), gate.0.join("pom.xml")).expect("link");
     gate.commit();
     gate.edit("core/Gate.java", "return 1", "return 2");
-    let tests = "test -Dsurefire.failIfNoSpecifiedTests=false";
+    let tests = "test \"-Dsurefire.failIfNoSpecifiedTests=false\"";
     assert_eq!(
         gate.affected().commands,
-        [format!("mvn -f core {tests} -Dtest=GateTest")]
+        [format!("mvn -f core {tests} \"-Dtest=GateTest\"")]
     );
 }
