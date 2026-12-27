@@ -46,11 +46,13 @@ suites exactly where the feature earns the most.
 The blast radius is a first pass. What may be left out at the end is what
 `axiom affected` answers, for a whole diff and with no limit on depth, and that is
 measured too. `axiom cache-validate` breaks symbols on purpose and runs the project's
-own suite. On this repository on 2026-12-27 ten such changes made 293 tests fail.
-The blast radius at depth 2 had 92 of them, and `axiom affected` had all 293 while
-it left out 59% of the suite. The selector had been changed after an earlier run on the
-same ten symbols, so this shows those holes closed and not how often it misses elsewhere
-([#153](https://github.com/PIsberg/axiom/issues/153)).
+own suite. On this repository on 2026-12-27 it broke 20 symbols, drawn at random from
+those it can break and that no earlier run had used. 15 of the changes made a test fail,
+214 tests in all. `axiom affected` had every one, and the blast radius at depth 2 had 8.
+For that `axiom affected` lists half of the suite on average, and its commands run two
+thirds. No miss in 15 changes still leaves room for one in up to 18% of them (95%
+confidence), and this is one Rust repository: see
+[verdict_cache_audit.md](docs/verdict_cache_audit.md#twenty-symbols-that-nobody-had-tried-2026-12-27).
 
 ### Coordinate many agents on one codebase
 

@@ -169,9 +169,10 @@ symbols rose from 0.00 to 0.19.
 than the whole suite. That is direct references plus calls through an accessor
 returning the type. Before the change is finished, run what
 [`axiom_affected_tests`](#39-axiom_affected_tests) names: when `axiom cache-validate`
-broke ten symbols of this repository on 2026-12-27, 293 tests failed, depth 2 had
-named 92 of them and `axiom_affected_tests` all 293. The selector had been changed
-after those same ten symbols failed, so that does not say how it does on others.
+broke 20 symbols of this repository on 2026-12-27, drawn at random from those that no
+earlier run had used, 15 of the changes made 214 tests fail. Depth 2 had named 8 of them
+and `axiom_affected_tests` all 214. That is 15 changes to one Rust repository, so a miss
+elsewhere is not ruled out.
 
 `tests_by_depth` goes further than `impacted_tests` does. Depth 2 and beyond are
 tests that reach the symbol through another function or class; they are surveyed

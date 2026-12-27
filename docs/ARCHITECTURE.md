@@ -200,10 +200,10 @@ repositories.
 **Ground truth comes from `axiom cache-validate`, not from the graph's opinion of
 itself.** It breaks a symbol on purpose, runs the project's real suite, and
 reports each test that failed and was not selected. Its first run here found a
-real hole. Its latest, on 2026-12-27, broke 293 tests with ten changes. Depth 2 names
-92 of them, so the blast radius says what to run first and not what is safe to leave
-out; `axiom affected` names all 293, with 41% of the suite to run. It had been changed
-after a first run on the same ten symbols, so other symbols are still to be tried (#153).
+real hole. Its latest, on 2026-12-27, broke 20 symbols drawn at random from those that no
+earlier run had used, and 214 tests failed. Depth 2 names 8 of them, so the blast radius
+says what to run first and not what is safe to leave out; `axiom affected` names all 214,
+with half of the suite listed on average and two thirds run by its commands.
 `axiom cache-audit` compares two readings of the same graph,
 so a call the parsers never recorded is invisible to both walks at once; see
 [verdict_cache_audit.md](verdict_cache_audit.md).

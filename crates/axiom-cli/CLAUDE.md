@@ -42,11 +42,17 @@ which made the graph look best where it was blind. The table of depths at the en
 what a deeper radius costs in tests stands beside what it finds. The test command has to have
 `--no-fail-fast` or the like, since a test that did not get to run looks like one that passed.
 
-On 2026-12-27 ten mutations broke 293 tests here. The blast radius at depth 2 had picked 92 of them, and
-`axiom affected`, which the tool asks as well, all 293. On 2026-12-24 the same ten symbols broke 240 tests and
-depth 2 had 84. The selector was changed in between because of them, so the 293 are a check that those holes are
-closed and no measure of others (#153). `docs/verdict_cache_audit.md` has both tables. A run takes about 15 minutes
-for each symbol, so do it in a clone and not in the tree somebody works in.
+On 2026-12-27 it broke 20 symbols drawn at random from those that no earlier run had used (#153). 15 of the changes
+broke 214 tests. The blast radius at depth 2 had picked 8 of them, and `axiom affected`, which the tool asks as well,
+all 214. That is the figure to quote, with the 15 beside it. The 293 of ten symbols from the same day are no measure of
+that: the selector had been changed because of them. After a change to the selector the next figure needs symbols that
+are new again. `docs/verdict_cache_audit.md` has all tables.
+
+Two things went wrong in that run and are not seen in what the tool prints. A test with a time limit failed because
+the machine was busy, and looked like a miss: a miss counts when the test fails again alone with the change, and
+passes alone without it. And a change made a test run without end, which the tool waits for: give the command a limit.
+A symbol takes 5 to 7 minutes on an idle machine and up to 30 on a busy one, so do it in a clone and not in the tree
+somebody works in.
 
 ## Behind the selector, the cache's saving and its unsafety are one number
 
