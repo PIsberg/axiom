@@ -133,6 +133,10 @@ have been, left out that should run:
   and tests that read the sources by a path included.
 - **The test's own lines say that it ran**, not its class: one method of a class can be left out by a tag.
 
+- **One that is in git is not gone by**, and neither is one behind a link (`is_not_ours`): whoever sends a change
+  could send a recording that says no test runs it. Before that rule it was refused by luck, since the file had
+  itself changed since the commit that it names.
+
 A rule that asked which tests mention `ClassReader` was tried for the tests that read class files. One import
 line stands for its file, and it selected 10,733 of 10,896 tests, so the recorder looks at what is opened.
 

@@ -16,6 +16,7 @@ use axiom_ast::AstIndex;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Processes, by their numbers.
@@ -56,6 +57,29 @@ impl Recording {
         root.join(".axiom").join("ran.json")
     }
 
+    /// Why nobody should go by the recording that is there. One that is in git came with the
+    /// code, and whoever sends a change could have sent it, to say that no test runs that.
+    pub fn is_not_ours(root: &Path) -> Result<Option<String>, String> {
+        for path in [root.join(".axiom"), Self::path(root)] {
+            match std::fs::symlink_metadata(&path) {
+                Ok(there) if there.is_symlink() => {
+                    return Ok(Some(format!("{} is a link", path.display())));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
+            }
+        }
+        // A disk that does not tell letters apart gives it by any spelling, and a submodule
+        // has no files here, only itself.
+        let listed = git(root, &["ls-files", "-z", "--", ":(icase).axiom"])?;
+        let mut names = listed.split('\0').map(str::to_ascii_lowercase);
+        let is_in_git = names.any(|name| matches!(&*name, ".axiom" | ".axiom/ran.json"));
+        Ok(is_in_git.then(|| {
+            ".axiom/ran.json is in git, so it can say what whoever sent it wants".to_string()
+        }))
+    }
+
     /// The last recording of a project, if there is one.
     pub fn load(root: &Path) -> Result<Option<Self>, String> {
         let path = Self::path(root);
@@ -90,7 +114,12 @@ impl Recording {
         let path = Self::path(root);
         std::fs::create_dir_all(root.join(".axiom"))?;
         let new = path.with_extension("json.new");
-        std::fs::write(&new, serde_json::to_vec(self)?)?;
+        // Not through a link that has this name.
+        match std::fs::remove_file(&new) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        std::fs::File::create_new(&new)?.write_all(&serde_json::to_vec(self)?)?;
         std::fs::rename(&new, &path)?;
         Ok(path)
     }

@@ -759,15 +759,21 @@ The answer then has `recording`, with the commit it is of (`at`), `tests_left_ou
 `tests_added`, or `not_used` with the reason. It stays right as commits are added, because
 all that changed since is taken into account, and it says less with each of them. When the
 build changed since, it cannot say anything until the next recording, so make one where the
-whole suite runs anyway, on the main branch, and hand the file on.
+whole suite runs anyway, on the main branch, and hand the file on as a build artifact or in
+a cache. One that is committed is not used: whoever sends a change could send a recording
+along that says no test runs it.
 
 What a JVM ran is charged to each test that ran in it, and to the test that started it.
 So the recording tells apart what your build runs apart: with one JVM for all tests it says
 nothing. Surefire has `-DreuseForks=false` for a JVM per test class, unless the `pom.xml`
 says otherwise, and Gradle `forkEvery = 1`, with `--no-daemon` so that the JVMs are below
-the command. What was killed before it could write is taken to have run everything. Two
-things it cannot know: a method that a test runs only now and then, by a race or by chance,
-and a child process that is started without the environment.
+the command. What was killed before it could write is taken to have run everything.
+
+Two things it cannot know: a method that a test runs only now and then, by a race or by
+chance, and a child process that is started without the environment. The first is rare but
+real: two recordings of the same commit of async-test-lib, whose tests are about races,
+had 117,668 and 117,631 pairs of a test class and a method it ran, and 63 pairs were in
+only one of them (2026-12-27).
 
 ---
 

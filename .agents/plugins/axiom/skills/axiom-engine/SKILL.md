@@ -47,7 +47,7 @@ Before the change is finished, ask for every test that the whole diff can make f
   }
 }
 ```
-Run each of its `commands` with `axiom_run_tests`. `run_everything` means that the change could not be followed, and then they run the whole suite. Write a test for what `changed_and_untested` lists, or say that it has none.
+Run each of its `commands` with `axiom_run_tests`. `run_everything` means that the change could not be followed, and then they run the whole suite. Write a test for what `changed_and_untested` lists, or say that it has none. In a Java project where the answer names most of the suite, `axiom record --test-command "<the project's test command>"` keeps what each test ran, and later answers leave out the tests that did not run a changed method. It takes one full run with everything committed, so ask before you start it.
 
 ### 3. Evaluate Hypotheses in Sandbox
 Run rapid validation snippets across Java, Rust, Python, Go, TypeScript/JavaScript, Kotlin, and Scala:

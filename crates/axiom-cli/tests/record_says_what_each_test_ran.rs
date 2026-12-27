@@ -167,6 +167,11 @@ impl Project {
         assert!(out.status.success(), "{args:?}: {out:?}");
     }
 
+    fn head(&self) -> String {
+        let head = std::fs::read_to_string(self.0.join(".git/refs/heads/main")).unwrap();
+        head.trim().to_string()
+    }
+
     fn commit(&self) {
         self.git(&["add", "-A"]);
         self.git(&["commit", "-q", "--no-verify", "-m", "a"]);
@@ -341,6 +346,54 @@ fn a_test_that_did_not_run_a_method_is_not_run_for_its_body() {
             .replace("return 0;", "return 5;"),
     );
     assert_eq!(project.affected().0, with(&["p.ShutTest::works"]));
+}
+
+/// Whoever sends a change could send a recording along that says no test runs it.
+#[test]
+fn a_recording_that_came_with_the_code_is_not_gone_by() {
+    let project = Project::new();
+    let edit = || {
+        let edited = GATE.replace("return 1;", "return 2;");
+        project.write("src/main/java/p/Gate.java", &edited);
+    };
+    edit();
+    let every = project.affected().0;
+    assert_eq!(every.len(), 14, "{every:?}");
+    let tests: serde_json::Map<String, serde_json::Value> =
+        every.iter().map(|test| (test.clone(), 0.into())).collect();
+    let recording = serde_json::json!({
+        "at": project.head(), "command": "", "processes": 1, "unknown": [],
+        "tests": tests, "files": {}, "read": {}, "sets": [[0]],
+    });
+    project.write(".axiom/ran.json", &recording.to_string());
+    assert_eq!(project.affected().0, Vec::<String>::new());
+
+    // To add it is a change that nobody can follow, and the next change is the one it is for.
+    project.write("src/main/java/p/Gate.java", GATE);
+    project.git(&["add", "-f", ".axiom/ran.json"]);
+    project.commit();
+    edit();
+    let (tests, recording) = project.affected();
+    assert_eq!(tests, every);
+    let why = recording["not_used"].as_str().unwrap_or_default();
+    assert!(why.contains("ran.json is in git"), "{recording}");
+    project.write("src/main/java/p/Gate.java", GATE);
+    let (ok, said) = project.axiom(&["record", "--test-command", "git --version"]);
+    assert!(!ok && said.contains("ran.json is in git"), "{said}");
+    project.git(&["rm", "-q", "--cached", ".axiom/ran.json"]);
+    project.git(&["commit", "-q", "--no-verify", "-m", "a"]);
+
+    #[cfg(unix)]
+    {
+        let (here, there) = (project.0.join(".axiom"), project.0.join("target"));
+        std::fs::rename(&here, &there).unwrap();
+        std::os::unix::fs::symlink(&there, &here).unwrap();
+        edit();
+        let (tests, recording) = project.affected();
+        assert_eq!(tests, every);
+        let why = recording["not_used"].as_str().unwrap_or_default();
+        assert!(why.contains(".axiom is a link"), "{recording}");
+    }
 }
 
 #[test]

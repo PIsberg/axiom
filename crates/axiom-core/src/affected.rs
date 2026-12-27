@@ -104,7 +104,9 @@ impl Affected {
         found.follow(&changed, &now, None)?;
 
         let every = now.test_symbol_paths().into_iter().collect();
-        if let Some(ran) = Recording::load(&root)? {
+        if let Some(why) = Recording::is_not_ours(&root)? {
+            found.recorded = Some(Recorded::NotUsed(why));
+        } else if let Some(ran) = Recording::load(&root)? {
             found.recorded = Some(match found.since_recorded(&ran, &now) {
                 Ok(possible) if possible.reasons.is_empty() && unread.is_empty() => {
                     found.go_by(&ran, &possible, &every)

@@ -103,8 +103,10 @@ So a file with such a name is in no command and is listed in `tests_without_a_co
 **A recording is trusted as far as whoever made it.** `axiom record` runs the test command
 as you would, unconfined, with an agent in each JVM that it compiles into a new directory of
 its own. What it keeps, `.axiom/ran.json`, decides which tests `axiom affected` leaves out,
-so take that file only from a run you trust, such as your own CI on the main branch. A
-damaged one is an error, and the commit in it has to be a hash before git is asked for it.
+so take that file only from a run you trust, such as your own CI on the main branch. One
+that git tracks, or that is reached through a link, came with the code and is not used, and
+the answer says so. A damaged one is an error, and the commit in it has to be a hash before
+git is asked for it.
 
 ### A verdict is never invented
 

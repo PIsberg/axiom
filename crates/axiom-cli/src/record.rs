@@ -45,6 +45,9 @@ pub fn run(path: &Path, test_command: &str) -> Result<()> {
     if let Some(file) = changed.iter().chain(&new).next() {
         anyhow::bail!("{file} is not committed, and a recording is of a commit");
     }
+    if let Some(why) = Recording::is_not_ours(&root).map_err(anyhow::Error::msg)? {
+        anyhow::bail!("{why}, and axiom affected would not go by it");
+    }
     let index = axiom_ast::AstIndex::new();
     index.scan_directory(&root)?;
 
