@@ -465,7 +465,7 @@ fn a_recording_that_came_with_the_code_is_not_gone_by() {
 
     #[cfg(unix)]
     {
-        let (here, there) = (project.0.join(".axiom"), project.0.join("target"));
+        let (here, there) = (project.0.join(".axiom"), project.0.join("target/axiom"));
         std::fs::rename(&here, &there).unwrap();
         std::os::unix::fs::symlink(&there, &here).unwrap();
         edit();
