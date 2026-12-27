@@ -464,3 +464,64 @@ def test_fifth(): fifth.run()
     );
     assert_eq!(selected(&index, "other", 2), named(&["fifth", "fourth"]));
 }
+
+/// `__call__ = _run` in a class hands out a method, and nothing led from `_run` to whoever
+/// uses the class. In networkx 2,354 tests ran one such method and none was selected for it.
+#[test]
+fn a_class_uses_the_members_that_its_body_names() {
+    let shape = "def helper(): pass
+class Shape:
+    def _run(self): pass
+    def _other(self): pass
+    def _get(self, run=None): return _unknown
+    __call__ = (
+        _run if helper() else _other
+    )
+    area = property(_get)
+    def _loose(self): pass
+    def late(self):
+        return _loose
+";
+    let tests = "from shape import Shape
+
+def test_shape(): Shape()(1)
+def test_nothing(): pass
+";
+    let index = indexed(&[("shape.py", shape), ("test_shape.py", tests)]);
+    for name in ["_run", "_other", "_get", "helper"] {
+        assert_eq!(
+            selected(&index, name, 2),
+            ["test_shape.py::test_shape"],
+            "{name}"
+        );
+    }
+    // In a method a bare name is never a member.
+    assert_eq!(selected(&index, "_loose", 2), [""; 0]);
+}
+
+/// A method can be handed on as `self.step`, and a class can be made in a function.
+#[test]
+fn what_is_handed_on_without_a_call_is_used() {
+    let walk = "class Walk:
+    def step(self): pass
+    def leap(self): pass
+    def go(self, how):
+        move = self.step
+        self.leap = how
+        return move()
+def make():
+    class plain(dict):
+        def size(self): pass
+    class Kept:
+        kind = plain
+    return Kept()
+";
+    let tests = "def test_go(walk): walk.go(1)
+def test_make(): make()
+def test_nothing(): pass
+";
+    let index = indexed(&[("walk.py", walk), ("test_walk.py", tests)]);
+    assert_eq!(selected(&index, "step", 3), ["test_walk.py::test_go"]);
+    assert_eq!(selected(&index, "leap", 3), [""; 0]);
+    assert_eq!(selected(&index, "plain", 3), ["test_walk.py::test_make"]);
+}

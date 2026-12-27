@@ -784,6 +784,7 @@ impl Reader<'_> {
         for bodies in self.parameters.values_mut() {
             bodies.sort_unstable();
         }
+        let mut within = Within::of(&self.declared);
         let code = &self.text.code;
         let (mut uses, mut mentions) = (Vec::new(), Vec::new());
         let (mut at, mut line) = (0, 0);
@@ -813,11 +814,21 @@ impl Reader<'_> {
                     uses.push((line, word.clone()));
                 } else if next != Some(&'(') && !is_bound {
                     uses.push((line, format!("{READ}{word}")));
+                    // `self.step` hands on a method, for something else to call.
+                    let before = code[..start - 1].iter().rev();
+                    let before: String = before.take_while(|c| in_name(**c)).take(5).collect();
+                    if matches!(before.as_str(), "fles" | "slc") && within.last.contains(&*word) {
+                        uses.push((line, word.clone()));
+                    }
                 }
                 of_import &= next == Some(&'.');
                 continue;
             }
             of_import = false;
+            if !is_bound && within.declares(&word, start, line) {
+                uses.push((line, word.clone()));
+                continue;
+            }
             let Some(real) = self.means.get(&word) else {
                 continue;
             };
@@ -836,6 +847,57 @@ impl Reader<'_> {
             }
         }
         (uses, mentions)
+    }
+}
+
+/// The names that only mean something in a class or a function, where they are declared.
+struct Within<'a> {
+    names: HashSet<&'a [String]>,
+    /// The last part of each.
+    last: HashSet<&'a str>,
+    waiting: std::iter::Peekable<std::slice::Iter<'a, Declared>>,
+    /// What a place in the text is in, an outer one before an inner.
+    around: Vec<&'a Declared>,
+}
+
+impl<'a> Within<'a> {
+    fn of(declared: &'a [Declared]) -> Self {
+        let inner = declared.iter().filter(|one| one.name.len() > 1);
+        let names: HashSet<&[String]> = inner.map(|one| &one.name[..]).collect();
+        let last = names.iter().filter_map(|name| name.last());
+        Self {
+            last: last.map(String::as_str).collect(),
+            names,
+            waiting: declared.iter().peekable(),
+            around: Vec::new(),
+        }
+    }
+
+    /// Whether `word` names something that is declared in what this place is in. Places
+    /// have to be asked for in order.
+    fn declares(&mut self, word: &str, at: usize, line: usize) -> bool {
+        if !self.last.contains(word) {
+            return false;
+        }
+        while let Some(next) = self.waiting.next_if(|one| one.from <= at) {
+            while self.around.last().is_some_and(|one| one.to <= next.from) {
+                self.around.pop();
+            }
+            self.around.push(next);
+        }
+        while self.around.last().is_some_and(|one| one.to <= at) {
+            self.around.pop();
+        }
+        // The decorators and the header of a function are not in it.
+        let is_in = |one: &&&Declared| one.kind == "class" || line > one.header;
+        let around = self.around.iter().rev().filter(is_in).enumerate();
+        // A function in a class does not see the names of that.
+        let mut seen = around.filter(|(n, one)| *n == 0 || one.kind != "class");
+        seen.any(|(_, one)| {
+            let mut name = one.name.clone();
+            name.push(word.to_string());
+            self.names.contains(&name[..])
+        })
     }
 }
 
