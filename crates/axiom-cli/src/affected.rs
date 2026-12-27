@@ -1,6 +1,6 @@
 //! `axiom affected`: what a run of the tests can leave out after a change.
 
-use axiom_core::Affected;
+use axiom_core::{Affected, Recorded};
 use std::path::Path;
 
 /// How many of a list are shown. `--format json` has more.
@@ -54,6 +54,18 @@ fn explain(found: &Affected) {
             "{} of them are known to be reached. They are worth running first.",
             found.tests.len()
         );
+    }
+    match &found.recorded {
+        Some(Recorded::Used {
+            at,
+            left_out,
+            added,
+        }) => println!(
+            "\nIn the run recorded at {}, {left_out} more did not run it, though the code leads there. {added} of these ran or read it, and the code does not say so.",
+            at.get(..12).unwrap_or(at)
+        ),
+        Some(Recorded::NotUsed(why)) => println!("\nThe recording was not used: {why}."),
+        None => {}
     }
     if !found.untested.is_empty() {
         list("Changed, and no test leads to it:", found.untested.iter());

@@ -8,6 +8,7 @@
 
 use crate::commands;
 use crate::git::{blobs, git};
+use crate::recording::{Body, Recording};
 use axiom_ast::{AstIndex, FileChange};
 use rayon::prelude::*;
 use serde_json::{Value, json};
@@ -35,6 +36,24 @@ pub struct Affected {
     pub commands: Vec<String>,
     /// Tests for which there is no telling how they are run.
     pub by_hand: Vec<String>,
+    /// What a recorded run said to this, if there is one.
+    pub recorded: Option<Recorded>,
+    /// The tests that a recording has with what changed, whatever the graph says.
+    seen: BTreeSet<String>,
+}
+
+/// What became of a recording.
+#[derive(Debug)]
+pub enum Recorded {
+    Used {
+        /// The commit that it is of.
+        at: String,
+        /// Tests that lead to what changed and did not run it.
+        left_out: usize,
+        /// Tests that ran or read it, and that the graph does not lead to.
+        added: usize,
+    },
+    NotUsed(String),
 }
 
 /// One file that git says is another one.
@@ -81,9 +100,23 @@ impl Affected {
         for file in &summary.unread {
             found.reasons.push(format!("{file} cannot be read"));
         }
-        found.follow(&changed, &now)?;
+        let unread = found.reasons.clone();
+        found.follow(&changed, &now, None)?;
 
         let every = now.test_symbol_paths().into_iter().collect();
+        if let Some(ran) = Recording::load(&root)? {
+            found.recorded = Some(match found.since_recorded(&ran, &now) {
+                Ok(possible) if possible.reasons.is_empty() && unread.is_empty() => {
+                    found.go_by(&ran, &possible, &every)
+                }
+                Ok(possible) => {
+                    let why = possible.reasons.iter().chain(&unread).next();
+                    let why = why.map_or("", String::as_str);
+                    Recorded::NotUsed(format!("since {}, {why}", ran.at))
+                }
+                Err(why) => Recorded::NotUsed(why),
+            });
+        }
         let to_run = if found.reasons.is_empty() {
             &found.tests
         } else {
@@ -94,7 +127,51 @@ impl Affected {
         Ok(found)
     }
 
-    fn follow(&mut self, changed: &[Changed], now: &AstIndex) -> Result<(), String> {
+    /// What can fail that did not when a run was recorded. It passed then, so what cannot
+    /// have changed for a test since is as good as another run of it.
+    fn since_recorded(&self, ran: &Recording, now: &AstIndex) -> Result<Self, String> {
+        let commit = format!("{}^{{commit}}", ran.at);
+        git(&self.root, &["cat-file", "-e", &commit])
+            .map_err(|_| format!("the commit {} that was recorded is not here", ran.at))?;
+        let mut possible = Self {
+            root: self.root.clone(),
+            ..Self::default()
+        };
+        let changed = changed_files(&self.root, &ran.at)?;
+        possible.follow(&changed, now, Some((ran, self)))?;
+        Ok(possible)
+    }
+
+    /// Keeps the tests that are in both answers, since each of the two is enough to leave
+    /// one out, and those that were seen with what changed.
+    fn go_by(&mut self, ran: &Recording, possible: &Self, every: &BTreeSet<String>) -> Recorded {
+        let known = if self.reasons.is_empty() {
+            &self.tests
+        } else {
+            every
+        };
+        let mut kept: BTreeSet<String> = known.intersection(&possible.tests).cloned().collect();
+        kept.extend(possible.seen.intersection(every).cloned());
+        let used = Recorded::Used {
+            at: ran.at.clone(),
+            left_out: known.difference(&kept).count(),
+            added: kept.difference(known).count(),
+        };
+        self.reasons.clear();
+        self.unread.retain(|file| !ran.was_read(file));
+        self.tests = kept;
+        used
+    }
+
+    /// Follows each change to the tests. With a recording, what has only another body is
+    /// asked of that, and nothing is kept but the tests and the reasons. The other answer is
+    /// the one that it is for, which can be about a part of what changed since.
+    fn follow(
+        &mut self,
+        changed: &[Changed],
+        now: &AstIndex,
+        ran: Option<(&Recording, &Self)>,
+    ) -> Result<(), String> {
         let came_or_went = changed
             .iter()
             .filter(|file| file.was.is_none() || !file.is_there);
@@ -137,6 +214,8 @@ impl Affected {
         // What an import names, with the file and the line it is in.
         let mut names: Vec<(BTreeSet<String>, &str, String)> = Vec::new();
         let mut needs_old = false;
+        let mut bodies: Vec<Body> = Vec::new();
+        let mut only_bodies: BTreeSet<String> = BTreeSet::new();
         let mut before: HashMap<String, Option<String>> = HashMap::new();
         for ((file, was), change) in changed.iter().zip(was).zip(changes?) {
             let path = file.path.as_str();
@@ -165,6 +244,7 @@ impl Affected {
                 gone: went,
                 names: named,
                 loose,
+                bodies: here_only_bodies,
                 ..
             } = change;
             if let Some(line) = loose.filter(|_| here.is_empty() && went.is_empty()) {
@@ -177,7 +257,16 @@ impl Affected {
                 self.reasons
                     .push(format!("{hook} is run by pytest for every test"));
             }
-            seeds.extend(here);
+            if ran.is_some() {
+                only_bodies.extend(here_only_bodies.keys().cloned());
+                let here = here_only_bodies.into_iter();
+                bodies.extend(here.map(|(key, lines)| Body {
+                    key,
+                    file: path,
+                    lines,
+                }));
+            }
+            seeds.extend(here.into_iter().filter(|key| !only_bodies.contains(key)));
             gone.extend(went);
             names.extend(named.into_iter().map(|(words, line)| (words, path, line)));
         }
@@ -185,7 +274,9 @@ impl Affected {
         let old = needs_old.then(|| AstIndex::as_it_was(&self.root, &before));
         let old = old.transpose().map_err(|e| e.to_string())?;
         if let Some(old) = &old {
-            seeds.extend(now.differs_from(old));
+            let differs = now.differs_from(old).into_iter();
+            // One that uses something else because its own text says so.
+            seeds.extend(differs.filter(|key| !only_bodies.contains(key)));
         }
         for (words, path, line) in names {
             let here = now.symbols_named(&words);
@@ -215,6 +306,21 @@ impl Affected {
                     .is_some_and(|n| n.symbol_path == *key && n.kind == "test")
             };
             self.tests.extend(tests.into_iter().filter(is_test));
+        }
+        if let Some((ran, of)) = ran {
+            let came_or_went = |file: &Changed| file.was.is_none() || !file.is_there;
+            let files = changed
+                .iter()
+                .map(|file| (file.path.as_str(), came_or_went(file)));
+            let mut files: Vec<(&str, bool)> = files.collect();
+            let every = now.test_symbol_paths();
+            self.tests
+                .extend(ran.in_question(&bodies, &files, every.iter()));
+            // What others changed since the recording is not what was asked about.
+            bodies.retain(|body| of.symbols.contains(&body.key));
+            files.retain(|(path, _)| of.files.iter().any(|file| file == path));
+            self.seen = ran.seen_with(&bodies, &files);
+            return Ok(());
         }
 
         let keys: Vec<&str> = seeds.iter().map(String::as_str).collect();
@@ -297,6 +403,18 @@ impl Affected {
             }
             answer[name] = json!(&all[..all.len().min(most)]);
         }
+        match &self.recorded {
+            Some(Recorded::Used {
+                at,
+                left_out,
+                added,
+            }) => {
+                answer["recording"] =
+                    json!({"at": at, "tests_left_out": left_out, "tests_added": added});
+            }
+            Some(Recorded::NotUsed(why)) => answer["recording"] = json!({"not_used": why}),
+            None => {}
+        }
         answer
     }
 }
@@ -351,6 +469,15 @@ fn is_documentation(path: &str) -> bool {
     ];
     let first = path.split_once('/').map_or("", |(first, _)| first);
     (is_for_people && !AstIndex::is_for_tests(path)) || NOT_THE_PROJECT.contains(&first)
+}
+
+/// The files that a commit has another version of, and those that git does not know yet.
+pub fn differences(root: &Path, base: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    let (new, changed): (Vec<Changed>, Vec<Changed>) = changed_files(root, base)?
+        .into_iter()
+        .partition(|file| file.was.is_none() && file.is_there);
+    let paths = |files: Vec<Changed>| files.into_iter().map(|file| file.path).collect();
+    Ok((paths(changed), paths(new)))
 }
 
 /// The files that are different from those in a commit, and those that git does not know yet.

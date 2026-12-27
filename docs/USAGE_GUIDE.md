@@ -167,9 +167,10 @@ symbols rose from 0.00 to 0.19.
 
 **Agent directive**: while you work, run the tests in `impacted_tests` rather
 than the whole suite. That is direct references plus calls through an accessor
-returning the type. Run the whole suite once before the change is finished: when
-`axiom cache-validate` broke ten symbols of this repository on 2026-12-24, 240
-tests failed and depth 2 had named 84 of them.
+returning the type. Before the change is finished, run what
+[`axiom_affected_tests`](#39-axiom_affected_tests) names: when `axiom cache-validate`
+broke ten symbols of this repository on 2026-12-27, 293 tests failed, depth 2 had
+named 92 of them and `axiom_affected_tests` all 293.
 
 `tests_by_depth` goes further than `impacted_tests` does. Depth 2 and beyond are
 tests that reach the symbol through another function or class; they are surveyed
@@ -729,6 +730,45 @@ code by a name put together at run time, through a network, a database or a prog
 something else built does not show up. Keep a full run on the main branch, where it
 costs nobody a wait.
 
+#### With a recorded run (Java)
+
+In Java a class that many others use leads to most of the suite, and no reading of the
+code can say less. A run can:
+
+```bash
+axiom record --test-command "mvn test -DreuseForks=false"
+```
+
+This runs your own command once, with everything committed, and keeps in
+`.axiom/ran.json` which test ran which methods and opened which files of the project. A test
+that failed stopped early, so it counts as one that nobody saw: the classes are taken from
+the reports that Surefire and Gradle write, and when the command fails and no report says
+where, nothing is kept. `-Dmaven.test.failure.ignore=true` or `--continue` lets the modules
+behind a failure run as well. It works by an agent that each JVM below it loads through
+`JAVA_TOOL_OPTIONS`, so no build file changes; it needs a JDK of 11 or later. After that
+`axiom_affected_tests` uses it by itself:
+
+* **A changed method body** is only for the tests that ran that method. Everything else, a
+  signature, a field, an import, a new method, another language, goes by the code as
+  before, and so does a test that the recording has not seen, such as one with a tag that
+  was left out.
+* **A test that ran or read what changed is added**, also when nothing in the code leads to
+  it: by reflection, or because it reads the sources by a path.
+
+The answer then has `recording`, with the commit it is of (`at`), `tests_left_out` and
+`tests_added`, or `not_used` with the reason. It stays right as commits are added, because
+all that changed since is taken into account, and it says less with each of them. When the
+build changed since, it cannot say anything until the next recording, so make one where the
+whole suite runs anyway, on the main branch, and hand the file on.
+
+What a JVM ran is charged to each test that ran in it, and to the test that started it.
+So the recording tells apart what your build runs apart: with one JVM for all tests it says
+nothing. Surefire has `-DreuseForks=false` for a JVM per test class, unless the `pom.xml`
+says otherwise, and Gradle `forkEvery = 1`, with `--no-daemon` so that the JVMs are below
+the command. What was killed before it could write is taken to have run everything. Two
+things it cannot know: a method that a test runs only now and then, by a race or by chance,
+and a child process that is started without the environment.
+
 ---
 
 ## 4. CLI Reference Commands
@@ -740,6 +780,7 @@ costs nobody a wait.
 | `axiom symbol --path <SYM>` | Queries AST node metadata and type signatures |
 | `axiom blast-radius --symbol <SYM> [--depth N] [--format text\|json\|dot]` | The tests that can reach a symbol, and the percentage pruned. `json` is the whole answer with its causal paths; `dot` draws those paths for Graphviz, `\| dot -Tsvg > radius.svg` |
 | `axiom affected [--since REV] [--format text\|commands\|json]` | Every test that the change since a git revision can make fail, and the commands that run them, or what makes a full run necessary. `--format commands` prints the commands alone, for a script. `HEAD`, the default, is what is not committed yet; `main` is the whole branch |
+| `axiom record --test-command <CMD>` | Runs the tests of a Java project once and keeps in `.axiom/ran.json` what each of them ran and read, for `axiom affected` to leave out more. See [3.9](#39-axiom_affected_tests) |
 | `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select. Tests that fail without a change are left out. Ends with a table of what each depth and `axiom affected` would have found, and how many tests they select. `--symbol <SYM>`, more than once if need be, breaks that one instead of a sample |
 | `axiom cache-audit --path <DIR>` | Measures what a verdict cache would decide against what the blast radius selects, without caching anything or skipping any test |
 | `axiom bench --iterations <N>` | Measures how long one Rust evaluation takes on this machine, reporting min, median, max and mean |

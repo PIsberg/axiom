@@ -182,6 +182,11 @@ impl AstIndex {
         files.iter().filter_map(of_file).collect()
     }
 
+    /// The files that the scan read.
+    pub fn files(&self) -> Vec<String> {
+        self.file_roots.read().unwrap().keys().cloned().collect()
+    }
+
     /// Whether the last scan read a file, or would have when that is gone.
     pub fn reads(&self, file: &str, is_there: bool) -> bool {
         if is_there {

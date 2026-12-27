@@ -43,12 +43,12 @@ symbol: the mean pairwise Jaccard overlap between two symbols' selections is
 generic subset. The saving grows with the suite, which makes large, slow test
 suites exactly where the feature earns the most.
 
-It is a first pass and not a replacement for the suite, and that too is measured.
-`axiom cache-validate` breaks symbols on purpose and runs the project's own suite.
-On this repository on 2026-12-24 ten such changes made 240 tests fail, and the
-blast radius at depth 2 had picked 84 of them. Most of the others, 137, belong to
-two functions that nearly every request goes through. So run the whole suite once
-before a change is finished.
+The blast radius is a first pass. What may be left out at the end is what
+`axiom affected` answers, for a whole diff and with no limit on depth, and that is
+measured too. `axiom cache-validate` breaks symbols on purpose and runs the project's
+own suite. On this repository on 2026-12-27 ten such changes made 293 tests fail.
+The blast radius at depth 2 had 92 of them, and `axiom affected` had **all 293** while
+it left out 59% of the suite.
 
 ### Coordinate many agents on one codebase
 
@@ -100,7 +100,8 @@ measurements; the figures to quote are in
 * **The tests a diff can break.** `axiom affected` compares the files with a git
   revision, follows every changed line to the tests behind it, and gives the
   commands. Where a change cannot be followed, such as one to a manifest, it says
-  to run everything and names the reason.
+  to run everything and names the reason. For Java, `axiom record` keeps what each
+  test really ran, which leaves out far more.
 * **Snippet evaluation in the symbol's own language.** Rust goes to `rustc`,
   WebAssembly to wasmtime, and Python, JavaScript, TypeScript, Go, Java, Kotlin
   and Scala to their own toolchains. Every verdict comes from a real run of the
@@ -372,6 +373,7 @@ for the other.
 | `axiom blast-radius --symbol <SYM> [--depth N] [--format text\|json\|dot]` | The tests that can reach a symbol, and the percentage pruned. `json` is the whole answer with its causal paths; `dot` draws those paths for Graphviz, `\| dot -Tsvg > radius.svg` |
 | `axiom affected [--since REV] [--format text\|commands\|json]` | Every test that the change since a git revision can make fail, and the commands that run them, or what makes a full run necessary. `HEAD`, the default, is what is not committed yet; `main` is the whole branch |
 | `axiom symbol --path <SYM>` | AST node metadata, signature and direct dependencies |
+| `axiom record --test-command <CMD>` | Runs the tests of a Java project once and keeps which test ran which methods and read which files, in `.axiom/ran.json`. `axiom affected` then leaves out the tests that did not run a method whose body changed |
 | `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select, and what each depth and `axiom affected` would have selected. `--symbol <SYM>` breaks that one instead of a sample |
 | `axiom cache-audit --path <DIR>` | Measures what a verdict cache would decide against what the blast radius selects, without caching anything or skipping any test. See [docs/verdict_cache_audit.md](docs/verdict_cache_audit.md) |
 | `axiom bench --iterations <N>` | Measures how long one Rust evaluation takes on this machine: min, median, max, mean |

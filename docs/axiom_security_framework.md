@@ -100,6 +100,12 @@ takes a file called `--config=x` for an option, and a Java class goes in without
 So a file with such a name is in no command and is listed in `tests_without_a_command`.
 `crates/axiom-core/tests/affected_tests_of_a_diff.rs` pins it.
 
+**A recording is trusted as far as whoever made it.** `axiom record` runs the test command
+as you would, unconfined, with an agent in each JVM that it compiles into a new directory of
+its own. What it keeps, `.axiom/ran.json`, decides which tests `axiom affected` leaves out,
+so take that file only from a run you trust, such as your own CI on the main branch. A
+damaged one is an error, and the commit in it has to be a hash before git is asked for it.
+
 ### A verdict is never invented
 
 The failure mode this codebase treats as most serious is not an escape, it is a

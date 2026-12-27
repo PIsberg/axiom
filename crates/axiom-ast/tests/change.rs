@@ -202,3 +202,95 @@ fn a_file_that_does_not_close_loses_no_line() {
         assert!(!found.now.is_empty(), "{from}: {found:?}");
     }
 }
+
+/// The methods of a Java file of which only the body is another one, with their lines from
+/// before.
+fn bodies(before: &str, after: &str) -> Vec<(String, Vec<(usize, usize)>)> {
+    let change = AstIndex::file_change("src/main/java/p/Gate.java", Some(before), Some(after), &[]);
+    change.unwrap().bodies.into_iter().collect()
+}
+
+const GATE: &str = r#"package p;
+
+import java.util.List;
+
+class Gate {
+    private int opened = 1;
+
+    /** Opens. */
+    @Marked({"a", "b"})
+    int open(int by) throws Exception {
+        opened += by;
+        return opened;
+    }
+
+    int twice(int n) { return 2 * n; }
+
+    int twice(long n) {
+        return 2;
+    }
+
+    Object made() {
+        return new Object();
+    }
+}
+"#;
+
+#[test]
+fn a_change_of_only_a_body_is_told_from_one_of_what_others_see() {
+    let edit = |from: &str, to: &str| {
+        assert!(GATE.contains(from), "{from}");
+        bodies(GATE, &GATE.replacen(from, to, 1))
+    };
+    let open = vec![("p.Gate::open".to_string(), vec![(7, 13)])];
+    assert_eq!(edit("opened += by;", "opened -= by;"), open);
+    // What is only written for people is no difference to anybody who runs it.
+    assert_eq!(edit("/** Opens. */", "/** Opens it. */"), open);
+    // Both have one name, and so one key.
+    let both = vec![("p.Gate::twice".to_string(), vec![(14, 15), (16, 19)])];
+    assert_eq!(edit("return 2;", "return 3;"), both);
+
+    for (from, to) in [
+        ("int open(int by)", "long open(int by)"),
+        ("int open(int by)", "synchronized int open(int by)"),
+        ("throws Exception", "throws Error"),
+        ("\"b\"", "\"c\""),
+        ("opened = 1", "opened = 2"),
+        ("class Gate", "final class Gate"),
+        // Whether this one is the body or not takes more than its line.
+        ("int twice(int n) {", "int twice(Integer n) {"),
+        ("    int twice(long n) {\n        return 2;\n    }\n", ""),
+    ] {
+        assert_eq!(edit(from, to), [], "{from} -> {to}");
+    }
+}
+
+#[test]
+fn a_body_that_an_import_gives_another_meaning_is_not_only_a_body() {
+    let was = GATE.replace("opened += by;", "List.of(by);");
+    let is = was
+        .replace("import java.util.List;", "import java.awt.List;")
+        .replace("List.of(by);", "List.of(by, 1);");
+    assert_eq!(bodies(&was, &is), []);
+}
+
+#[test]
+fn what_a_type_is_made_of_is_no_body() {
+    for (was, is) in [
+        // A new method in the body of a constant is one that others can call.
+        (
+            "enum Kind {\n    A(1) {\n        int v() { return 1; }\n    };\n}\n",
+            "enum Kind {\n    A(1) {\n        int v() { return 1; }\n        int w() { return 1; }\n    };\n}\n",
+        ),
+        (
+            "record P(int x) {\n    P {\n        check(x);\n    }\n}\n",
+            "record P(int x) {\n    P {\n        check(1);\n    }\n}\n",
+        ),
+        (
+            "class A {\n    Object o = make(1) == null ? null : new Object() {\n        int v() { return 1; }\n    };\n}\n",
+            "class A {\n    Object o = make(1) == null ? null : new Object() {\n        int v() { return 2; }\n    };\n}\n",
+        ),
+    ] {
+        assert_eq!(bodies(was, is), [], "{was}");
+    }
+}

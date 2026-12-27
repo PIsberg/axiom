@@ -24,6 +24,10 @@ pub struct FileChange {
     pub resolved: bool,
     /// A line that is in no symbol and changed, for which `now` has all of the file.
     pub loose: Option<String>,
+    /// Those in `now` that are methods in Java and have the same declaration as before, with
+    /// the lines they were on, counted from one. Nobody notices such a change without running
+    /// the method, so a record of who ran it says more than the graph.
+    pub bodies: BTreeMap<String, Vec<(usize, usize)>>,
 }
 
 /// The lines of one symbol, from what is written above it. The end is exclusive.
@@ -54,6 +58,10 @@ struct Parts<'a> {
     /// Which symbols each line belongs to.
     of_line: Vec<Vec<usize>>,
     keys: Vec<String>,
+    /// The first and the last line of each symbol, counted from one.
+    lines: Vec<(usize, usize)>,
+    /// What each says before its body, where it is a method in Java.
+    heads: Vec<Option<String>>,
     /// The lines of no symbol that have something on them.
     loose: Vec<(usize, Loose)>,
 }
@@ -138,7 +146,21 @@ impl<'a> Parts<'a> {
         }
 
         let loose = loose_lines(&raw, &structure, &inside, &of_line, ext);
+        let nodes = now.nodes.read().unwrap();
+        let is_method = |key: &str| {
+            let node = nodes.get(key).filter(|_| ext == "java");
+            node.is_some_and(|node| matches!(node.kind.as_str(), "method" | "test"))
+        };
+        let heads = spans.iter().map(|span| {
+            let is_method = is_method(span.key);
+            is_method.then(|| method_head(&raw, &structure, span))?
+        });
         Self {
+            heads: heads.collect(),
+            lines: spans
+                .iter()
+                .map(|span| (span.above + 1, span.end))
+                .collect(),
             own: of_key
                 .into_iter()
                 .map(|(key, all)| (key, all.finalize()))
@@ -154,6 +176,14 @@ impl<'a> Parts<'a> {
     fn code(&self) -> impl Iterator<Item = &str> {
         let code = self.loose.iter().filter(|(_, kind)| *kind == Loose::Code);
         code.map(|(line, _)| self.raw[*line].trim_end())
+    }
+
+    /// Where the declarations of a key are and what each says before its body, or `None` when
+    /// one of them is no method.
+    fn methods(&self, key: &str) -> Option<Vec<(&str, (usize, usize))>> {
+        let of_key = (0..self.keys.len()).filter(|i| self.keys[*i] == key);
+        let of_key = of_key.map(|i| Some((self.heads[i].as_deref()?, self.lines[i])));
+        of_key.collect()
     }
 
     /// The symbols that have one of these words in their own lines.
@@ -238,6 +268,48 @@ fn spans<'a>(
     }
     spans.sort_by_key(|span| (span.above, std::cmp::Reverse(span.end)));
     spans
+}
+
+/// What a Java method says before its body, without the comments. `None` when it has no body,
+/// is a type after all, or has a line that is hard to tell apart.
+fn method_head(raw: &[&str], structure: &[&str], span: &Span) -> Option<String> {
+    let mut head = String::new();
+    let mut code = String::new();
+    let mut depth = 0i64;
+    for line in span.above..span.end {
+        let is_in_brackets = depth > 0;
+        let mut open = None;
+        for (at, c) in structure[line].char_indices() {
+            depth += i64::from("([".contains(c)) - i64::from(")]".contains(c));
+            if c == '{' && depth == 0 {
+                open = Some(at);
+                break;
+            }
+        }
+        let Some(open) = open else {
+            // In brackets a line can be part of a string.
+            if is_in_brackets || !structure[line].trim().is_empty() {
+                head.push_str(raw[line].trim());
+                head.push('\n');
+                code.push_str(structure[line]);
+                code.push(' ');
+            }
+            continue;
+        };
+        let before = &structure[line][..open];
+        if raw[line].get(..=open) != structure[line].get(..=open) {
+            return None;
+        }
+        head.push_str(before.trim());
+        code.push_str(before);
+        let (parameters, throws) = code.rsplit_once(')')?;
+        let throws = throws.trim();
+        let mut words = words_of(parameters);
+        let is_type = words.any(|w| matches!(w, "class" | "interface" | "enum" | "record" | "new"));
+        let is_method = throws.is_empty() || throws.starts_with("throws ");
+        return (is_method && !is_type).then_some(head);
+    }
+    None
 }
 
 /// How many symbols before one can have what is written above it.
@@ -395,6 +467,20 @@ impl AstIndex {
             return Some(change.all_of(&is, line.unwrap_or(&"")));
         }
 
+        for key in &change.now {
+            let (Some(was), Some(is)) = (was.methods(key), is.methods(key)) else {
+                continue;
+            };
+            let is_same = was
+                .iter()
+                .map(|(head, _)| head)
+                .eq(is.iter().map(|(head, _)| head));
+            if is_same && !was.is_empty() {
+                let lines = was.into_iter().map(|(_, lines)| lines).collect();
+                change.bodies.insert(key.clone(), lines);
+            }
+        }
+
         fn rest<'p>(parts: &'p Parts<'_>) -> impl Iterator<Item = (usize, &'p str)> {
             let rest = parts.loose.iter().enumerate();
             let rest = rest.filter(|(_, (_, kind))| !matches!(kind, Loose::Code | Loose::Closing));
@@ -452,6 +538,7 @@ impl AstIndex {
                     change.names.push((names, text.to_string()));
                 }
                 for user in users {
+                    change.bodies.remove(&user);
                     if is.own.contains_key(&user) {
                         change.now.insert(user);
                     }
@@ -459,6 +546,13 @@ impl AstIndex {
             }
         }
         Some(change)
+    }
+
+    /// The symbols that a text declares, each with its first and its last line, counted from
+    /// one.
+    pub fn declared_in(file: &str, content: &str) -> Vec<(String, (usize, usize))> {
+        let parts = Parts::of(file, Self::extension_of(file), content);
+        parts.keys.into_iter().zip(parts.lines).collect()
     }
 
     /// The symbols of a file that these lines of it, counted from one, belong to. A line that

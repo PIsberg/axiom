@@ -200,9 +200,9 @@ repositories.
 **Ground truth comes from `axiom cache-validate`, not from the graph's opinion of
 itself.** It breaks a symbol on purpose, runs the project's real suite, and
 reports each test that failed and was not selected. Its first run here found a
-real hole. Its latest, on 2026-12-24, found that depth 2 names 84 of the 240 tests
-that ten changes broke, so the selection says what to run first and not what is
-safe to leave out. `axiom cache-audit` compares two readings of the same graph,
+real hole. Its latest, on 2026-12-27, broke 293 tests with ten changes. Depth 2 names
+92 of them, so the blast radius says what to run first and not what is safe to leave
+out; `axiom affected` names all 293, with 41% of the suite to run. `axiom cache-audit` compares two readings of the same graph,
 so a call the parsers never recorded is invisible to both walks at once; see
 [verdict_cache_audit.md](verdict_cache_audit.md).
 
@@ -214,6 +214,17 @@ follow makes it answer "run everything" with the reason. The graph from before i
 from the files as they are with the old texts of the changed ones, so nothing is
 checked out.
 
+**A recorded run is a second witness.** In Java a class name is as far as an edge goes
+without a compiler, and a type that most of the code uses leads to most of the tests.
+`axiom record` runs the suite once with an agent in every JVM that sets a flag at the
+start of each method and notes the files that are opened. A test is then left out when
+either the graph or the recording shows that the change cannot reach it, and added when it
+was seen running or reading what changed. The recording may only speak about a method whose
+body changed and nothing else, since a test that did not run it cannot tell the difference.
+A new method, a signature or a constant can matter to code that ran and is the graph's.
+The recording is of a commit, and what changed since that commit is asked of it, not only
+what the diff has.
+
 ```mermaid
 flowchart LR
     Diff[git diff, untracked files] --> Lines[Changed lines by symbol]
@@ -221,6 +232,7 @@ flowchart LR
     Lines --> Before[Graph from before, for what is gone]
     Now --> Tests[Tests that reach it, at any depth]
     Before --> Tests
+    Recording[What each test ran, for a changed body] --> Tests
     Diff --> Why[Manifest, data, unread source] --> All[Run everything, and why]
     Tests --> Commands[Commands for the project's runners]
     All --> Commands

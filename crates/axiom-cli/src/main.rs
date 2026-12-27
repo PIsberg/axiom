@@ -10,6 +10,7 @@ mod demo;
 mod export;
 mod gate;
 mod mutate;
+mod record;
 mod serve;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -65,6 +66,18 @@ enum Commands {
         /// the tool of the server answers
         #[arg(long, default_value = "text", value_parser = ["text", "commands", "json"])]
         format: String,
+    },
+    /// Run the tests of a Java project once and keep what each of them ran
+    ///
+    /// axiom affected then leaves out the tests that did not run a method whose body changed.
+    /// Everything has to be committed. A class that fails counts as one that was not seen.
+    Record {
+        #[arg(short, long, default_value = ".")]
+        path: String,
+        /// The project's own command. With a JVM for each test class the recording says most:
+        /// -DreuseForks=false for Surefire, forkEvery = 1 and --no-daemon for Gradle
+        #[arg(short, long)]
+        test_command: String,
     },
     /// Break symbols on purpose and check the graph predicted what really failed
     CacheValidate {
@@ -277,9 +290,10 @@ async fn main() -> Result<()> {
     let server = Arc::new(match cli.command {
         // These read the index they are about to replace themselves. Loading it
         // here as well was a third of what scanning a large tree again took.
-        Commands::Scan { .. } | Commands::Watch { .. } | Commands::Affected { .. } => {
-            AxiomMcpServer::with_index(None)?
-        }
+        Commands::Scan { .. }
+        | Commands::Watch { .. }
+        | Commands::Affected { .. }
+        | Commands::Record { .. } => AxiomMcpServer::with_index(None)?,
         _ => AxiomMcpServer::new()?,
     });
 
@@ -393,6 +407,10 @@ async fn main() -> Result<()> {
             path,
             format,
         } => affected::print(std::path::Path::new(&path), &since, &format)?,
+
+        Commands::Record { path, test_command } => {
+            record::run(std::path::Path::new(&path), &test_command)?;
+        }
 
         Commands::CacheValidate {
             path,

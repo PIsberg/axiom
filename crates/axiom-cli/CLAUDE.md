@@ -1,6 +1,6 @@
 # axiom-cli
 
-clap subcommands (20 as of 2026-12-27), all of which drive `AxiomMcpServer`. Nothing depends on
+clap subcommands (21 as of 2026-12-27), all of which drive `AxiomMcpServer`. Nothing depends on
 this crate. `src/mutate.rs` holds the in-place symbol mutation that `cache-validate` uses.
 
 ## Ground truth comes from `cache-validate`, not from the audit
@@ -27,10 +27,10 @@ which made the graph look best where it was blind. The table of depths at the en
 what a deeper radius costs in tests stands beside what it finds. The test command has to have
 `--no-fail-fast` or the like, since a test that did not get to run looks like one that passed.
 
-What it says about this repository is not flattering, and the README says so too. On 2026-12-24,
-`--samples 10 --depth 2` broke 240 tests with nine of its ten mutations and the blast radius had picked
-84 of them. An earlier run found none missing, on six mutations of a tree with 54 tests.
-`docs/verdict_cache_audit.md` has the table.
+On 2026-12-27 ten mutations broke 293 tests here. The blast radius at depth 2 had picked 92 of them, and
+`axiom affected`, which the tool asks as well, all 293. On 2026-12-24 the same ten symbols broke 240 tests and
+depth 2 had 84. `docs/verdict_cache_audit.md` has both tables. A run takes about 15 minutes for each symbol, so do it in a
+clone and not in the tree somebody works in.
 
 ## Behind the selector, the cache's saving and its unsafety are one number
 
@@ -53,6 +53,29 @@ taken. They move with the suite; re-run `axiom cache-audit` and
 `demo.rs` works in a temporary workspace. It used to attest its fixture in the ledger of the directory it
 was started in, where a record cannot be taken out, and closed with a table of figures nobody had
 measured (#143). `tests/demo_shows_what_it_measured.rs` pins both.
+
+## The recorder changes nothing that a test can see
+
+`src/record/Ran.java` is an agent without a library, since one would be on the class path of the tests. It is
+compiled by the project's JDK when `axiom record` starts, for Java 11, and loaded by `JAVA_TOOL_OPTIONS`, which
+every child JVM inherits. What went wrong on the way, each on the real suite of async-test-lib:
+
+- It asked for a `Path` by a `jrt:` address. That loads all file systems there are, and a test that loads them
+  itself found them being loaded. Only `file:` addresses are looked up.
+- `java.base` read the module that it is in, which two tests ask about. The flags are in `java/io/AxiomRan`, which
+  the agent defines in `java.base`, since every module reads that and every class loader asks for it. The JVM
+  still gives each module such an edge once an agent has changed a class of it, so the one of `java.base` is
+  taken back.
+- Maven runs ArchUnit in its own JVM, so the build tool ran methods of a test class, and every test JVM is its
+  child. A process is charged with what is below it, and never the other way round.
+- The same edge shows in a module of the project that has a `module-info`, and one test of 7,830 asks for it. That is
+  left as it is. A run is not thrown away for a red test: `failed_since` reads the reports, and those classes stay in
+  question. A failure that no report has keeps nothing.
+- Shutdown hooks run side by side. It waits until 50 ms pass in which nothing new ran.
+
+The 12 bytes it puts in front of a method keep the padding of a `tableswitch`, and it moves the tables that hold
+positions. Try a change with `-Xverify:all`. `tests/record_says_what_each_test_ran.rs` runs it in real JVMs: one per
+test class, a child, one that is killed, a test that only reads a source, one that only reads a class file, and one that asks what `java.base` reads.
 
 ## A mutation has to find the symbol in the file as it is now
 

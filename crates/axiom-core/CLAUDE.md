@@ -117,6 +117,25 @@ comes up, the default is a reason, never silence.
   a `com.example.ClientTest` of each of ten builds was run in one of them.
 - **What an answer leaves away it counts**, in `shown_in_part`: 40 of 325 commands look like all there are.
 
+### A recording may leave a test out for a changed body and for nothing else
+
+`recording.rs` reads what `axiom record` kept. Java edges go by the name of the class, so on async-test-lib a
+quarter of the symbols lead to 98.5% of the tests. Each rule here is one way in which a test was, or would
+have been, left out that should run:
+
+- **Two answers are intersected, and each is about its own past.** The graph speaks of the diff that was asked
+  for, the recording of all that changed since its own commit. A test is left out when one of them is enough.
+- **Only `FileChange::bodies` is asked of it.** The head of the method is the same, no import changed for it,
+  and it is a method: another member of an enum constant's body can be called by code that ran.
+- **A test it did not see is in question whatever changed**: a tag that was left out, a JVM that was killed, a class
+  that failed. So is each test of a JVM that wrote nothing, and what nobody owns belongs to all.
+- **What it did see counts against the graph too.** A test that ran or read what changed is added, reflection
+  and tests that read the sources by a path included.
+- **The test's own lines say that it ran**, not its class: one method of a class can be left out by a tag.
+
+A rule that asked which tests mention `ClassReader` was tried for the tests that read class files. One import
+line stands for its file, and it selected 10,733 of 10,896 tests, so the recorder looks at what is opened.
+
 `git.rs` is the one place that starts git, here and in the gate: without the `GIT_DIR` that a hook has.
 `tests/affected_tests_of_a_diff.rs` works in real repositories.
 
