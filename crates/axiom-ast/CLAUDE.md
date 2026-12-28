@@ -562,6 +562,8 @@ everybody. Rules that are easy to lose:
 - **Who reads the tree is followed without it** (`tests_that_read_the_tree`). An extension that JUnit is told of by a
   service file looks for its own directory, and it runs for every test. Followed by `loads`, that made each of them a
   reader: a line in a workflow of async-test-lib selected 10,856 tests, where 10 have something to do with it.
+- **A service for tests is for the tests that can find it** (#173). `provides_in` takes the files of those, which
+  `services.rs` in axiom-core reads out of the builds. Who names the service in the tree is followed as well.
 - **A container leads to what names it and not to the whole file.** The symbols on the lines whose code names something of
   `STARTS_A_CONTAINER` count, and the file as one that is loaded. A comment, a string and an import start nothing. A
   class with tests in it is not looked for either, unless its annotation makes a bean: `@DisplayName` on a test led

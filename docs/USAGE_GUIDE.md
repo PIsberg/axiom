@@ -715,7 +715,9 @@ Some code runs and is called by nobody, so it counts for the tests that make it 
 * what has an annotation in Java, Kotlin or Scala, for every test that starts a container:
   Spring, Quarkus, Micronaut, Arquillian or Weld. A class that has tests in it only counts
   when its annotation makes a bean of it, such as `@TestConfiguration`;
-* what `META-INF/services` or a `module-info.java` provides, for whoever uses the service.
+* what `META-INF/services` or a `module-info.java` provides, for whoever uses the service. A
+  service file in `src/test/resources` counts for the tests of that module, and for those of
+  the modules whose Maven or Gradle build takes its test resources in.
 
 **When it cannot tell, it says so.** `run_everything` is true, `run_everything_because`
 has the reasons, and `commands` runs the whole suite. The reasons are a manifest, a lock

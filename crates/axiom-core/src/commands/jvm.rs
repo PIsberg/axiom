@@ -2,11 +2,19 @@
 
 use super::{Build, Manifests, below, in_parts, is_letter, quoted, without};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
-pub(super) const SETTINGS: [&str; 2] = ["settings.gradle", "settings.gradle.kts"];
-pub(super) const BUILDS: [&str; 2] = ["build.gradle", "build.gradle.kts"];
+pub(crate) const SETTINGS: [&str; 2] = ["settings.gradle", "settings.gradle.kts"];
+pub(crate) const BUILDS: [&str; 2] = ["build.gradle", "build.gradle.kts"];
 /// How many `pom.xml` can inherit from each other. Two that name each other do so for ever.
-const MOST_PARENTS: usize = 16;
+pub(crate) const MOST_PARENTS: usize = 16;
+
+/// A `pom.xml` without comments and blanks.
+pub(crate) struct Pom {
+    pub(crate) path: String,
+    pub(crate) name: Option<String>,
+    pub(crate) text: String,
+}
 
 /// What one build is told, and the tests that it is told nothing of.
 #[derive(Default)]
@@ -158,7 +166,7 @@ pub(super) fn gradle<'a>(manifests: &Manifests, dir: &str, build: &Build<'a>) ->
 
 /// The paths of the projects that the settings of Gradle include by a name in quotes, and of
 /// those around them. None when one of them may be in another directory than its path says.
-fn included(settings: &str) -> BTreeSet<String> {
+pub(crate) fn included(settings: &str) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
     if settings.contains("projectDir") {
         return paths;
@@ -185,17 +193,44 @@ fn included(settings: &str) -> BTreeSet<String> {
     paths
 }
 
-/// The text of a build file of Gradle without what is behind `//` and between `/*` and `*/`.
-fn without_comments(text: &str) -> String {
-    let text = without(text, "/*", "*/");
-    let lines = text
-        .lines()
-        .map(|line| line.split("//").next().unwrap_or(line));
-    lines.collect::<Vec<&str>>().join("\n")
+/// The text of a build file of Gradle without its comments. What looks like one in quotes is
+/// none: `"https://a"` and `"**/*.class"`.
+pub(crate) fn without_comments(text: &str) -> String {
+    let mut left = String::new();
+    let mut quote = None;
+    let mut rest = text.chars();
+    while let Some(c) = rest.next() {
+        let after = rest.as_str();
+        match (quote, c) {
+            // One that is not closed on its line is no quote.
+            (_, '\n') => quote = None,
+            (Some(open), c) if c == open => quote = None,
+            (Some(_), '\\') => {
+                left.push(c);
+                left.extend(rest.next());
+                continue;
+            }
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '/') if after.starts_with('/') => {
+                let end = after.find('\n').unwrap_or(after.len());
+                rest = after[end..].chars();
+                continue;
+            }
+            (None, '/') if after.starts_with('*') => {
+                let end = after[1..].find("*/").map_or(after.len(), |end| end + 3);
+                rest = after[end..].chars();
+                left.push(' ');
+                continue;
+            }
+            _ => {}
+        }
+        left.push(c);
+    }
+    left
 }
 
 /// A path in a directory, where the root is "".
-fn joined(dir: &str, path: &str) -> String {
+pub(crate) fn joined(dir: &str, path: &str) -> String {
     match (dir, path) {
         ("", path) => path.to_string(),
         (dir, "") => dir.to_string(),
@@ -254,27 +289,41 @@ impl Manifests<'_> {
         is_one.then(|| set.to_string())
     }
 
-    /// The `pom.xml` that a file is built by and those that it inherits from, without
-    /// comments, profiles and blanks. The last is whether there is one more that is not in the tree.
-    fn poms_of(&self, file: &str) -> (Vec<String>, bool) {
-        let mut poms: Vec<String> = Vec::new();
+    /// A `pom.xml`, each read once: many have the same parent.
+    fn pom(&self, path: &str) -> Option<Rc<Pom>> {
+        let mut known = self.poms.borrow_mut();
+        let read = |path: &String| {
+            let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let text = without(&self.text(dir, name)?, "<!--", "-->");
+            let text: String = text.split_whitespace().collect();
+            Some(Rc::new(Pom {
+                path: path.clone(),
+                name: own_name(&text),
+                text,
+            }))
+        };
+        let pom = known.entry(path.to_string());
+        pom.or_insert_with_key(read).clone()
+    }
+
+    /// The `pom.xml` that a file is built by and those that it inherits from. The last is
+    /// whether there is one more that is not in the tree.
+    pub(crate) fn poms_of(&self, file: &str) -> (Vec<Rc<Pom>>, bool) {
+        let mut poms: Vec<Rc<Pom>> = Vec::new();
         let nearest = self.above(file, &["pom.xml"]).next();
         let mut next = nearest.map(|dir| joined(dir, "pom.xml"));
         let mut wanted: Option<String> = None;
         while let Some(path) = next.take() {
-            let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
-            let text = self.text(dir, name).filter(|_| poms.len() < MOST_PARENTS);
-            let Some(text) = text else {
+            let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            let pom = self.pom(&path).filter(|_| poms.len() < MOST_PARENTS);
+            let Some(pom) = pom else {
                 return (poms, true);
             };
-            let pom = without(&text, "<!--", "-->");
-            let pom: String = pom.split_whitespace().collect();
-            let pom = without(&pom, "<profiles>", "</profiles>");
             // Maven looks at who it is as well, and takes the one that was published.
-            if wanted.is_some_and(|wanted| own_name(&pom) != Some(wanted)) {
+            if wanted.is_some_and(|wanted| pom.name.as_ref() != Some(&wanted)) {
                 return (poms, true);
             }
-            let parent = between(&pom, "<parent>", "</parent>").map(str::to_string);
+            let parent = between(&pom.text, "<parent>", "</parent>").map(str::to_string);
             poms.push(pom);
             let Some(parent) = parent else {
                 return (poms, false);
@@ -314,6 +363,7 @@ impl Manifests<'_> {
         let mut is_off = false;
         let mut takes_all = false;
         for (n, pom) in poms.iter().enumerate() {
+            let pom = &without(&pom.text, "<profiles>", "</profiles>");
             let own = without(pom, "<pluginManagement>", "</pluginManagement>");
             let is_passed_on =
                 |block: &String| n == 0 || !block.contains("<inherited>false</inherited>");
@@ -348,6 +398,7 @@ fn own_name(pom: &str) -> Option<String> {
     let mut own = pom.to_string();
     for part in [
         "parent",
+        "profiles",
         "dependencyManagement",
         "dependencies",
         "build",
@@ -359,7 +410,7 @@ fn own_name(pom: &str) -> Option<String> {
 }
 
 /// A path that is written as seen from a directory. None when it leads out of the tree.
-fn up_from(dir: &str, path: &str) -> Option<String> {
+pub(crate) fn up_from(dir: &str, path: &str) -> Option<String> {
     let mut parts: Vec<&str> = dir.split('/').filter(|part| !part.is_empty()).collect();
     for part in path.split(['/', '\\']) {
         match part {

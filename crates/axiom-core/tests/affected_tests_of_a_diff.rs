@@ -1055,3 +1055,294 @@ fn the_packages_of_a_project_have_no_type_in_them() {
     let packages = Recording::packages(&index);
     assert_eq!(Vec::from_iter(packages), ["", "a/b", "c"]);
 }
+
+/// Three files of a module: its manifest, a test that has nothing to do with anything, and the
+/// directory that it is in as its package.
+fn module(files: &mut Vec<(String, String)>, dir: &str, manifest: &str, text: String) {
+    let name = dir.rsplit('/').next().unwrap_or(dir).replace('-', "");
+    files.push((format!("{dir}/{manifest}"), text));
+    files.push((
+        format!("{dir}/src/test/java/{name}/OwnTest.java"),
+        format!("package {name};\n\nclass OwnTest {{\n    @Test\n    void own() {{\n    }}\n}}\n"),
+    ));
+}
+
+/// A module called `test-kit` whose tests are listened to, by a class that uses another one.
+fn kit(files: &mut Vec<(String, String)>, manifest: &str, text: String) {
+    module(files, "test-kit", manifest, text);
+    let mut add = |name: &str, text: &str| files.push((format!("test-kit/{name}"), text.into()));
+    add(
+        "src/test/resources/META-INF/services/org.junit.platform.launcher.TestExecutionListener",
+        "kit.Recorder\n",
+    );
+    add(
+        "src/test/java/kit/Recorder.java",
+        "package kit;\n\npublic class Recorder implements TestExecutionListener {\n    public void executionFinished() { new Helper().write(); }\n}\n",
+    );
+    add(
+        "src/test/java/kit/Helper.java",
+        "package kit;\n\nclass Helper {\n    int write() { return 1; }\n}\n",
+    );
+}
+
+/// The packages of the tests that a change to what the listener uses can break.
+fn who_is_listened_to(files: &[(String, String)]) -> Vec<String> {
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let tree = Repository::of(&files);
+    tree.edit("test-kit/src/test/java/kit/Helper.java", "1", "2");
+    let tests = tree.tests().into_iter();
+    tests
+        .map(|test| test.replace(".OwnTest::own", ""))
+        .collect()
+}
+
+/// What is in the test resources of a module runs for its tests, and for those of the modules
+/// that take them in. It ran for every test of the tree (#173). Which modules those are their
+/// manifests say: 52 of async-test-lib name the directory of another one, and the directory
+/// that a file is in shows nothing of that. 502 of them depend on its main module, and with
+/// that they get its jar, in which no test resource is.
+#[test]
+fn a_service_for_tests_runs_where_a_pom_takes_it_in() {
+    let pom = |name: &str, more: &str| {
+        format!("<project>\n  <artifactId>{name}</artifactId>\n{more}\n</project>\n")
+    };
+    let resources = |at: &str| {
+        format!(
+            "<build><plugins><plugin><artifactId>build-helper-maven-plugin</artifactId><configuration><resources><resource>\n  <directory>{at}</directory>\n</resource></resources></configuration></plugin></plugins></build>"
+        )
+    };
+    let needs = |name: &str| {
+        format!(
+            "<dependencies><dependency><groupId>acme</groupId><artifactId>{name}</artifactId><type>test-jar</type></dependency></dependencies>"
+        )
+    };
+    let uses = |name: &str| needs(name).replace("<type>test-jar</type>", "");
+    let parent = |name: &str| {
+        format!(
+            "<parent><artifactId>{name}</artifactId><relativePath>../{name}/pom.xml</relativePath></parent>"
+        )
+    };
+    let named = resources("${project.basedir}/../test-kit/src/test/resources");
+    let modules = [
+        ("near", pom("near", &named)),
+        (
+            "by-profile",
+            pom(
+                "by-profile",
+                &format!("<profiles><profile><id>a</id>{named}</profile></profiles>"),
+            ),
+        ),
+        ("above", pom("above", &named)),
+        ("child", pom("child", &parent("above"))),
+        ("jar", pom("acme-jar", &needs("acme-support"))),
+        ("further", pom("further", &uses("acme-jar"))),
+        ("in-part", pom("in-part", &needs("acme-${kind}"))),
+        (
+            "not-known",
+            pom("not-known", &resources("${where}/src/test/resources")),
+        ),
+        // And who has nothing to do with it.
+        (
+            "user",
+            pom(
+                "user",
+                &format!("<name>acme-support</name>{}", uses("acme-support")),
+            ),
+        ),
+        ("further-user", pom("further-user", &uses("user"))),
+        // The one called `jar` has them, and this only has a directory of that name.
+        ("written-in", pom("written-in", &resources("src/main/jar"))),
+        (
+            "far",
+            pom(
+                "far",
+                &format!(
+                    "<!-- not {named} --><exclude>**/*$*</exclude>{}",
+                    needs("acme-other")
+                ),
+            ),
+        ),
+        (
+            "own",
+            pom("own", &resources("${project.basedir}/src/it/resources")),
+        ),
+        (
+            "plain",
+            pom(
+                "plain",
+                "<parent><artifactId>acme-all</artifactId></parent>",
+            ),
+        ),
+        ("test-kit/inner", pom("inner", "")),
+    ];
+    let mut files: Vec<(String, String)> = Vec::new();
+    kit(&mut files, "pom.xml", pom("acme-support", ""));
+    let all: String = modules
+        .iter()
+        .map(|(dir, _)| format!("<module>{dir}</module>"))
+        .collect();
+    let managed = needs("acme-support").replace("ies>", "yManagement>");
+    let root = pom(
+        "acme-all",
+        &format!("<modules><module>test-kit</module>{all}</modules>{managed}"),
+    );
+    files.push(("pom.xml".into(), root));
+    for (dir, text) in modules {
+        module(&mut files, dir, "pom.xml", text);
+    }
+    let some = [
+        "above",
+        "byprofile",
+        "child",
+        "further",
+        "inpart",
+        "jar",
+        "near",
+        "notknown",
+        "testkit",
+    ];
+    assert_eq!(who_is_listened_to(&files), some);
+
+    // A test that no manifest is above can be run in any way.
+    let mut more = files.clone();
+    more.push((
+        "loose/OwnTest.java".into(),
+        "package loose;\n\nclass OwnTest {\n    @Test\n    void own() {\n    }\n}\n".into(),
+    ));
+    let root = more.iter().position(|(name, _)| name == "pom.xml");
+    more.remove(root.expect("the one of all"));
+    assert_eq!(who_is_listened_to(&more).len(), some.len() + 1);
+
+    // What is not in the test resources is for whoever depends on the module.
+    let everybody = 16;
+    let mut more = files.clone();
+    for (name, _) in &mut more {
+        *name = name.replace("test/resources/META-INF", "main/resources/META-INF");
+    }
+    assert_eq!(who_is_listened_to(&more).len(), everybody);
+    // Nor what a module puts in its jar that takes its own ones for more than its tests.
+    let mut more = files.clone();
+    for (_, text) in &mut more {
+        let own = resources("src/test/resources");
+        *text = text.replace(
+            "<artifactId>acme-support</artifactId>\n\n",
+            &format!("<artifactId>acme-support</artifactId>{own}"),
+        );
+    }
+    let with_users = who_is_listened_to(&more);
+    assert_eq!(with_users.len(), some.len() + 2, "{with_users:?}");
+    // And how another tool puts its class path together is not known.
+    files.push((
+        "build.xml".into(),
+        "<project><path location=\"test-kit/src/test/resources\"/></project>\n".into(),
+    ));
+    assert_eq!(who_is_listened_to(&files).len(), everybody);
+}
+
+#[test]
+fn a_service_for_tests_runs_where_a_build_of_gradle_takes_it_in() {
+    let modules = [
+        (
+            "near",
+            "tasks.test { include(\"**/*Test.class\") }\nrepositories { maven(\"https://a.example/m\") }; dependencies { testImplementation(project(\":test-kit\").sourceSets.test.get().output) }\n",
+        ),
+        (
+            "accessor",
+            "dependencies { testRuntimeOnly(files(projects.testKit.dependencyProject.file(\"build/resources/test\"))) }\n",
+        ),
+        (
+            "further",
+            "dependencies { implementation(project(\":near\")) }\n",
+        ),
+        (
+            "around",
+            "subprojects { dependencies { \"testImplementation\"(project(\":test-kit\", configuration = \"tests\")) } }\n",
+        ),
+        ("around/below", "plugins { java }\n"),
+        (
+            "user",
+            "plugins { near }\ndependencies { testImplementation(project(\":test-kit\")) }\n",
+        ),
+        (
+            "far",
+            "// not project(\":test-kit\")\ndependencies { implementation(\"acme:other:1\") }\n",
+        ),
+    ];
+    let mut files: Vec<(String, String)> = Vec::new();
+    kit(&mut files, "build.gradle.kts", "plugins { java }\n".into());
+    files.push((
+        "build.gradle.kts".into(),
+        "allprojects { apply(plugin = \"java\") }\n".into(),
+    ));
+    let settings = "include(\":test-kit\", \":near\", \":accessor\", \":further\", \":around\", \":around:below\", \":user\", \":far\")\n";
+    files.push(("settings.gradle.kts".into(), settings.into()));
+    for (dir, text) in modules {
+        module(&mut files, dir, "build.gradle.kts", text.into());
+    }
+    let some = ["accessor", "around", "below", "further", "near", "testkit"];
+    assert_eq!(who_is_listened_to(&files), some);
+
+    // What a module puts in its jar is for all who depend on it.
+    let mut more = files.clone();
+    for (name, text) in &mut more {
+        if name == "test-kit/build.gradle.kts" {
+            text.push_str("tasks.jar { from(sourceSets.test.get().output) }\n");
+        }
+    }
+    let with_user = who_is_listened_to(&more);
+    assert_eq!(with_user.len(), some.len() + 1, "{with_user:?}");
+
+    // A plugin of the build says it for whoever applies it, and that is not looked at.
+    let by_plugin =
+        "class Kit { fun on(p: Project) = p.project(\":test-kit\").sourceSets.test.output }\n";
+    let by_script =
+        "dependencies { testImplementation project(path: ':test-kit', configuration: 'tests') }\n";
+    let through_all = "val all = rootProject.subprojects.map { it.sourceSets.test.output }\n";
+    let logic = "includeBuild(\"logic\")";
+    let cases = [
+        ("", "buildSrc/src/main/kotlin/Kit.kt", by_plugin, true),
+        ("", "buildSrc/src/main/kotlin/Kit.kt", through_all, true),
+        ("", "buildSrc/src/main/kotlin/Kit.kt", "class Kit\n", false),
+        // That is for the build which has it.
+        (
+            "",
+            "far/buildSrc/src/main/kotlin/Kit.kt",
+            "class Kit\n",
+            false,
+        ),
+        ("", "docs/buildSrc/src/main/kotlin/Kit.kt", by_plugin, false),
+        ("", "gradle/kit.gradle", by_script, true),
+        ("", "gradle/kit.gradle", "ext { junit = '6' }\n", false),
+        (
+            "",
+            "gradle/kit.gradle",
+            "dependencies { testImplementation project(':test-kit') }\n",
+            false,
+        ),
+        (logic, "logic/src/main/kotlin/Kit.kt", by_plugin, true),
+        (logic, "logic/src/main/kotlin/Kit.kt", "class Kit\n", false),
+        // A build that is not in the tree can do anything, and so can one named by a value.
+        ("includeBuild(\"../logic\")", "a.txt", "", true),
+        ("includeBuild(logic)", "a.txt", "", true),
+        // A project whose directory has another name than it has.
+        (
+            "project(\":kit\").projectDir = file(\"test-kit\")",
+            "a.txt",
+            "",
+            true,
+        ),
+    ];
+    for (setting, name, text, is_for_all) in cases {
+        let mut more = files.clone();
+        more.push((name.into(), text.into()));
+        for (_, text) in &mut more {
+            *text = text.replace("\":far\")", &format!("\":far\")\n{setting}"));
+        }
+        let expected = some.len() + 2 * usize::from(is_for_all);
+        assert_eq!(
+            who_is_listened_to(&more).len(),
+            expected,
+            "{setting} {name} {text}"
+        );
+    }
+}

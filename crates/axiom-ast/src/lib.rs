@@ -486,7 +486,7 @@ pub struct AstIndex {
     /// What runs without a call, once somebody asked. Until the next scan.
     loads: RwLock<Option<Arc<loads::Loads>>>,
     /// Services with the types that provide them, which no source says.
-    services: RwLock<Vec<(String, String)>>,
+    services: RwLock<Vec<loads::Service>>,
 }
 
 impl Default for AstIndex {

@@ -1,6 +1,6 @@
 //! How the runners of each language are told which tests to run.
 
-mod jvm;
+pub(crate) mod jvm;
 
 use axiom_ast::AstIndex;
 use std::cell::RefCell;
@@ -137,22 +137,24 @@ fn language_of(file: &str) -> &str {
 }
 
 /// What says how a directory is built, each file read once.
-struct Manifests<'a> {
+pub(crate) struct Manifests<'a> {
     index: &'a AstIndex,
     root: &'a Path,
     read: RefCell<HashMap<String, Option<Rc<str>>>>,
+    poms: RefCell<HashMap<String, Option<Rc<jvm::Pom>>>>,
 }
 
 impl<'a> Manifests<'a> {
-    fn of(index: &'a AstIndex, root: &'a Path) -> Self {
+    pub(crate) fn of(index: &'a AstIndex, root: &'a Path) -> Self {
         Self {
             index,
             root,
             read: RefCell::default(),
+            poms: RefCell::default(),
         }
     }
 
-    fn text(&self, dir: &str, name: &str) -> Option<Rc<str>> {
+    pub(crate) fn text(&self, dir: &str, name: &str) -> Option<Rc<str>> {
         let path = match dir {
             "" => name.to_string(),
             dir => format!("{dir}/{name}"),

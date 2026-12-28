@@ -90,6 +90,7 @@ impl AstIndex {
         let file_of = self.symbol_to_file.read().unwrap();
         // What was found out already about code that nobody calls.
         let (mut run, mut asked) = (Met::default(), HashSet::<Below>::new());
+        let mut served: HashSet<*const Vec<String>> = HashSet::new();
         let mut tests = BTreeSet::new();
         let is_test = |key: &str| nodes.get(key).is_some_and(|node| node.kind == "test");
         let mut met: HashSet<Arc<str>> = HashSet::new();
@@ -145,10 +146,16 @@ impl AstIndex {
                 waiting.extend(whole.flatten().map(|key| Arc::from(key.as_str())));
                 waiting.extend(found.symbols.into_iter().map(Arc::from));
                 for service in found.services {
-                    match nodes.contains_key(&service) {
-                        true => waiting.push(service.into()),
-                        // Who asks for one from elsewhere is not known.
-                        false => found.below.push((String::new(), Language::Jvm)),
+                    match service.only_in {
+                        _ if nodes.contains_key(&service.name) => {
+                            waiting.push(service.name.into());
+                        }
+                        // Who asks for one from elsewhere is not known, only who can find it.
+                        Some(files) if served.insert(Arc::as_ptr(&files)) => {
+                            found.files.extend(files.iter().cloned());
+                        }
+                        Some(_) => {}
+                        None => found.below.push((String::new(), Language::Jvm)),
                     }
                 }
                 let of_files = found.files.iter().filter_map(|file| files.get(file));

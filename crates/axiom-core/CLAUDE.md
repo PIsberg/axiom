@@ -106,7 +106,15 @@ comes up, the default is a reason, never silence.
 - **"No test" is an answer only where that is certain.** A changed symbol from which nothing leads to a test is a
   reason to run everything, unless `untested` says that nothing out of sight can run it, or the recording was asked
   about it. A view of Django and a program that a test starts used to come back with no tests and no reason.
-  `provided` reads `META-INF/services` for the index, since a scan reads only source.
+  `Services` reads `META-INF/services` for the index, since a scan reads only source.
+- **A service file in test resources counts for the tests that can have it** (`services.rs`, #173), and it ran for every
+  test of the tree. Those are the tests of its module and of each module whose build takes its test resources in, which
+  the directory does not show: 52 `pom.xml` of async-test-lib name the one of another module. A mention is *firm* where
+  it can only mean the tests: a path that leads out of a module, a `test-jar` or a classifier, the output of a source set.
+  A plain dependency is *loose*. It brings the jar, and no test resource is in that, so it counts only behind a module that
+  puts them into its own. 502 manifests there have the main module as a dependency, and with that as a reason the rule
+  gained nothing. What cannot be told counts: a property nobody gives a value, a manifest that cannot be read, a build
+  that is included from outside the tree, a build tool that is not Maven or Gradle.
 - **What is gone is followed where it was.** `AstIndex::as_it_was` scans the tree with the old texts of the
   changed files in place of the new ones. It was a checkout in a temporary directory, which took 43 of
   the 52 s that a commit of 34 files needed on a tree of 3,300; now that commit takes 21 s.

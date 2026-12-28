@@ -9,11 +9,13 @@
 use crate::commands;
 use crate::git::{blobs, git};
 use crate::recording::{Body, Recording};
+use crate::services::Services;
 use axiom_ast::{AstIndex, FileChange};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The change between a commit and the files as they are, and what it can reach.
 #[derive(Debug, Default)]
@@ -46,6 +48,7 @@ pub struct Affected {
     unled: Vec<String>,
     /// What changed only in its body, which was asked of a recording.
     asked: BTreeSet<String>,
+    services: Arc<Services>,
 }
 
 /// What became of a recording.
@@ -76,32 +79,6 @@ const NAMED: usize = 100;
 /// How many commands an answer has. A repository can have a build in each of its examples.
 const COMMANDS: usize = 40;
 
-/// Tells the index which types a `ServiceLoader` finds. No source has that.
-fn provided(root: &Path, index: &AstIndex) -> Result<(), String> {
-    let listed = git(
-        root,
-        &[
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--",
-            ":(glob)**/META-INF/services/*",
-        ],
-    )?;
-    for path in listed.split('\0').filter(|path| !path.is_empty()) {
-        let service = path.rsplit('/').next().unwrap_or(path);
-        let text = index.manifest(path).unwrap_or_default();
-        let types = text.lines().filter_map(|line| line.split('#').next());
-        index.provides(
-            service,
-            types.map(str::trim).filter(|name| !name.is_empty()),
-        );
-    }
-    Ok(())
-}
-
 impl Affected {
     /// The tests that the change since `rev` can make fail, committed or not. What was
     /// committed there after this branch left it is no part of the change.
@@ -119,13 +96,14 @@ impl Affected {
         let mut found = Self {
             since: base.clone(),
             root: root.clone(),
+            services: Arc::new(Services::of(&root)?),
             ..Self::default()
         };
         let changed = changed_files(&root, &base)?;
         found.files = changed.iter().map(|file| file.path.clone()).collect();
         let now = AstIndex::new();
         let summary = now.scan_directory(&root).map_err(|e| e.to_string())?;
-        provided(&root, &now)?;
+        found.services.provide(&root, &now);
         found.total = now.total_tests_count();
         if changed.is_empty() {
             return Ok(found);
@@ -183,6 +161,7 @@ impl Affected {
             .map_err(|_| format!("the commit {} that was recorded is not here", ran.at))?;
         let mut possible = Self {
             root: self.root.clone(),
+            services: self.services.clone(),
             ..Self::default()
         };
         let changed = changed_files(&self.root, &ran.at)?;
@@ -322,7 +301,7 @@ impl Affected {
         let old = needs_old.then(|| AstIndex::as_it_was(&self.root, &before));
         let old = old.transpose().map_err(|e| e.to_string())?;
         if let Some(old) = &old {
-            provided(&self.root, old)?;
+            self.services.provide(&self.root, old);
         }
         if let Some(old) = &old {
             let differs = now.differs_from(old).into_iter();
