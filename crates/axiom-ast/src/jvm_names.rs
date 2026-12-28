@@ -70,7 +70,7 @@ const MOST_OF_A_FILE: usize = 1_000_000;
 /// How many types above one are looked through for a type that is declared in them. Past
 /// that it can be the one of that name in any type.
 const MOST_ABOVE: usize = 200;
-/// How many `import a.*` are tried for where a type from outside is from.
+/// How many imports are tried for where a type from outside is from.
 const MOST_STARS: usize = 100;
 
 /// What a file says that takes the others to be understood.
@@ -512,7 +512,8 @@ impl<'t, 'a> Scope<'t, 'a> {
             return sorted(vec![name.to_string(), last.to_string()]);
         }
         if let Some(paths) = self.imported.get(head) {
-            let paths = paths.iter().map(|path| format!("{path}{rest}"));
+            let paths = paths.iter().take(MOST_STARS);
+            let paths = paths.map(|path| format!("{path}{rest}"));
             return paths.collect();
         }
         if !rest.is_empty() {
@@ -528,10 +529,16 @@ impl<'t, 'a> Scope<'t, 'a> {
     /// What a type extends or is given: keys, or what it is called outside.
     fn named_by(&self, around: &str, name: &str) -> Vec<String> {
         let found = self.within(around, name, true);
-        if found.is_empty() {
-            return self.outside(name);
+        if !found.is_empty() {
+            return found.into_iter().map(str::to_string).collect();
         }
-        found.into_iter().map(str::to_string).collect()
+        // The path of a package can be long, so what these take is counted.
+        let outside = self.outside(name);
+        let room = outside.iter().map(|path| 1 + path.len() / 16).sum();
+        match self.may_mean(room) {
+            true => outside,
+            false => vec![name.to_string()],
+        }
     }
 }
 
