@@ -750,3 +750,76 @@ fn the_closure_of_a_test_is_the_same_whichever_way_it_is_asked_for() {
         assert_eq!(alone.as_ref(), Some(closure), "{test}");
     }
 }
+
+/// A Java type is one symbol with all that is in it, and its methods are symbols beside it. A
+/// test mentions the type, so its key moves with every method, and the audit looked for the
+/// method alone: it reported each test that calls one as skipped by mistake (#164).
+#[test]
+fn a_key_moves_with_the_method_of_a_type_that_the_test_names() {
+    let cases = [
+        (
+            "Gate.java",
+            "package p;\n\npublic class Gate {\n    public static boolean isOpen(int n) {\n        return n > 0;\n    }\n\n    public static class Key {\n        public static int turn() {\n            return 7;\n        }\n    }\n}\n",
+            "GateTest.java",
+            "package p;\n\nclass GateTest {\n    @Test void opens() { assertTrue(Gate.isOpen(1)); }\n    @Test void turns() { assertEquals(7, Gate.Key.turn()); }\n    @Test void other() {}\n    @Nested class Inner { @Test void nested() { assertTrue(Gate.isOpen(3)); } }\n}\n",
+        ),
+        (
+            "Gate.kt",
+            "package p\n\nobject Gate {\n    fun isOpen(n: Int): Boolean {\n        return n > 0\n    }\n\n    object Key {\n        fun turn(): Int {\n            return 7\n        }\n    }\n}\n\nfun beside(): Int {\n    return 5\n}\n",
+            "GateTest.kt",
+            "package p\n\nclass GateTest {\n    @Test fun opens() { assertTrue(Gate.isOpen(1)) }\n    @Test fun turns() { assertEquals(7, Gate.Key.turn()) }\n    @Test fun other() { beside() }\n    @Nested inner class Inner { @Test fun nested() { assertTrue(Gate.isOpen(3)) } }\n}\n\nclass OnlyTest {\n    @Test fun only() { assertTrue(Gate.isOpen(2)) }\n}\n",
+        ),
+    ];
+    let edits = [
+        ("p.Gate::isOpen", "n > 0", "n > 100"),
+        ("p.Gate.Key::turn", "7", "8"),
+        // Of the file and not of the type: its key only looks as if it were in there.
+        ("p.Gate::beside", "return 5", "return 6"),
+    ];
+    for (name, source, test_name, tests) in cases {
+        let dir = TempDir::new("jvm-members");
+        dir.write(name, source);
+        dir.write(test_name, tests);
+        let index = scan(&dir);
+        let closures = index.test_closures();
+        let tests = tests.matches("@Test").count();
+        assert_eq!(closures.len(), tests, "{name}: {closures:?}");
+        let audit = index.audit_cache(&EnvironmentKey::uncovered(), 1, 10);
+        assert!(audit.agreements > 0, "{name}: {audit:?}");
+        // Who names the type is selected for a function beside it as well, by the name that
+        // the two have in common. The key is right there and the selector takes one too many.
+        let skipped = audit.wrongly_skipped_examples.iter();
+        let of_a_type: Vec<_> = skipped.filter(|(of, _)| of != "p.Gate::beside").collect();
+        assert!(of_a_type.is_empty(), "{name}: {audit:?}");
+        assert!(audit.would_wrongly_skip < 2, "{name}: {audit:?}");
+
+        // What the audit says of a key is what the key does.
+        let environment = EnvironmentKey::of(dir.path(), &["javac 21".to_string()]);
+        let keys = |index: &AstIndex| -> Vec<Option<String>> {
+            let tests = closures.keys();
+            tests
+                .map(|test| index.closure_hash(test, &environment))
+                .collect()
+        };
+        let before = keys(&index);
+        assert!(before.iter().all(Option::is_some), "{name}: {before:?}");
+        for (symbol, from, to) in edits {
+            if index.get_symbol(symbol).is_none() {
+                assert_eq!((name, symbol), ("Gate.java", "p.Gate::beside"));
+                continue;
+            }
+            assert_eq!(source.matches(from).count(), 1, "{name}: {from}");
+            dir.write(name, &source.replace(from, to));
+            let after = keys(&scan(&dir));
+            for ((test, closure), (before, after)) in closures.iter().zip(before.iter().zip(&after))
+            {
+                assert_eq!(
+                    index.key_moves(closure, symbol),
+                    before != after,
+                    "{name}: {test} and {symbol}"
+                );
+            }
+            dir.write(name, source);
+        }
+    }
+}
