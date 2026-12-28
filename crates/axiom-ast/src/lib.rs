@@ -31,6 +31,7 @@ mod extents;
 mod go;
 mod jvm;
 mod jvm_names;
+mod jvm_strings;
 mod jvm_uses;
 mod loads;
 mod locals;

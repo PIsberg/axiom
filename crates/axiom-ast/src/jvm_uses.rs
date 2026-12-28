@@ -11,7 +11,8 @@ use crate::jvm_names::{
     Above, BROUGHT, Brings, CARRIED, IMPORT, INHERITED, Language, MEMBER, STRING, Types, WHOLE,
     is_carried, with_above,
 };
-use crate::tokens::{Kind, Text};
+use crate::jvm_strings::named_in_strings;
+use crate::tokens::Text;
 use axiom_proto::AstNode;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -73,6 +74,7 @@ pub(crate) struct Given {
 #[derive(Clone, Copy)]
 pub(crate) struct Reading {
     pub(crate) language: Language,
+    pub(crate) in_test_file: bool,
     /// Whether something in a method extends a type, by a class without a name or one that
     /// is declared there.
     pub(crate) extends_inside: bool,
@@ -136,7 +138,7 @@ struct Chain {
 const MOST_OF_A_NAME: usize = 100;
 
 /// How many names one in a file can have in front of it.
-const MOST_PARTS: usize = 16;
+pub(crate) const MOST_PARTS: usize = 16;
 
 /// Some of the numbers up to a limit. Emptying it costs nothing, and there is one
 /// for every method of a file.
@@ -190,7 +192,7 @@ const MOST_NAMES: usize = 3_000_000;
 /// How long a name is, about, where one can be much longer.
 const A_NAME: usize = 16;
 
-fn is_upper(name: &str) -> bool {
+pub(crate) fn is_upper(name: &str) -> bool {
     name.starts_with(char::is_uppercase)
 }
 
@@ -199,47 +201,8 @@ pub(crate) fn head_of(name: &str) -> (&str, &str) {
     name.split_at(name.find('.').unwrap_or(name.len()))
 }
 
-fn in_name(c: char) -> bool {
+pub(crate) fn in_name(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
-}
-
-/// The types that the strings of a file name, with where each string is: `a.Gate`, and
-/// `a/Gate` or `La/Gate;` as bytecode has it, wherever that is in a string. A type without
-/// its package is one where it is put together with something, as in `ROOT + "Gate"`. Any
-/// other word in a string is a word.
-fn named_in_strings(text: &Text) -> Vec<(usize, String)> {
-    let mut found = Vec::new();
-    for (i, token) in text.tokens.iter().enumerate() {
-        if token.kind != Kind::Literal {
-            continue;
-        }
-        let raw = &text.raw[token.start..token.end];
-        let in_path = |c: &char| in_name(*c) || matches!(c, '.' | '/' | '$');
-        for path in raw.split(|c| !in_path(c)).filter(|path| !path.is_empty()) {
-            let is_all = path.len() + 2 == raw.len() && !path.ends_with(&['.']);
-            let path: String = path.iter().collect();
-            let is_descriptor = path.contains('/');
-            let path = path.replace(['/', '$'], ".");
-            let path = path.trim_matches('.');
-            let parts = path.split('.').count();
-            if parts > MOST_PARTS || path.len() > AstIndex::LONGEST_NAME {
-                continue;
-            }
-            if parts == 1 {
-                let is_added = i > 0 && text.tokens[i - 1].kind == Kind::Mark('+');
-                if is_all && is_added && is_upper(path) {
-                    found.push((token.start, format!("{STRING}{path}")));
-                }
-            } else if path.split('.').skip(1).any(is_upper) {
-                found.push((token.start, format!("{STRING}{path}")));
-                // Of `(ILa/Gate;)V` this has `ILa/Gate`.
-                if is_descriptor && let Some(start) = path.find('L') {
-                    found.push((token.start, format!("{STRING}{}", &path[start + 1..])));
-                }
-            }
-        }
-    }
-    found
 }
 
 /// The methods that say whether something carries an annotation, or give it: those of the JDK,
@@ -585,7 +548,7 @@ impl<'a> Uses<'a> {
             }
             chain = Some(now);
         }
-        for (at, name) in named_in_strings(text) {
+        for (at, name) in named_in_strings(text, imports, reading) {
             add(at, name, None);
         }
         found.sort_by_key(|(at, _)| *at);

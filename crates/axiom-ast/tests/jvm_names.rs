@@ -296,6 +296,211 @@ fn a_string_can_name_a_type() {
     }
 }
 
+/// What a compiler drops and what only a person reads loads nothing. `@AIKeepInSync(mirrors)` in
+/// async-test-lib named types to tests that do not run them (#168).
+#[test]
+fn a_string_that_an_annotation_has_for_people_names_no_type() {
+    let named = "import se.deversity.vibetags.annotations.AIKeepInSync;\nimport org.junit.jupiter.api.DisplayName;\n";
+    let star = "import se.deversity.vibetags.annotations.*;\n";
+    let kept = "@AIKeepInSync(mirrors = {\"x\", \"a.Gate\"}) @Test void it() {}";
+    let cases = [
+        ("not there at run time", named, kept, false),
+        (
+            "the same by its path",
+            "",
+            "@Test @se.deversity.vibetags.annotations.AIContext(focus = \"a.Gate\") void it() {}",
+            false,
+        ),
+        (
+            "for people",
+            named,
+            "@DisplayName(\"a.Gate opens\") @Test void it() {}",
+            false,
+        ),
+        (
+            "one of another package",
+            "import x.AIKeepInSync;\n",
+            kept,
+            true,
+        ),
+        ("one that can be of any", star, kept, true),
+        (
+            "one that JUnit reads",
+            named,
+            "@DisplayName(\"it\") @MethodSource(\"a.Gate#count\") @Test void it() {}",
+            true,
+        ),
+    ];
+    for (how, imports, body, is_named) in cases {
+        let found = meant(&GATES, imports, body, &["a.Gate"]);
+        assert_eq!(!found.is_empty(), is_named, "{how}");
+    }
+}
+
+/// Whether a test that calls `b.Site.own` leads to `a.Gate`, when that class is this.
+fn is_named_by(path: &str, site: &str) -> bool {
+    let (test, source) = test_file("SiteTest", "", "@Test void it() { b.Site.own(\"x\"); }");
+    let mut files = GATES.to_vec();
+    files.extend([(path, site), (&test, &source)]);
+    let index = indexed(&files);
+    let led = selected(&index, "b.Site::own", 1);
+    assert_eq!(led, ["c.SiteTest::it"], "{site}");
+    !selected(&index, "a.Gate", 8).is_empty()
+}
+
+/// Nothing is loaded by a string that a name is only compared with. `SiteCapture` of
+/// async-test-lib looks through a list of its own classes in each frame of a stack, and 1,447
+/// tests led to them by it (#168).
+#[test]
+fn a_string_that_is_only_compared_names_no_type() {
+    let is_named = |field: &str, body: &str| {
+        let site = format!(
+            "package b;\n\npublic class Site {{\n{field}\n    public static boolean own(String name) {{\n{body}\n    }}\n}}\n"
+        );
+        is_named_by("src/main/java/b/Site.java", &site)
+    };
+    let one = "    private static final String ONE = \"a.Gate\";";
+    let set = "    private static final Set<String> ALL = Set.of(\"a.Gate\", \"x\");";
+    let list = "    private static final String[] ALL = {\n        \"a.Gate\",\n        \"b.Yard.Fence\",\n    };";
+    let none = [
+        ("", "return name.equals(\"a.Gate\");"),
+        ("", "return \"a.Gate\".equals(name);"),
+        ("", "return name.startsWith(\"a/Gate\", 2);"),
+        (
+            one,
+            "return name.startsWith(ONE) && name.length() == Site.ONE.length();",
+        ),
+        (set, "return ALL.contains(name);"),
+        (
+            list,
+            "for (String own : ALL) { if (name.startsWith(own) && (name.length() == own.length() || name.charAt(own.length()) == '$')) return true; } return false;",
+        ),
+        (
+            list,
+            "for (final String own : ALL) if (own.equals(name)) return true; return false;",
+        ),
+    ];
+    for (field, body) in none {
+        assert!(!is_named(field, body), "{field} {body}");
+    }
+
+    let is_one = "return name.equals(ONE);";
+    let open = one.replace("private ", "");
+    let marked = one.replace("private", "@Value private");
+    let not_final = one.replace("final ", "");
+    let longer = one.replace(";", " + \".Key\";");
+    let some = [
+        ("", "return is(name, \"a.Gate\");"),
+        ("", "return name.equals(\"a.Gate\" + name);"),
+        ("", "return name.replace(\"a.Gate\", \"x\").isEmpty();"),
+        // What was compared with it is loaded, or can be.
+        (
+            "",
+            "if (name.equals(\"a.Gate\")) Class.forName(name); return true;",
+        ),
+        (
+            list,
+            "for (String own : ALL) if (own.equals(name)) mine.loadClass(name); return true;",
+        ),
+        (one, "if (name.equals(ONE)) hand(ONE); return true;"),
+        // Others can use it, or give it another value.
+        (&open, is_one),
+        (&marked, is_one),
+        (&not_final, is_one),
+        (&longer, is_one),
+        (list, "for (String own : ALL) { hand(own); } return true;"),
+        (
+            list,
+            "for (String own : ALL) if (own.equals(name)) hand(own); return true;",
+        ),
+        (
+            list,
+            "for (String own : ALL) { is(own.equals(name)); } return hand(ALL[0]);",
+        ),
+        (list, "return hand(ALL);"),
+        (set, "ALL.forEach(Site::hand); return true;"),
+    ];
+    for (field, body) in some {
+        assert!(is_named(field, body), "{field} {body}");
+    }
+    // Where a test compares with it, the type is likely what has just run.
+    let body = "@Test void it() { assertTrue(name.equals(\"a.Gate\")); }";
+    assert_eq!(meant(&GATES, "", body, &["a.Gate"]), ["a.Gate"]);
+}
+
+#[test]
+fn a_kotlin_string_that_is_only_compared_names_no_type() {
+    let is_named = |field: &str, body: &str| {
+        let site = format!(
+            "package b\n\nobject Site {{\n    val first = listOf(1)\n{field}\n    fun own(name: String): Boolean {{\n{body}\n    }}\n}}\n"
+        );
+        is_named_by("src/main/kotlin/b/Site.kt", &site)
+    };
+    let one = "    private const val ONE = \"a.Gate\"";
+    let list = "    private val ALL = listOf(\"a.Gate\", \"x\")";
+    let none = [
+        ("", "return name == \"a.Gate\""),
+        ("", "return \"a.Gate\" != name"),
+        (one, "return name == ONE || name.startsWith(ONE)"),
+        (list, "return ALL.contains(name)"),
+        (
+            list,
+            "for (own in ALL) { if (name.startsWith(own)) return true }\nreturn false",
+        ),
+    ];
+    for (field, body) in none {
+        assert!(!is_named(field, body), "{field} {body}");
+    }
+    let marked = one.replace("private", "@Value(\"x\")\n    private");
+    let longer = format!("{list}\n        .map {{ hand(it) }}");
+    let some = [
+        ("", "return hand(\"a.Gate\")"),
+        ("", "val name = \"a.Gate\"\nreturn hand(name)"),
+        ("", "return name == \"a.Gate\" + name"),
+        (one, "return name == ONE && hand(\"$ONE\")"),
+        (one, "return name == ONE && hand(\"x ${ONE}\")"),
+        (
+            list,
+            "for (own in ALL) { if (name == own) hand(\"$own\") }\nreturn false",
+        ),
+        (list, "return hand(ALL)"),
+        (&marked, "return name == ONE"),
+        (&longer, "return ALL.contains(name)"),
+    ];
+    for (field, body) in some {
+        assert!(is_named(field, body), "{field} {body}");
+    }
+}
+
+/// Many constants, and many loops over one, take no longer than the file is.
+#[test]
+fn many_loops_over_a_list_of_strings_do_not_multiply() {
+    let loops = "for (String own : ALL) { is(own.equals(name)); ".repeat(20_000);
+    let deep = format!("{loops}{}", "}".repeat(20_000));
+    let fields: String = (0..20_000)
+        .map(|i| format!("private static final String F{i} = \"a.Gate\";\nboolean m{i}() {{ return name.equals(F{i}); }}\n"))
+        .collect();
+    let site = format!(
+        "package b;\n\nclass Site {{\nprivate static final String[] ALL = {{ \"a.Gate\" }};\n{fields}void it() {{ {deep} }}\n}}\n"
+    );
+    let started = std::time::Instant::now();
+    indexed(&[("src/main/java/b/Site.java", &site)]);
+    let took = started.elapsed();
+    assert!(took.as_secs() < 60, "{took:?}");
+
+    // As many classes that each have a constant of the same name.
+    let classes: String = (0..200_000)
+        .map(|i| format!("class C{i} {{ private static final String F = \"a.Gate\"; }}\n"))
+        .collect();
+    let started = std::time::Instant::now();
+    indexed(&[(
+        "src/main/java/b/Sites.java",
+        &format!("package b;\n\n{classes}"),
+    )]);
+    let took = started.elapsed();
+    assert!(took.as_secs() < 60, "{took:?}");
+}
+
 /// Nothing is called on a type that only a string names, so what its methods give is not what
 /// the calls beside it give.
 #[test]

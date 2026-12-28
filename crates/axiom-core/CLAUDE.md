@@ -145,8 +145,8 @@ comes up, the default is a reason, never silence.
 
 ### A recording may leave a test out for a changed body and for nothing else
 
-`recording.rs` reads what `axiom record` kept. On async-test-lib the median symbol of the main module leads to every
-test by the graph alone (2026-12-28), as a listener that a service file starts for each of them does. Each rule here is one way in which a test was, or would
+`recording.rs` reads what `axiom record` kept. On async-test-lib the median symbol of the main module leads to 79% of
+the tests by the graph alone (2026-12-28), and it was all of them. Each rule here is one way in which a test was, or would
 have been, left out that should run:
 
 - **Two answers are intersected, and each is about its own past.** The graph speaks of the diff that was asked

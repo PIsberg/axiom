@@ -1345,6 +1345,7 @@ impl AstIndex {
         };
         let reading = Reading {
             language,
+            in_test_file: Self::is_test_path_or_file(file_path),
             extends_inside: !said.local.is_empty(),
         };
         let mut uses = Uses::of(&text, &units, &imports, reading);

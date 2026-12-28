@@ -498,9 +498,18 @@ edges that no compiler sees (#160). `src/jvm_names.rs` says what a name can mean
 
 **A string can name a type**: `Class.forName("a.Gate")`, `@MethodSource("a.Gate#cases")`, `ROOT + "Gate"` in what writes
 bytecode. The old graph had none of these, and it did not show: chance had linked the same code by some last name.
-Without strings 253 pairs of a method and a test class that ran it were missed in async-test-lib, in 142 classes. It
-costs much, because a string that is only compared looks the same as one that is loaded. Nothing is called on a type
-that only a string names, so `given_by` leaves it out.
+Without strings 253 pairs of a method and a test class that ran it were missed in async-test-lib, in 142 classes.
+Nothing is called on a type that only a string names, so `given_by` leaves it out. `src/jvm_strings.rs` takes out the
+strings by which nothing is loaded, and only where the file itself shows that (#168):
+
+- **What an annotation tells people or the compiler.** All 44 annotations of VibeTags have the retention SOURCE, looked up
+  in the jars from 1.0.0-RC3 to 1.5.0, and nothing loads what `SuppressFBWarnings`, `Disabled` and `DisplayName` say.
+  The import has to say that it is that one. `@AIKeepInSync(mirrors = ...)` had led to the tests of another class.
+- **What a name is only compared with**: `name.startsWith("a.Gate")`, a private constant of which every use is one, and a
+  private list that a loop compares one by one. `SiteCapture` of async-test-lib looks for a list of its own classes in each
+  frame of a stack, and 1,447 tests led to them by that. This is not done in a test, which compares with what has just run,
+  nor in Scala, nor in a file with a word like `forName` or `load` in it (`LOADS`), since a name can be loaded once it
+  was compared.
 
 Judged against class files (2026-12-28), as "the graph had this edge and has it no more": 3 of 30,674 on
 async-test-lib, 11 on guava, 5 on jackson-databind, 0 on caffeine. Each was there by chance, as another type of that name was
@@ -585,11 +594,20 @@ On async-test-lib a change selects 43.4% of the tests on average over all symbol
 in its class files 32.7%, class by class. The mean hides two kinds of symbol. Of the main module 415 of 7,458 were asked
 at `4d90f66b8` (2026-12-27, without what runs on load): the median and the 25th percentile are both 98.5%. For a test
 the median is 0.17%. Part of the first was not real, see the names of types above. With
-the names read by their imports the main module's median is 93.9% (2026-12-28), and 79.1% if no string may name a type.
-That would lose 253 pairs of a method and a test class that ran it, so the strings stay. With what runs on load both are 100%:
-a listener that a service file starts for each test mentions `AsyncTest.class`, and that annotation leads to the
-detectors. Over every 25th symbol of the whole tree, with what runs on load, the mean went from 45.3% to 24.4%: for a
-test from 20.7% to 2.7%, for a helper in a test file from 29.2% to 2.1%, for all others from 81.7% to 65.6%.
+the names read by their imports the main module's median was 93.9% (2026-12-28), and 100% with what runs on load: a
+listener that a service file starts for each test mentions `AsyncTest.class`, and that annotation led to the detectors.
+It is 79.4% since what an annotation carries (#169), who can find a service (#173) and which strings load nothing (#168)
+are read. The first two alone moved it by nothing, since each of the three ways led to the same code. If no string may name a
+type it is 79.1%, so strings have no more to give, and a recording is what gets below that. Over every 25th symbol of the
+whole tree, with what runs on load, the mean went from 45.3% to 24.4% and then to 17.4%: for a test from 20.7% to 2.7% to
+0.7%, for a helper in a test file from 29.2% to 2.1% to 0.8%, for all others from 81.7% to 65.6% to 48.5%. The 195 tests
+that always run come on top.
+
+Of the 401,300 pairs of a method and a test class that ran it there, `axiom affected` misses 10, the same before and after,
+and none of them is one: `SarifRealReportTest` starts `RaceFixture` with JUnit's test kit, the recording goes by JVM and
+charges the fixture with what the test calls, and the test is selected. The graph alone misses 6,204 more, where it was
+314 at most. Those are `ArchitectureTest` and other tests that read the class files or the sources. Chance had connected
+them, and they always run, so count them in when the next change is judged.
 
 ### Three ways the pass has silently dropped an edge
 
