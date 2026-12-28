@@ -415,6 +415,28 @@ fn a_test_that_reads_the_tree_is_always_run() {
             "src/test/java/p/TreeTest.java",
             &test("TreeTest", "read(System.getProperty(\"user.dir\"));"),
         ),
+        // An empty path is the directory that the tests are started in.
+        (
+            "src/test/java/p/PathTest.java",
+            &test("PathTest", "read(Path.of(\"\").toAbsolutePath());"),
+        ),
+        (
+            "src/test/kotlin/p/FileTest.kt",
+            "package p\n\nclass FileTest {\n    @Test\n    fun runs() {\n        read(File(\".\"))\n    }\n}\n",
+        ),
+        // These two only look like it: a path of a request, and a directory that a filter of
+        // names is told.
+        (
+            "src/test/java/p/RequestTest.java",
+            &test("RequestTest", "request.setContextPath(\"\");"),
+        ),
+        (
+            "src/test/java/p/NameTest.java",
+            &test(
+                "NameTest",
+                "filter.accept(new java.io.File(\".\"), \"a.txt\");",
+            ),
+        ),
         // ArchUnit reads the class files of a package.
         (
             "src/test/java/p/LayersTest.java",
@@ -425,12 +447,12 @@ fn a_test_that_reads_the_tree_is_always_run() {
         ),
     ]);
     door.edit("src/main/java/p/Door.java", "return 1", "return 2");
-    let reached = ["p.DoorTest::runs", "p.LayersTest::runs", "p.TreeTest::runs"];
-    assert_eq!(door.tests(), reached);
+    let reached = ["DoorTest", "FileTest", "LayersTest", "PathTest", "TreeTest"];
+    assert_eq!(door.tests(), reached.map(|name| format!("p.{name}::runs")));
     door.reset();
     // A change to that itself is one for each of them.
     door.edit("src/test/java/p/Where.java", "root(", "top(");
-    assert_eq!(door.tests().len(), 4);
+    assert_eq!(door.tests().len(), 8);
 }
 
 /// In Rust an import can change what a call means in a file that nobody touched.

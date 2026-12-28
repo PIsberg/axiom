@@ -702,7 +702,8 @@ stands for the whole file. From there it goes as far as the graph does, with no 
 What was removed or renamed is followed in the code from before. An `import` counts
 for the names it brings in, and in Rust and Go a name that means something else since
 the change is a change in each place that uses it. A test that reads files of the
-project by a path it puts together is always run.
+project by a path it puts together is always run, as one that starts at `user.dir`,
+`__file__` or `Path.of("")`.
 
 Some code runs and is called by nobody, so it counts for the tests that make it run:
 

@@ -544,7 +544,10 @@ lines of each symbol and the rest, and compares those. A type stands for its hea
 edit to the last line of a class changed the class and all who mention it. An import is given back as the names it
 brings in. Rust and Go resolve a name by what is declared around it, so there `differs_from` compares the graph with
 the one from before. `tests_to_run` adds the tests that read files by a path they put together
-(`WHERE_IT_IS`), which no edge can show. `tests/change.rs` and `tests/affected.rs` pin these.
+(`WHERE_IT_IS`, and `WHERE_IT_STARTS` for `Path.of("")`), which no edge can show. Before the second, 61 test files of
+async-test-lib that look for the root from there were selected by chance or not at all. It is matched as a whole call,
+since `setContextPath("")` has `Path("")` in it, and `accept(new File("."), "a.txt")` opens nothing. That one line ran
+1,088 tests more for every change; now 195 of 10,919 always run. `tests/change.rs` and `tests/affected.rs` pin these.
 
 **What runs without a call is in `src/loads.rs`.** A view of Flask, a Spring controller behind `MockMvc`, a function
 that a module calls at its end, an `init` of Go, a hook of pytest and a set-up file of vitest all came back as changes

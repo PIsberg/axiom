@@ -188,6 +188,8 @@ impl AstIndex {
         let asks = WHERE_IT_IS
             .iter()
             .flat_map(|word| self.symbols_with_text(word));
+        let starts = |text: &&str| self.symbols_with(text, |line| starts_there(line, text));
+        let asks = asks.chain(WHERE_IT_STARTS.iter().flat_map(starts));
         let nodes = self.nodes.read().unwrap();
         let is_of_test = |key: &String| {
             nodes.get(key).is_some_and(|node| node.kind == "test")
@@ -206,6 +208,11 @@ impl AstIndex {
     /// The symbols on whose lines a text is, comments and strings included. A line of no
     /// symbol stands for all in its file.
     pub fn symbols_with_text(&self, text: &str) -> BTreeSet<String> {
+        self.symbols_with(text, |line| line.contains(text))
+    }
+
+    /// The same, for the lines with the text that count.
+    fn symbols_with(&self, text: &str, counts: impl Fn(&str) -> bool) -> BTreeSet<String> {
         let mut lines: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let found = self
             .zoekt_index
@@ -213,7 +220,7 @@ impl AstIndex {
             .unwrap()
             .search(text, None, usize::MAX);
         for hit in found {
-            if let Some(line) = hit.line_number.filter(|_| hit.line_content.contains(text)) {
+            if let Some(line) = hit.line_number.filter(|_| counts(&hit.line_content)) {
                 lines.entry(hit.file_path).or_default().push(line);
             }
         }
@@ -329,6 +336,34 @@ impl AstIndex {
         Self::is_test_path_or_file(file)
             || parts.any(|part| matches!(part, "testdata" | "fixtures"))
     }
+}
+
+/// The directory that a program is started in, as Java, Kotlin and Scala have it. A test looks
+/// for the root of the project from there.
+const WHERE_IT_STARTS: [&str; 10] = [
+    "Path.of(\"\")",
+    "Path.of(\".\")",
+    "Paths.get(\"\")",
+    "Paths.get(\".\")",
+    "getDefault().getPath(\"\")",
+    "getDefault().getPath(\".\")",
+    "Path(\"\")",
+    "Path(\".\")",
+    "File(\"\")",
+    "File(\".\")",
+];
+
+/// Whether a line has one of those, which `setContextPath("")` is not. Nor does it count in
+/// `accept(new File("."), "a.txt")`: a filter of names is told a directory and opens none, and
+/// one such line ran 1,088 tests of async-test-lib for every change.
+fn starts_there(line: &str, text: &str) -> bool {
+    let of_name = |c: char| c.is_alphanumeric() || c == '_';
+    line.match_indices(text).any(|(at, _)| {
+        let (before, after) = (&line[..at], &line[at + text.len()..]);
+        let call = before.trim_end_matches(|c| of_name(c) || matches!(c, '.' | ' '));
+        let is_name = after.starts_with(',') && call.ends_with(".accept(");
+        !before.ends_with(of_name) && !is_name
+    })
 }
 
 /// How code asks where it is, in the languages that are read.
