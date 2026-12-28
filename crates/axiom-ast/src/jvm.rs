@@ -337,11 +337,12 @@ impl Reader<'_> {
             && let Some(name) = self.name(head[keyword] + 1)
         {
             let bases = self.bases(&head[keyword + 1..]);
+            let unit = self.units.len();
             let inside = Around {
                 is_type: true,
                 is_managed: annotations.iter().any(|a| MANAGED.contains(&a.as_str())),
                 is_closed: around.is_closed && parts.is_closed,
-                unit: Some(self.units.len()),
+                unit: Some(unit),
                 path: path_in(around, &name),
                 name,
             };
@@ -349,6 +350,9 @@ impl Reader<'_> {
                 .iter()
                 .any(|&i| self.is_named(i, &["abstract", "interface"]));
             self.declare_type(around, &inside, &parts, bases, is_abstract);
+            self.units[unit].is_annotation = keyword.checked_sub(1).is_some_and(|sign| {
+                text.is(head[sign], '@') && text.is_word(head[keyword], "interface")
+            });
             // What a record holds is read by its name.
             if text.is_word(head[keyword], "record")
                 && let Some(open) = first_open
@@ -948,9 +952,13 @@ impl Reader<'_> {
             is_closed: around.is_closed && is_closed,
             unit: Some(self.units.len()),
         };
+        let is_annotation =
+            is_kotlin && (parts.declared..parts.header).any(|i| text.is_word(i, "annotation"));
         parts.header = body.map_or(at, |(first, _, _)| first - 1);
         parts.end = end;
+        let unit = self.units.len();
         self.declare_type(around, &inside, &parts, bases, is_abstract);
+        self.units[unit].is_annotation = is_annotation;
         for open in given {
             self.give_parameters(&inside, open);
             if asks {

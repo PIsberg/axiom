@@ -8,7 +8,8 @@
 
 use crate::AstIndex;
 use crate::jvm_names::{
-    Above, IMPORT, INHERITED, Language, MEMBER, STRING, Types, WHOLE, with_above,
+    Above, BROUGHT, Brings, CARRIED, IMPORT, INHERITED, Language, MEMBER, STRING, Types, WHOLE,
+    is_carried, with_above,
 };
 use crate::tokens::{Kind, Text};
 use axiom_proto::AstNode;
@@ -31,11 +32,24 @@ pub(crate) struct Unit {
     /// Whether it runs for each test of its type, whatever the test mentions.
     pub(crate) runs_first: bool,
     pub(crate) is_test: bool,
+    /// Whether it is a type that others carry as an annotation.
+    pub(crate) is_annotation: bool,
     /// Where it is in the text, and where in that its annotations end.
     pub(crate) span: (usize, usize),
     pub(crate) declared: usize,
     /// Where a method says what it is called. That is no mention of others of the name.
     pub(crate) named_at: Option<usize>,
+}
+
+impl Unit {
+    /// Where that starts which counts for whoever mentions it. What an annotation carries
+    /// itself is for those who carry it.
+    fn starts(&self) -> usize {
+        match self.is_annotation {
+            true => self.declared,
+            false => self.span.0,
+        }
+    }
 }
 
 /// What a file calls something that another one declares.
@@ -71,6 +85,10 @@ pub(crate) struct Uses<'a> {
     names: Vec<String>,
     /// Which units each of the names means.
     named: Vec<Rc<[usize]>>,
+    /// Which of the words an annotation has in what it carries itself.
+    brought: Vec<bool>,
+    /// The imports that nothing but such a word is for.
+    only_brought: HashSet<String>,
     /// The units by what the file calls them.
     by_name: HashMap<&'a str, Rc<[usize]>>,
     /// What each type runs for its tests.
@@ -110,6 +128,8 @@ struct Chain {
     can_be_inherited: bool,
     /// Whether it went on from a type to something in it that is none.
     is_over: bool,
+    /// Whether something carries it as an annotation, as far as the first name says.
+    is_carried: bool,
 }
 
 /// How many types of one name are all gone through where that name is mentioned.
@@ -155,6 +175,8 @@ impl Marked {
 /// What a name ends in that is called or read, whatever it is that has it. It is for
 /// `known_names` to say what type comes out of that.
 const CALLED: &str = "()";
+/// How the type of an annotation is asked for that something carries.
+const ITS_ANNOTATION: &str = "annotationType()";
 
 /// The most words that are looked at for one file, and the most names that its
 /// declarations get.
@@ -220,6 +242,97 @@ fn named_in_strings(text: &Text) -> Vec<(usize, String)> {
     found
 }
 
+/// The methods that say whether something carries an annotation, or give it: those of the JDK,
+/// JUnit, Spring and ArchUnit.
+const ASKS_FOR_IT: [&str; 21] = [
+    "areAnnotatedWith",
+    "areNotAnnotatedWith",
+    "beAnnotatedWith",
+    "findAnnotatedFields",
+    "findAnnotatedFieldValues",
+    "findAnnotatedMethods",
+    "findAnnotation",
+    "findMergedAnnotation",
+    "findRepeatableAnnotations",
+    "getAnnotation",
+    "getAnnotationsByType",
+    "getDeclaredAnnotation",
+    "getDeclaredAnnotationsByType",
+    "getElementsAnnotatedWith",
+    "getMergedAnnotation",
+    "hasAnnotation",
+    "isAnnotated",
+    "isAnnotatedWith",
+    "isAnnotationPresent",
+    "isNotAnnotatedWith",
+    "notBeAnnotatedWith",
+];
+/// How far back the name of such a method is looked for.
+const LOOKED_BACK: usize = 300;
+
+/// Where the class literal ends that begins with the type ending at `end`.
+fn literal_end(text: &[char], end: usize, language: Language) -> Option<usize> {
+    let past = |word: &str, from: usize| -> Option<usize> {
+        let to = from + word.len();
+        let is_there = text.get(from..to)?.iter().copied().eq(word.chars());
+        let is_whole = text.get(to).is_none_or(|c| !in_name(*c));
+        (is_there && is_whole).then_some(to)
+    };
+    match language {
+        Language::Java => past(".class", end),
+        Language::Kotlin => {
+            let end = past("::class", end)?;
+            Some(past(".java", end).unwrap_or(end))
+        }
+        Language::Scala => None,
+    }
+}
+
+/// Whether a class says at `at` what it is called.
+fn is_declared_at(text: &[char], at: usize) -> bool {
+    let word = ['c', 'l', 'a', 's', 's'];
+    let end = text[..at].iter().rposition(|c| !c.is_whitespace());
+    let before = end.and_then(|end| text[..=end].strip_suffix(&word));
+    before.is_some_and(|before| !before.last().is_some_and(|c| in_name(*c)))
+}
+
+/// Whether the class literal with the last part of its name at `at` is what `isAnnotated` and
+/// the like look for. In `findAnnotation(Checked.class, ExtendWith.class)` it is the second,
+/// and the first is what it is looked for on.
+fn is_asked_for(text: &[char], at: usize, end: usize) -> bool {
+    let is_blank = |c: &&char| c.is_whitespace();
+    let is_in_path = |c: &&char| in_name(**c) || **c == '.';
+    let path = text[..at].iter().rev().take_while(is_in_path).count();
+    let blank = text[..at - path].iter().rev().take_while(is_blank);
+    let before = at - path - blank.count();
+    let after = text[end..].iter().find(|c| !c.is_whitespace());
+    let open = match (text[..before].last(), after) {
+        (Some('('), Some(')')) => Some(before - 1),
+        (Some(','), Some(')' | ',')) => {
+            let mut depth = 0;
+            let first = before.saturating_sub(LOOKED_BACK);
+            (first..before)
+                .rev()
+                .find(|i| {
+                    match text[*i] {
+                        ')' | ']' | '}' => depth += 1,
+                        '(' | '[' | '{' if depth == 0 => return true,
+                        '(' | '[' | '{' => depth -= 1,
+                        _ => {}
+                    }
+                    false
+                })
+                .filter(|i| text[*i] == '(')
+        }
+        _ => None,
+    };
+    open.is_some_and(|open| {
+        let name = text[..open].iter().rev().take_while(|c| in_name(**c));
+        let name: String = text[open - name.count()..open].iter().collect();
+        ASKS_FOR_IT.contains(&name.as_str())
+    })
+}
+
 /// The words of a text, with where they start.
 fn words(text: &[char]) -> impl Iterator<Item = (usize, &[char])> {
     let mut at = 0;
@@ -245,6 +358,7 @@ impl<'a> Uses<'a> {
         let Reading {
             language,
             extends_inside,
+            ..
         } = reading;
         // Whether a function can be declared outside a type, and then be called by nothing
         // but its name.
@@ -291,7 +405,7 @@ impl<'a> Uses<'a> {
         let mut add = |at: usize, word: String, unit: Option<usize>| {
             let id = *ids.entry(word).or_insert_with_key(|word| {
                 let last = word.rsplit('.').next().unwrap_or(word);
-                let last = last.trim_start_matches([WHOLE, INHERITED, STRING]);
+                let last = last.trim_start_matches([CARRIED, WHOLE, INHERITED, STRING]);
                 // Which of many types it is comes out when the name is settled.
                 let is_open = |all: &&Rc<[usize]>| !is_upper(last) || all.len() <= MOST_OF_A_NAME;
                 let all = by_name.get(last).filter(is_open).cloned();
@@ -375,6 +489,20 @@ impl<'a> Uses<'a> {
                 unit: None,
                 can_be_inherited: false,
                 is_over: false,
+                is_carried: is_annotation || last.as_ref().is_some_and(|last| last.is_carried),
+            };
+            // Who only names an annotation has nothing of what that carries itself. Java
+            // shows by an `@` who does carry it, and elsewhere that is not looked at. Of a
+            // class that is handed on anything can be read.
+            let is_carried = is_type
+                && match literal_end(&text.code, end, language) {
+                    Some(end) => !is_asked_for(&text.code, at, end),
+                    None if language == Language::Java => now.is_carried,
+                    None => !is_declared_at(&text.code, at),
+                };
+            let mut add = |at: usize, word: String, unit: Option<usize>| match is_carried {
+                true => add(at, format!("{CARRIED}{word}"), unit),
+                false => add(at, word, unit),
             };
             if !goes_on {
                 now.text = word;
@@ -462,7 +590,28 @@ impl<'a> Uses<'a> {
         }
         found.sort_by_key(|(at, _)| *at);
 
+        let carry = units.iter().filter(|unit| unit.is_annotation);
+        let carry: Vec<(usize, usize)> = carry.map(|unit| (unit.span.0, unit.declared)).collect();
+        let is_brought = |(at, _): &(usize, usize)| {
+            let next = carry.partition_point(|(from, _)| from <= at);
+            next > 0 && *at < carry[next - 1].1
+        };
+        let brought: Vec<bool> = found.iter().map(is_brought).collect();
+        let (mut only_brought, mut others) = (HashSet::new(), HashSet::new());
+        if !carry.is_empty() {
+            for ((_, id), is_brought) in found.iter().zip(&brought) {
+                let name = names[*id].trim_start_matches([CARRIED, INHERITED]);
+                match is_brought {
+                    true => only_brought.insert(head_of(name).0.to_string()),
+                    false => others.insert(head_of(name).0.to_string()),
+                };
+            }
+            only_brought.retain(|name| !others.contains(name));
+        }
+
         Self {
+            brought,
+            only_brought,
             steps: MOST_STEPS,
             names_left: MOST_NAMES,
             was_cut: false,
@@ -491,7 +640,7 @@ impl<'a> Uses<'a> {
         self.seen.clear();
         if is_type {
             // It stands for all that is in it.
-            for at in self.between(one.span) {
+            for at in self.between(one.span).filter(|at| !self.brought[*at]) {
                 self.found.insert(self.words[at].1);
             }
         } else {
@@ -505,6 +654,15 @@ impl<'a> Uses<'a> {
         }
 
         let mut deps = self.meant_by_found();
+        let mut brought = BTreeSet::new();
+        if one.is_annotation {
+            self.found.clear();
+            for at in self.between((one.span.0, one.declared)) {
+                self.found.insert(self.words[at].1);
+            }
+            brought = self.meant_by_found();
+            brought.retain(|name| !name.ends_with(CALLED));
+        }
         let mut keys: Vec<String> = Vec::new();
         let mut around = one.of.filter(|_| !is_type);
         while let Some(i) = around {
@@ -522,8 +680,13 @@ impl<'a> Uses<'a> {
         if self.may_name(self.everywhere.len() + imports) {
             deps.extend(self.everywhere.iter().cloned());
             let imports = self.imports[..imports].iter();
+            let imports = imports.filter(|import| {
+                let name = import.name.as_deref();
+                name.is_none_or(|name| !self.only_brought.contains(name))
+            });
             deps.extend(imports.map(|import| format!("{IMPORT}{}", import.path)));
         }
+        deps.extend(brought.into_iter().map(|name| format!("{BROUGHT}{name}")));
         deps.into_iter().collect()
     }
 
@@ -540,6 +703,7 @@ impl<'a> Uses<'a> {
     /// too many: a hundred imports can end in one name.
     fn meant_by_found(&mut self) -> BTreeSet<String> {
         let names = self.found.all.iter().map(|id| self.names[*id].as_str());
+        let names = names.map(|name| name.trim_start_matches(CARRIED));
         let means = names.filter_map(|name| self.imported.get(head_of(name).0));
         let count = means.map(Vec::len).sum();
         if self.may_name(count) {
@@ -555,7 +719,11 @@ impl<'a> Uses<'a> {
     fn meant(&self, names: &[usize]) -> BTreeSet<String> {
         let mut deps = BTreeSet::new();
         for id in names {
-            let name = &self.names[*id];
+            let whole = &self.names[*id];
+            let (carried, name) = match whole.strip_prefix(CARRIED) {
+                Some(name) => (CARRIED.to_string(), name),
+                None => (String::new(), whole.as_str()),
+            };
             let (head, rest) = head_of(name);
             let paths = self.imported.get(head).filter(|_| !head.is_empty());
             let mark = match self.language {
@@ -565,11 +733,11 @@ impl<'a> Uses<'a> {
                 _ => String::from(WHOLE),
             };
             for path in paths.into_iter().flatten() {
-                deps.insert(format!("{mark}{path}{rest}"));
+                deps.insert(format!("{carried}{mark}{path}{rest}"));
             }
             // In Scala an import can be for one method only.
             if paths.is_none() || self.language == Language::Scala {
-                deps.insert(name.clone());
+                deps.insert(whole.clone());
             }
         }
         deps
@@ -621,7 +789,7 @@ impl<'a> Uses<'a> {
         let mut around = one.of;
         while let Some(i) = around {
             let of = &self.units[i];
-            ranges.push((of.span.0, of.body.unwrap_or(of.span.1)));
+            ranges.push((of.starts(), of.body.unwrap_or(of.span.1)));
             let count = self.first.get(&i).map_or(0, Vec::len);
             if one.is_test && self.step(count) {
                 waiting.extend(self.first.get(&i).into_iter().flatten());
@@ -659,7 +827,8 @@ impl<'a> Uses<'a> {
                 return;
             };
             if self.seen.insert(next) {
-                ranges.push(self.units[next].span);
+                let next = &self.units[next];
+                ranges.push((next.starts(), next.span.1));
             }
         }
     }
@@ -694,6 +863,7 @@ pub(crate) struct Tree<'t, 'a> {
     above: &'t Above<'a>,
     /// What the methods and fields of a type give, by type and name.
     gives: HashMap<&'a str, BTreeMap<&'a str, Vec<&'t [&'a str]>>>,
+    brings: Brings<'a>,
 }
 
 /// How much is looked at for what the calls of one declaration give, and how many types
@@ -711,6 +881,7 @@ impl<'t, 'a> Tree<'t, 'a> {
         types: &'t Types<'a>,
         above: &'t Above<'a>,
         gives: impl Iterator<Item = &'t (&'a str, &'a Given, Vec<&'a str>)>,
+        brings: Brings<'a>,
     ) -> Self
     where
         'a: 't,
@@ -727,6 +898,7 @@ impl<'t, 'a> Tree<'t, 'a> {
             types,
             above,
             gives: by_type,
+            brings,
         }
     }
 
@@ -779,6 +951,11 @@ impl<'t, 'a> Tree<'t, 'a> {
         let is_type = !key.contains("::");
         let mut kept: Vec<String> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::from([key]);
+        // What an annotation carries is for those who carry it, unless that was too much.
+        let is_brought = |name: &str| name.starts_with(BROUGHT) && self.brings.contains_key(key);
+        // Whoever has an annotation can ask what that carries.
+        let asks = uses.iter().any(|name| name == ITS_ANNOTATION);
+        let mut brought: Vec<&str> = Vec::new();
         // The types that something here can be called on.
         let mut types: Vec<&str> = Vec::new();
         let mut calls: BTreeSet<&str> = BTreeSet::new();
@@ -796,6 +973,12 @@ impl<'t, 'a> Tree<'t, 'a> {
             let mut is_here = false;
             for one in meant.flatten() {
                 is_here = true;
+                if is_brought(name) {
+                    continue;
+                }
+                if *one != key && (asks || is_carried(name)) {
+                    brought.extend(self.brings.get(one).into_iter().flatten());
+                }
                 if !name.starts_with(STRING) {
                     types.push(one.split_once("::").map_or(one, |(of, _)| of));
                 }
@@ -803,7 +986,8 @@ impl<'t, 'a> Tree<'t, 'a> {
                     kept.push(one.to_string());
                 }
             }
-            if let Some(path) = name.strip_prefix(IMPORT)
+            let path = name.trim_start_matches([BROUGHT, CARRIED]);
+            if let Some(path) = path.strip_prefix(IMPORT)
                 && is_type
                 && !is_here
                 && seen.insert(path)
@@ -812,7 +996,7 @@ impl<'t, 'a> Tree<'t, 'a> {
             }
         }
         let given = self.given_by(&calls, types);
-        for name in given.iter().flatten() {
+        for name in brought.iter().chain(given.iter().flatten()) {
             if seen.insert(name) {
                 kept.push(name.to_string());
             }

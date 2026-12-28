@@ -59,6 +59,13 @@ pub(crate) const MEMBER: char = '.';
 pub(crate) const STRING: char = '"';
 /// An import. What a type imports from outside is something it depends on, too.
 pub(crate) const IMPORT: char = '+';
+/// In front of the others: a type that is carried as an annotation, as far as that can be
+/// told. Whoever carries it has what it carries itself.
+pub(crate) const CARRIED: char = '@';
+/// In front of all others: what an annotation carries itself, `@ExtendWith(Ext.class)`. That is
+/// no dependency of who mentions the annotation. A listener that asks which tests have it runs
+/// no extension.
+pub(crate) const BROUGHT: char = '~';
 
 /// How many types one name can stand for. When it is more, which takes a file that somebody
 /// made for it, the last name is the dependency again, and all that have it are meant.
@@ -72,6 +79,11 @@ const MOST_OF_A_FILE: usize = 1_000_000;
 const MOST_ABOVE: usize = 200;
 /// How many imports are tried for where a type from outside is from.
 const MOST_STARS: usize = 100;
+/// How many names an annotation can bring to each that carries it, and how many all of them can
+/// bring in a tree. One that would bring more has them itself, and whoever mentions it is led to
+/// them through it.
+const MOST_BROUGHT: usize = 100;
+const MOST_BROUGHT_IN_ALL: usize = 3_000_000;
 
 /// What a file says that takes the others to be understood.
 pub(crate) struct File {
@@ -288,6 +300,7 @@ impl<'t, 'a> Scope<'t, 'a> {
 
     fn find(&self, name: &str, all_of_it: bool) -> Vec<&'a str> {
         let is_scala = self.file.language == Language::Scala;
+        let name = name.trim_start_matches([BROUGHT, CARRIED]);
         if let Some(name) = name.strip_prefix(WHOLE) {
             return self.whole(name, all_of_it);
         }
@@ -600,6 +613,87 @@ fn all_above<'a>(
     above
 }
 
+/// A symbol, and what the names of each file mean that declares it.
+type Meant<'t, 'a> = (&'a str, Vec<&'t HashMap<&'a str, Vec<&'a str>>>);
+/// What each annotation brings to whoever carries it.
+pub(crate) type Brings<'a> = HashMap<&'a str, Vec<&'a str>>;
+
+/// Whether a dependency can be an annotation that is carried. A string can be how something
+/// that carries it is loaded.
+pub(crate) fn is_carried(name: &str) -> bool {
+    name.trim_start_matches(BROUGHT)
+        .starts_with([CARRIED, STRING])
+}
+
+/// What the annotations of this tree carry themselves, with what those carry in turn. One that
+/// is not in here has it all as its own dependencies.
+fn brought<'a>(
+    nodes: &'a HashMap<String, AstNode>,
+    types: &Types<'a>,
+    keys: &[Meant<'_, 'a>],
+) -> Brings<'a> {
+    let uses = |key: &str| nodes.get(key).map_or(&[][..], |node| &node.dependencies);
+    let mut own: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (key, meaning) in keys {
+        let names = uses(key).iter().filter(|name| name.starts_with(BROUGHT));
+        for name in names {
+            let meant = meaning.iter().filter_map(|of_file| of_file.get(&**name));
+            let meant: Vec<&str> = meant.flatten().copied().collect();
+            if !meant.is_empty() {
+                own.entry(*key).or_default().extend(meant);
+            }
+        }
+    }
+    if own.is_empty() {
+        return Brings::new();
+    }
+    let all_of = |of: &'a str| {
+        let mut found: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::from([of]);
+        let mut waiting = vec![of];
+        while let Some(one) = waiting.pop() {
+            for name in own.get(one).into_iter().flatten().copied() {
+                let is_last_name = !name.contains("::") && !types.keys.contains(name);
+                if found.len() == MOST_BROUGHT || is_last_name {
+                    return None;
+                }
+                if seen.insert(name) {
+                    found.push(name);
+                    waiting.push(name);
+                }
+            }
+        }
+        Some((of, found))
+    };
+    let all: Vec<&str> = own.keys().copied().collect();
+    let mut brings: Brings = all.par_iter().filter_map(|of| all_of(of)).collect();
+
+    // How often each is carried, and the last names that stand for more than one.
+    let carried = |(key, meaning): &Meant<'_, 'a>| {
+        let names = uses(key).iter().filter(|name| is_carried(name));
+        let meant = names.flat_map(|name| meaning.iter().filter_map(|of| of.get(&**name)));
+        let meant = meant.flatten().copied();
+        let counts = |one: &&str| brings.contains_key(one) || !types.keys.contains(one);
+        meant.filter(counts).collect::<Vec<&str>>()
+    };
+    let carried: Vec<&str> = keys.par_iter().flat_map_iter(carried).collect();
+    let mut times: HashMap<&str, usize> = HashMap::new();
+    for one in carried {
+        *times.entry(one).or_default() += 1;
+    }
+    let mut left = MOST_BROUGHT_IN_ALL;
+    for of in all {
+        let count = times.get(of).copied().unwrap_or(0);
+        let takes = brings.get(of).map_or(0, |names| names.len() * count);
+        if takes > left || times.contains_key(last_of(of)) {
+            brings.remove(of);
+        } else {
+            left -= takes;
+        }
+    }
+    brings
+}
+
 /// What is known when all files are read.
 pub(crate) struct Settled {
     /// What each symbol depends on.
@@ -675,8 +769,6 @@ pub(crate) fn settle<'a>(
     };
     let read: Vec<Read> = files.par_iter().map(read).collect();
 
-    let gives = read.iter().flat_map(|one| &one.gives);
-    let tree = Tree::of(nodes, &types, &above, gives);
     // A class that several modules declare is one symbol, with the imports of each file.
     let mut keys: BTreeMap<&str, Vec<&HashMap<&str, Vec<&str>>>> = BTreeMap::new();
     for ((path, _), read) in files.iter().zip(&read) {
@@ -684,7 +776,10 @@ pub(crate) fn settle<'a>(
             keys.entry(key).or_default().push(&read.names);
         }
     }
-    let keys: Vec<(&str, Vec<_>)> = keys.into_iter().collect();
+    let keys: Vec<Meant> = keys.into_iter().collect();
+    let brings = brought(nodes, &types, &keys);
+    let gives = read.iter().flat_map(|one| &one.gives);
+    let tree = Tree::of(nodes, &types, &above, gives, brings);
     // On one thread this took longer than reading all files.
     let found = keys.par_iter().filter_map(|(key, meaning)| {
         let uses = &nodes.get(*key)?.dependencies;

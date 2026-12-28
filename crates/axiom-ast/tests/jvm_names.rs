@@ -873,3 +873,200 @@ fn many_names_that_mean_many_types_do_not_multiply() {
         assert!(!index.get_supertypes("p.C2999").is_empty());
     }
 }
+
+/// `@ExtendWith` on an annotation is for the tests that carry it. A listener that only asks for
+/// the annotation runs none of that, and one such made each class of a project lead to every
+/// test (#169).
+#[test]
+fn what_an_annotation_brings_is_for_who_carries_it() {
+    let main = [
+        (
+            "src/main/java/a/Ext.java",
+            "package a;\n\npublic class Ext implements Extension {\n    void start() { new Runner(); }\n}\n",
+        ),
+        (
+            "src/main/java/a/Runner.java",
+            "package a;\n\npublic class Runner {}\n",
+        ),
+        (
+            "src/main/java/a/Limits.java",
+            "package a;\n\npublic class Limits {\n    public static final int MOST = 3;\n}\n",
+        ),
+    ];
+    let java = "package a.api;\n\nimport a.Ext;\nimport a.Limits;\nimport org.junit.jupiter.api.extension.ExtendWith;\n\n@Retention(RetentionPolicy.RUNTIME)\n@ExtendWith(Ext.class)\npublic @interface Checked {\n    int times() default Limits.MOST;\n    enum Mode { ALL }\n}\n";
+    let kotlin = "package a.api\n\nimport a.Ext\nimport a.Limits\nimport org.junit.jupiter.api.extension.ExtendWith\n\n@Retention(AnnotationRetention.RUNTIME)\n@ExtendWith(Ext::class)\npublic annotation class Checked(val times: Int = Limits.MOST) {\n    enum class Mode { ALL }\n}\n";
+    let deep = "package b;\n\n@a.api.Checked(times = 2)\npublic @interface Deep {}\n";
+
+    // What carries it, however that is written.
+    let in_java = [
+        ("carried", "@Test @Checked void it() {}"),
+        ("with a path", "@Test @a.api.Checked void it() {}"),
+        ("by another one", "@Test @b.Deep void it() {}"),
+        ("around", "@Nested @Checked class In { @Test void it() {} }"),
+        (
+            "on a field",
+            "@Checked Object o = new Object();\n@Test void it() {}",
+        ),
+        (
+            "on a type",
+            "@Test void it() { List<@Checked String> all; }",
+        ),
+        (
+            "on a class it uses",
+            "@Test void it() { new Used(); }\n@Checked static class Used {}",
+        ),
+        (
+            "its own",
+            "@ExtendWith(a.Ext.class) @interface Own {}\n@Test @Own void it() {}",
+        ),
+        (
+            "read from it",
+            "@Test void it() { start(Checked.class.getAnnotation(ExtendWith.class)); }",
+        ),
+        (
+            "looked for on it",
+            "@Test void it() { start(findAnnotation(Checked.class, ExtendWith.class)); }",
+        ),
+        ("handed on", "@Test void it() { start(Checked.class); }"),
+        (
+            "kept",
+            "@Test void it() { Class<?> c = Checked.class; start(c); }",
+        ),
+        (
+            "read from what has it",
+            "@Test void it() { start(m.getAnnotation(Checked.class).annotationType()); }",
+        ),
+        (
+            "by a string",
+            "@Test void it() { load(\"a.api.Checked\"); }",
+        ),
+    ];
+    let not_in_java = [
+        (
+            "asked for",
+            "@Test void it() { isAnnotated(m, Checked.class); }",
+        ),
+        (
+            "asked for with a path",
+            "@Test void it() { findAnnotatedMethods(of(m, 1), a.api.Checked.class, TOP_DOWN); }",
+        ),
+        (
+            "read",
+            "@Test void it() { Checked one = m.getAnnotation(Checked.class); one.times(); }",
+        ),
+        ("a part of it", "@Test void it() { use(Checked.Mode.ALL); }"),
+        (
+            "its own",
+            "@ExtendWith(a.Ext.class) @interface Own {}\n@Test void it() { isAnnotated(m, Own.class); }",
+        ),
+        (
+            "another one asked for",
+            "@Test void it() { isAnnotated(m, b.Deep.class); }",
+        ),
+    ];
+    let in_kotlin = [
+        ("carried", "@Test @Checked fun it() {}"),
+        ("with a path", "@Test @a.api.Checked fun it() {}"),
+        ("in a list", "@[Test Checked] fun it() {}"),
+        (
+            "for a field",
+            "@field:Checked val o = Any()\n@Test fun it() {}",
+        ),
+        (
+            "read from it",
+            "@Test fun it() { start(Checked::class.java.getAnnotation(ExtendWith::class.java)) }",
+        ),
+    ];
+    let not_in_kotlin = [
+        (
+            "asked for",
+            "@Test fun it() { isAnnotated(m, Checked::class.java) }",
+        ),
+        (
+            "asked for as it is",
+            "@Test fun it() { isAnnotated(m, Checked::class) }",
+        ),
+    ];
+    let checks = |checked: (&str, &str), test: (&str, &str), how: &str, has_it: bool| {
+        let mut files = main.to_vec();
+        files.extend([checked, ("src/main/java/b/Deep.java", deep), test]);
+        let index = indexed(&files);
+        let is_selected = |of: &str, depth: usize| !selected(&index, of, depth).is_empty();
+        let how = format!("{how} in {}", test.0);
+        assert_eq!(is_selected("a.Ext", 1), has_it, "{how}");
+        for of in ["a.Ext", "a.Runner", "a.Ext::start"] {
+            assert_eq!(!index.tests_reaching([of]).is_empty(), has_it, "{of} {how}");
+        }
+        // What is in the annotation itself is for whoever has to do with it.
+        if !how.starts_with("its own") {
+            let count = index.tests_reaching(["a.Limits"]).len();
+            assert_eq!(count, 1, "{how}");
+        }
+    };
+    let checked_java = ("src/main/java/a/api/Checked.java", java);
+    let checked_kotlin = ("src/main/kotlin/a/api/Checked.kt", kotlin);
+    for checked in [checked_java, checked_kotlin] {
+        let all = in_java.map(|it| (it, true)).into_iter();
+        for ((how, body), has_it) in all.chain(not_in_java.map(|it| (it, false))) {
+            let test = format!(
+                "package c;\n\nimport a.api.Checked;\nimport org.junit.jupiter.api.extension.ExtendWith;\n\nclass ItTest {{\n{body}\n}}\n"
+            );
+            checks(checked, ("src/test/java/c/ItTest.java", &test), how, has_it);
+        }
+        let all = in_kotlin.map(|it| (it, true)).into_iter();
+        for ((how, body), has_it) in all.chain(not_in_kotlin.map(|it| (it, false))) {
+            let test = format!(
+                "package c\n\nimport a.api.Checked\nimport org.junit.jupiter.api.extension.ExtendWith\n\nclass ItTest {{\n{body}\n}}\n"
+            );
+            checks(checked, ("src/test/kotlin/c/ItTest.kt", &test), how, has_it);
+        }
+    }
+}
+
+/// One annotation can bring many classes, and many methods can carry many annotations. What is
+/// too much to give to each is still on the way there.
+#[test]
+fn many_annotations_that_bring_much_do_not_multiply() {
+    let brings = |name: &str, parts: std::ops::Range<usize>| {
+        let parts: Vec<String> = parts.map(|i| format!("P{i}.class")).collect();
+        format!(
+            "@Import({{{}}})\n@interface {name} {{}}\n",
+            parts.join(", ")
+        )
+    };
+    let parts: String = (0..9_000).map(|i| format!("class P{i} {{}}\n")).collect();
+    let small: String = (0..100)
+        .map(|i| brings(&format!("S{i:03}"), i * 90..(i + 1) * 90))
+        .collect();
+    let carried: String = (0..100).map(|i| format!("@S{i:03} ")).collect();
+    let methods: String = (0..1_000)
+        .map(|i| format!("    @Test {carried}void t{i}() {{}}\n"))
+        .collect();
+    let index = indexed(&[
+        ("a/P.java", &format!("package a;\n{parts}")),
+        ("a/Small.java", &format!("package a;\n{small}")),
+        (
+            "a/Large.java",
+            &format!("package a;\n{}", brings("Large", 0..150)),
+        ),
+        (
+            "a/ManyTest.java",
+            &format!("package a;\nclass ManyTest {{\n{methods}}}\n"),
+        ),
+        (
+            "a/LargeTest.java",
+            "package a;\nclass LargeTest {\n    @Test @Large void it() {}\n}\n",
+        ),
+    ]);
+    let nodes = index.list_symbols();
+    // All of it would be 9 million.
+    let names: usize = nodes.iter().map(|node| node.dependencies.len()).sum();
+    assert!(names < 3_500_000, "{names}");
+    let large = nodes
+        .iter()
+        .find(|node| node.symbol_path == "a.LargeTest::it");
+    assert!(large.unwrap().dependencies.len() < 100);
+    assert_eq!(index.tests_reaching(["a.P149"]).len(), 1_001);
+    assert_eq!(index.tests_reaching(["a.P0"]).len(), 1_001);
+    assert_eq!(index.tests_reaching(["a.P8999"]).len(), 1_000);
+}

@@ -483,8 +483,14 @@ edges that no compiler sees (#160). `src/jvm_names.rs` says what a name can mean
   found. A class without a name or in a method can inherit one too, and the reader notes that (`extends_inside`).
 - **Where the rules leave a doubt, a name means all that it can.** `gate.new Key()` is a `Key` in any type, a module
   that is imported can have any type, and in Scala a name that is found nowhere is each one of that name.
-- **A dependency has a mark in front while a scan runs**, `WHOLE`, `INHERITED`, `MEMBER`, `STRING` and `IMPORT`. None is
-  left in the index.
+- **A dependency has a mark in front while a scan runs**, `WHOLE`, `INHERITED`, `MEMBER`, `STRING`, `IMPORT`, `CARRIED`
+  and `BROUGHT`. None is left in the index.
+- **What an annotation carries is for who carries it** (#169). `@ExtendWith(Ext.class)` on `@AsyncTest` runs for a test
+  with `@AsyncTest`, so `brought` gives it to that test and not to the annotation. As an edge of the annotation it led a
+  listener that asks `isAnnotated(test, AsyncTest.class)` to all that the annotation brings. In Java an `@` shows who
+  carries one. In Kotlin and Scala any mention counts as that, and so does a class literal that goes to a method which is
+  not in `ASKS_FOR_IT`. An annotation that would bring more than 100 names, or more than 3,000,000 in all, has them itself
+  again, which selects more and misses nothing.
 - **The supertypes and the injected types are keys as well**, and a type from outside goes by the path of its import.
 - **A name can stand for 100 types and the names of a file for 1,000,000**, counted at each mention, and past that a name
   is its last name again, which selects too much and misses nothing. The largest count in 10,000 files that people wrote
