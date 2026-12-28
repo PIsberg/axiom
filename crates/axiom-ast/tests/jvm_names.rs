@@ -854,4 +854,22 @@ fn many_names_that_mean_many_types_do_not_multiply() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+
+    // What is extended is from outside, and has the name of a type that is not meant.
+    let long = "l".repeat(200);
+    let shapes = [
+        count(3_000, "import a#.B;", "\n"),
+        count(100, &format!("import {long}.a#.*;"), "\n"),
+    ];
+    for imports in shapes {
+        let types = count(3_000, "class C# extends B {}", "\n");
+        let index = indexed(&[
+            ("p/All.java", &format!("package p;\n{imports}\n{types}\n")),
+            ("q/B.java", "package q;\n\nclass B {}\n"),
+        ]);
+        let all = (0..3_000).flat_map(|i| index.get_supertypes(&format!("p.C{i}")));
+        let room: usize = all.map(|name| name.len() + 24).sum();
+        assert!(room < 40_000_000, "{room} bytes");
+        assert!(!index.get_supertypes("p.C2999").is_empty());
+    }
 }
