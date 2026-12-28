@@ -317,6 +317,131 @@ fn two_long_lists_do_not_multiply() {
                 count(DEEP, "f#", ", "),
             ),
         ),
+        // What a name of a type means: one name that every type has, one that comes from far
+        // above, one behind many others, and names in strings.
+        (
+            "java",
+            format!(
+                "class A {{\n{}\n}}",
+                list(
+                    "class T# extends B { class Key {} Key k; void m#() { new Key(); } }",
+                    "\n"
+                )
+            ),
+        ),
+        (
+            "java",
+            format!(
+                "class T0 {{ class Key {{}} }}\n{}\nclass B {{\n{}\n}}",
+                (1..MANY)
+                    .map(|i| format!("class T{i} extends T{} {{}}\n", i - 1))
+                    .collect::<String>(),
+                list("void m#() { new T#.Key(); }", "\n")
+            ),
+        ),
+        (
+            "java",
+            format!(
+                "interface X extends {} {{}}\n{}\nclass B implements X {{\n{}\n}}",
+                list("T#", ", "),
+                list("interface T# { class Key {} }", "\n"),
+                list("void m#() { new Key(); }", "\n")
+            ),
+        ),
+        (
+            "java",
+            format!("class A {{ void a() {{ {} }} }}", count(DEEP, "A", ".")),
+        ),
+        (
+            "java",
+            format!(
+                "class A {{ void a() {{ {} }} }}",
+                count(DEEP, "x.new B()", "; ")
+            ),
+        ),
+        (
+            "java",
+            format!(
+                "class A {{ void a() {{ {} }} }}",
+                count(DEEP, "new A#() {};", " ")
+            ),
+        ),
+        // Lists in a method, each with the next one in it.
+        (
+            "java",
+            format!(
+                "class A {{ void a() {{ {} }} }}",
+                count(DEEP, "extends<", ", ")
+            ),
+        ),
+        (
+            "scala",
+            format!(
+                "class A {{ def a() = {{ {} }} }}",
+                count(DEEP, "with(,)", ", ")
+            ),
+        ),
+        // Many names that each mean a hundred types.
+        (
+            "java",
+            format!(
+                "{}\nclass B implements {} {{\n{}\n}}",
+                (0..100)
+                    .map(|i| format!("interface S{i} {{ {} }}\n", count(300, "class N# {}", " ")))
+                    .collect::<String>(),
+                count(100, "S#", ", "),
+                (0..400)
+                    .map(|i| format!("interface X{i} extends {} {{}}\n", count(300, "N#", ", ")))
+                    .collect::<String>(),
+            ),
+        ),
+        (
+            "java",
+            format!(
+                "{}\n{}",
+                list("import a#.*;", "\n"),
+                list("class C# extends B {}", "\n")
+            ),
+        ),
+        ("java", format!("class A {{ {} }}", "a.@B ".repeat(DEEP))),
+        (
+            "java",
+            format!(
+                "class A {{ String a = \"{}\", b = \"{}\"; }}",
+                count(DEEP, "a.B#", " "),
+                count(DEEP, "a.B", "/")
+            ),
+        ),
+        (
+            "java",
+            format!(
+                "{}\nclass B {{\n{}\n}}",
+                list("class C# { class Key {} }", "\n"),
+                list("void m#() { a(b + \"Key\"); }", "\n")
+            ),
+        ),
+        (
+            "scala",
+            format!(
+                "{}\n{}",
+                list("object T# { class Key }", "\n"),
+                list("class C# { def m = new Key }", "\n")
+            ),
+        ),
+        (
+            "scala",
+            format!(
+                "{}\nclass Key",
+                list("object C# { import a#._; def m = new Key }", "\n")
+            ),
+        ),
+        (
+            "kt",
+            format!(
+                "class A {{ {} }}",
+                list("fun f#() = object : B#() { val k = Key() }", "\n")
+            ),
+        ),
         // One import and what uses it, and one statement that declares many things.
         (
             "py",

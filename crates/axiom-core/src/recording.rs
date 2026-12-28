@@ -151,14 +151,14 @@ impl Recording {
     pub fn packages(index: &AstIndex) -> BTreeSet<String> {
         let files = index.files().into_iter().filter(|file| is_jvm(file));
         let of_file = |file: String| {
-            let owner = |key: String| {
-                let owner = key.split("::").next().unwrap_or("");
-                let package = owner.rsplit_once('.').map_or("", |(package, _)| package);
-                package.replace('.', "/")
-            };
-            index.symbols_of_file(&file).into_iter().map(owner)
+            // The key of a type in a type has that in front of it, and not only the package.
+            let keys = index.symbols_of_file(&file);
+            let owners = keys.iter().map(|key| key.split("::").next().unwrap_or(""));
+            let outer = owners.min_by_key(|owner| owner.matches('.').count())?;
+            let package = outer.rsplit_once('.').map_or("", |(package, _)| package);
+            Some(package.replace('.', "/"))
         };
-        files.flat_map(of_file).collect()
+        files.filter_map(of_file).collect()
     }
 
     /// Puts together what the processes below `us` wrote into a directory.

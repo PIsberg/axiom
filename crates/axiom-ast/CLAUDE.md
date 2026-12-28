@@ -1,10 +1,10 @@
 # axiom-ast
 
 The indexer: parsers, the symbol graph, blast radius, Zoekt search, disk I/O, SCIP ingestion.
-`src/lib.rs` is 3,759 lines as of 2026-12-27 and holds several indexes that must stay in
+`src/lib.rs` is 3,760 lines as of 2026-12-28 and holds several indexes that must stay in
 agreement: `nodes` (symbol to `AstNode`), `reverse_deps` (symbol to dependents), and the
 type hierarchy and injection tables. Anything that inserts into one usually has to update the others.
-What only serves to work out edges at the end of a scan (`extents`, `gives`, `pending_refs`) is not saved.
+What only serves to work out edges at the end of a scan (`extents`, `jvm_files`, `pending_refs`) is not saved.
 
 Read this before changing a parser, a symbol key, or the reference-resolution pass. Every entry
 below is an incident that reached main, with the test that now stops it.
@@ -330,6 +330,13 @@ still resolves. `file_of_symbol` joins it back on and returns an absolute path, 
 accessor that reaches a real file; a test that read the key prefix as a path directly had to move
 to it.
 
+### A nested type has the types around it in its key
+
+`a.Gate.Key::turn`, and not `a.Key::turn`, since 2026-12-28. Two types in one package that both have a `Builder` were one
+symbol before, with the edges of both. What is in a companion object without a name belongs to the type around it, as
+Kotlin code writes it. A recording from before has the short keys, so its tests of nested classes are new to
+`axiom affected`, and it runs them until the suite is recorded again.
+
 ### A Rust symbol is keyed by every block it sits inside, and `mod` is one of them
 
 `impl` and `trait` were tracked and `mod` was not, so two modules declaring the same function were
@@ -452,7 +459,7 @@ Judge a change here against bytecode and not by the size of the answer. On async
 tests reach 18,246 types within their class according to `javap`. The edges held 14,389 of those before, with
 whole classes selected, and 18,230 now, while the tests selected for those types went from 83,369 to 67,771.
 The first version of this passed every fixture and had lost 1,259 real edges, all through types that a call
-returns and nobody writes down. Most of what is still selected in vain shares a short name such as `Builder`.
+returns and nobody writes down.
 The index of that project went from 223 to 41 MB, and of the JDK's 2,766 files from 243 to 77 MB.
 
 `tests/jvm_edges.rs` pins each way a test gets to a type. Comments and string literals are stripped first,
@@ -460,6 +467,38 @@ because matching raw file text turned every javadoc mention into a dependency.
 `test_e2e_comment_stripping_and_class_literal_dependencies`,
 `test_e2e_same_package_dependencies_blast_radius` and
 `test_e2e_accessor_return_type_dependency_resolution` pin that from the outside.
+
+### In Java, Kotlin and Scala the imports say what a type name means
+
+Types went by their last name until 2026-12-28. One private `record Path` in a test of async-test-lib stood for
+`java.nio.file.Path` in each file that reads one, and `Key`, `Entry` and `State` did the same, so half of the graph was
+edges that no compiler sees (#160). `src/jvm_names.rs` says what a name can mean, once every file is read:
+
+- **An import hides the package and every `*`**, and one that leads out of the tree means nothing here. In Scala it
+  hides nothing, since it can be inside the one method that it is for.
+- **A type declared around the name comes before an import**, and one that a type above has is added to what else is
+  found. A class without a name or in a method can inherit one too, and the reader notes that (`extends_inside`).
+- **Where the rules leave a doubt, a name means all that it can.** `gate.new Key()` is a `Key` in any type, a module
+  that is imported can have any type, and in Scala a name that is found nowhere is each one of that name.
+- **A dependency has a mark in front while a scan runs**, `WHOLE`, `INHERITED`, `MEMBER`, `STRING` and `IMPORT`. None is
+  left in the index.
+- **The supertypes and the injected types are keys as well**, and a type from outside goes by the path of its import.
+- **A name can stand for 100 types and the names of a file for 1,000,000**, counted at each mention, and past that a name
+  is its last name again, which selects too much and misses nothing. The largest count in 10,000 files that people wrote
+  is 235,000. Without the second limit a file of 1.1 MB took 2.8 GB and more than a minute.
+
+**A string can name a type**: `Class.forName("a.Gate")`, `@MethodSource("a.Gate#cases")`, `ROOT + "Gate"` in what writes
+bytecode. The old graph had none of these, and it did not show: chance had linked the same code by some last name.
+Without strings 253 pairs of a method and a test class that ran it were missed in async-test-lib, in 142 classes. It
+costs much, because a string that is only compared looks the same as one that is loaded. Nothing is called on a type
+that only a string names, so `given_by` leaves it out.
+
+Judged against class files (2026-12-28), as "the graph had this edge and has it no more": 3 of 30,674 on
+async-test-lib, 11 on guava, 5 on jackson-databind, 0 on caffeine. Each was there by chance, as another type of that name was
+mentioned, and each is still reached, in two steps. The edges in all went from 438,160 to 265,709 there, from 251,279
+to 189,994 on guava and from 2,780,430 to 2,033,681 on JDK 21.
+
+`tests/jvm_names.rs` has a tree for each rule, with what a name must not mean beside what it must.
 
 ### Everything else is resolved by name
 
@@ -531,8 +570,12 @@ runs on load counted.
 On async-test-lib a change selects 43.4% of the tests on average over all symbols, tests among them, and the references
 in its class files 32.7%, class by class. The mean hides two kinds of symbol. Of the main module 415 of 7,458 were asked
 at `4d90f66b8` (2026-12-27, without what runs on load): the median and the 25th percentile are both 98.5%. For a test
-the median is 0.17%. Part of the first is not real: types go by their last name, so a private record `Path` in one
-test links everybody who reads a file (#160).
+the median is 0.17%. Part of the first was not real, see the names of types above. With
+the names read by their imports the main module's median is 93.9% (2026-12-28), and 79.1% if no string may name a type.
+That would lose 253 pairs of a method and a test class that ran it, so the strings stay. With what runs on load both are 100%:
+a listener that a service file starts for each test mentions `AsyncTest.class`, and that annotation leads to the
+detectors. Over every 25th symbol of the whole tree, with what runs on load, the mean went from 45.3% to 24.4%: for a
+test from 20.7% to 2.7%, for a helper in a test file from 29.2% to 2.1%, for all others from 81.7% to 65.6%.
 
 ### Three ways the pass has silently dropped an edge
 

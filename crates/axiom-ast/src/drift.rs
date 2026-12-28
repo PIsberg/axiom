@@ -235,7 +235,7 @@ impl AstIndex {
             symbol_lines,
             pending_refs,
             extents,
-            gives,
+            jvm_files,
             modules,
             go_files,
             rust_files,
@@ -249,7 +249,7 @@ impl AstIndex {
         set(&self.reverse_deps, reverse_deps);
         set(&self.cas_cache, cas_cache);
         set(&self.zoekt_index, zoekt_index);
-        set(&self.gives, gives);
+        set(&self.jvm_files, jvm_files);
         set(&self.modules, modules);
         set(&self.go_files, go_files);
         set(&self.rust_files, rust_files);

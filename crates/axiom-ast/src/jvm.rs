@@ -11,16 +11,10 @@
 
 use crate::AstIndex;
 use crate::extents::{Extent, Owner};
-use crate::jvm_uses::{Given, Import, Unit, Uses};
+use crate::jvm_names::{File, Language, MEMBER};
+use crate::jvm_uses::{Given, Import, Reading, Unit, Uses};
 use crate::tokens::{DEEPEST, Kind, Strings, Text};
-use std::collections::BTreeSet;
-
-#[derive(Clone, Copy, PartialEq)]
-enum Language {
-    Java,
-    Kotlin,
-    Scala,
-}
+use std::collections::{BTreeSet, HashSet};
 
 const MODIFIERS: [&str; 44] = [
     "public",
@@ -86,6 +80,9 @@ const INJECTED: [&str; 3] = ["Inject", "Autowired", "Resource"];
 #[derive(Clone)]
 struct Around {
     name: String,
+    /// The same with the types around it, as its key has it. Nothing when that would be
+    /// longer than a key can be.
+    path: String,
     /// Whether that is a type. Java has no method outside one.
     is_type: bool,
     is_managed: bool,
@@ -99,7 +96,7 @@ struct Around {
 struct Declared {
     /// Where it is in the units.
     unit: usize,
-    /// The type it is, or the one it is in.
+    /// The path of the type that it is or is in.
     of: String,
     /// Nothing for a type.
     member: Option<String>,
@@ -139,6 +136,7 @@ struct Reader<'a> {
     indents: Vec<usize>,
     package: String,
     imports: Vec<Import>,
+    has_module: bool,
     declared: Vec<Declared>,
     /// All that a declaration in the file can use by a name, or that runs for it.
     units: Vec<Unit>,
@@ -146,6 +144,8 @@ struct Reader<'a> {
     gives: Vec<(String, Given)>,
     /// A type, and what is given to it by a framework.
     injected: Vec<(String, String)>,
+    /// What is extended in the body of a method or in the value of a field.
+    local: BTreeSet<String>,
     depth: usize,
 }
 
@@ -157,6 +157,19 @@ fn is_test_annotation(name: &str, in_test_file: bool) -> bool {
 
 fn is_upper(word: &str) -> bool {
     word.starts_with(char::is_uppercase)
+}
+
+/// The path of a type called `name` in what is around it.
+fn path_in(around: &Around, name: &str) -> String {
+    let path = match (around.is_type, around.path.as_str()) {
+        (false, _) => name.to_string(),
+        (true, "") => return String::new(),
+        (true, path) => format!("{path}.{name}"),
+    };
+    match path.len() <= AstIndex::LONGEST_KEY {
+        true => path,
+        false => String::new(),
+    }
 }
 
 impl Reader<'_> {
@@ -304,6 +317,11 @@ impl Reader<'_> {
             return end;
         }
         if text.is_word(declared, "import") {
+            // Which types `import module java.sql;` brings is written in no file here.
+            if text.is_word(declared + 1, "module") && text.word(declared + 2).is_some() {
+                self.has_module = true;
+                return end;
+            }
             let first = declared + 1 + usize::from(text.is_word(declared + 1, "static"));
             self.import(first, at);
             return end;
@@ -324,6 +342,7 @@ impl Reader<'_> {
                 is_managed: annotations.iter().any(|a| MANAGED.contains(&a.as_str())),
                 is_closed: around.is_closed && parts.is_closed,
                 unit: Some(self.units.len()),
+                path: path_in(around, &name),
                 name,
             };
             let is_abstract = before
@@ -418,7 +437,20 @@ impl Reader<'_> {
                 .any(|start| name.starts_with(start)))
     }
 
+    /// Add a method, a field or a block.
     fn add_unit(
+        &mut self,
+        around: &Around,
+        names: Vec<String>,
+        parts: &Parts,
+        runs_first: bool,
+        is_test: bool,
+    ) -> usize {
+        self.extended_inside(parts.start, parts.end.min(self.text.tokens.len()));
+        self.push_unit(around, names, parts, runs_first, is_test)
+    }
+
+    fn push_unit(
         &mut self,
         around: &Around,
         names: Vec<String>,
@@ -431,13 +463,115 @@ impl Reader<'_> {
         self.units.push(Unit {
             names,
             of: around.unit,
-            body: None,
             runs_first,
             is_test,
             span: (tokens[parts.start].start, tokens[end - 1].end),
             declared: tokens[parts.declared].start,
+            ..Unit::default()
         });
         self.units.len() - 1
+    }
+
+    /// The name of a type that starts at token `i`, with those that are in front of it as
+    /// they are written, and the token after all of it. Nothing for a value.
+    fn type_at(&self, i: usize, to: usize) -> (Option<String>, usize) {
+        let text = self.text;
+        let Some(first) = text.name(i) else {
+            return (None, i + 1);
+        };
+        let mut path = first;
+        let mut typed = is_upper(&path).then_some(path.len());
+        let mut at = i + 1;
+        while at + 1 < to
+            && text.is(at, '.')
+            && let Some(next) = text.name(at + 1)
+            && path.len() + next.len() < AstIndex::LONGEST_NAME
+        {
+            path.push('.');
+            path.push_str(&next);
+            typed = is_upper(&next).then_some(path.len()).or(typed);
+            at += 2;
+        }
+        let Some(typed) = typed else {
+            return (None, at);
+        };
+        path.truncate(typed);
+        // Of what is in front of the dot nothing is known.
+        if i > 0 && text.is(i - 1, '.') {
+            let last = path.rsplit('.').next().unwrap_or(&path);
+            path = format!("{MEMBER}{last}");
+        }
+        (Some(path), at)
+    }
+
+    /// Record what is extended from token `from` up to `to` by a class without a name, or
+    /// by one that is declared in a method. What those inherit has a name in them.
+    fn extended_inside(&mut self, from: usize, to: usize) {
+        let text = self.text;
+        let is_kotlin = self.language == Language::Kotlin;
+        let past_arguments = |mut at: usize| {
+            while at < to {
+                at = match text.kind(at) {
+                    Some(Kind::Mark('<')) => self.past_angle(at),
+                    Some(Kind::Mark('(' | '[')) => self.past(at, to),
+                    _ => break,
+                }
+            }
+            at
+        };
+        let mut found = BTreeSet::new();
+        // Where one of them starts. `extends extends, extends, ..` is a list from each on.
+        let mut read = HashSet::new();
+        for i in from..to {
+            let mut at = i + 1;
+            let is_list = if text.is_word(i, "new") && !is_kotlin {
+                let (_, past) = self.type_at(at, to);
+                if !text.is(past_arguments(past), '{')
+                    && !text.is_word(past_arguments(past), "with")
+                {
+                    continue;
+                }
+                false
+            } else if is_kotlin && self.is_named(i, &["object", "class", "interface"]) {
+                if text.word(at).is_some() {
+                    at += 1;
+                }
+                at = past_arguments(at);
+                if !text.is(at, ':') {
+                    continue;
+                }
+                at += 1;
+                true
+            } else if !is_kotlin && self.is_named(i, &["extends", "implements", "with"]) {
+                true
+            } else {
+                continue;
+            };
+            while at < to && read.insert(at) {
+                let (name, past) = self.type_at(at, to);
+                found.extend(name);
+                at = past_arguments(past);
+                if !is_list || !text.is(at, ',') {
+                    break;
+                }
+                at += 1;
+            }
+        }
+        self.local.extend(found);
+    }
+
+    /// Scala has an import wherever a statement can be.
+    fn all_imports(&mut self) {
+        let text = self.text;
+        for i in 0..text.tokens.len() {
+            let starts =
+                || text.is_fresh(i) || i == 0 || text.is(i - 1, '{') || text.is(i - 1, ';');
+            if text.is_word(i, "import") && starts() {
+                let indent = self.indents.get(text.line(i)).copied().unwrap_or(0);
+                let end = self.end_of_statement(i + 1, text.tokens.len(), indent);
+                self.import(i + 1, end);
+            }
+        }
     }
 
     /// Record the package that is named from token `from` up to `to`. A Scala file can
@@ -602,10 +736,11 @@ impl Reader<'_> {
         match word.as_str() {
             "package" | "import" => {
                 let end = self.end_of_statement(at + 1, to, indent);
-                if word == "import" {
-                    self.import(at + 1, end);
-                } else {
-                    self.add_package(at + 1, end);
+                match word.as_str() {
+                    "package" => self.add_package(at + 1, end),
+                    // Those of Scala are read apart.
+                    _ if is_kotlin => self.import(at + 1, end),
+                    _ => {}
                 }
                 end
             }
@@ -805,6 +940,7 @@ impl Reader<'_> {
             return end;
         };
         let inside = Around {
+            path: path_in(around, &name),
             name,
             is_type: true,
             is_managed: asks,
@@ -946,14 +1082,20 @@ impl Reader<'_> {
     /// Record that `names`, in the type around them, give the types that are named from
     /// token `from` up to `to`: `Door` and `Gate` for `Map<Door, List<Gate>>`.
     fn give(&mut self, around: &Around, names: &[String], from: usize, to: usize) {
-        let all = (from..to.min(self.text.tokens.len())).filter_map(|i| self.text.name(i));
-        let types: BTreeSet<String> = all.filter(|word| is_upper(word)).collect();
+        let to = to.min(self.text.tokens.len());
+        let mut types = BTreeSet::new();
+        let mut at = from;
+        while at < to {
+            let (name, past) = self.type_at(at, to);
+            types.extend(name);
+            at = past;
+        }
         if !types.is_empty() && !names.is_empty() {
             let given = Given {
                 names: names.to_vec(),
                 types: types.into_iter().collect(),
             };
-            self.gives.push((around.name.clone(), given));
+            self.gives.push((around.path.clone(), given));
         }
     }
 
@@ -1007,10 +1149,11 @@ impl Reader<'_> {
                 at = self.annotation(at, last + 1).0.max(at + 1);
                 continue;
             }
-            if let Some(word) = self.text.name(at).filter(|w| is_upper(w)) {
-                self.injected.push((around.name.clone(), word));
+            let (name, past) = self.type_at(at, last + 1);
+            if let Some(name) = name {
+                self.injected.push((around.path.clone(), name));
             }
-            at += 1;
+            at = past;
         }
     }
 
@@ -1033,15 +1176,17 @@ impl Reader<'_> {
         let is_test = self.in_test_file
             && (ends(&["Test", "Tests", "TestCase"])
                 || (!is_abstract && ends(&["Spec", "Specs", "Suite", "IT"])));
-        let unit = self.add_unit(around, vec![it.name.clone()], parts, false, false);
+        let unit = self.push_unit(around, vec![it.name.clone()], parts, false, false);
         let tokens = &self.text.tokens;
         let body = tokens
             .get(parts.header)
             .map_or(self.text.raw.len(), |t| t.start);
         self.units[unit].body = Some(body);
+        self.units[unit].extends = !bases.is_empty();
+        self.units[unit].key = (!it.path.is_empty()).then(|| it.path.clone());
         let one = Declared {
             unit,
-            of: it.name.clone(),
+            of: it.path.clone(),
             member: None,
             is_test,
             bases,
@@ -1061,7 +1206,7 @@ impl Reader<'_> {
     ) {
         let one = Declared {
             unit: self.add_unit(around, vec![name.clone()], parts, runs_first, is_test),
-            of: around.name.clone(),
+            of: around.path.clone(),
             member: Some(name),
             is_test,
             is_closed: around.is_closed && parts.is_closed,
@@ -1126,9 +1271,11 @@ impl AstIndex {
             indents: raw.iter().map(indent).collect(),
             package: String::new(),
             imports: Vec::new(),
+            has_module: false,
             declared: Vec::new(),
             gives: Vec::new(),
             injected: Vec::new(),
+            local: BTreeSet::new(),
             units: Vec::new(),
             depth: 0,
         };
@@ -1136,44 +1283,58 @@ impl AstIndex {
         // itself: one in Gate.kt compiles into `GateKt`. The name of the file is
         // checked, since an owner that is no name once put paths into the keys.
         let stem = std::path::Path::new(file_path).file_stem();
+        let stem = stem
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| Self::is_valid_identifier(stem))
+            .unwrap_or("");
         let file = Around {
-            name: stem
-                .and_then(|stem| stem.to_str())
-                .filter(|stem| Self::is_valid_identifier(stem))
-                .unwrap_or("")
-                .to_string(),
+            name: stem.to_string(),
+            path: stem.to_string(),
             is_type: false,
             is_managed: false,
             is_closed: true,
             unit: None,
         };
         reader.walk(0, text.tokens.len(), &file);
+        if language == Language::Scala {
+            reader.all_imports();
+        }
         let Reader {
             package,
             imports,
+            has_module,
             declared,
             gives,
             injected,
-            units,
+            local,
+            mut units,
             ..
         } = reader;
-        let in_package = |name: &str| match package.as_str() {
-            "" => name.to_string(),
-            package => format!("{package}.{name}"),
+        let in_package = |path: &str| match package.as_str() {
+            "" => path.to_string(),
+            package => format!("{package}.{path}"),
         };
-
-        let mut uses = Uses::of(&text, &units, &imports, language != Language::Java);
-
-        for (consumer, given) in &injected {
-            self.register_di_binding(&in_package(consumer), given);
-            self.register_di_binding(consumer, given);
+        for unit in &mut units {
+            unit.key = unit.key.as_deref().map(in_package);
         }
-        {
-            let mut all = self.gives.write().unwrap();
-            for (of, given) in gives {
-                all.entry(of).or_default().push(given);
-            }
-        }
+        let of_type = |(of, it): (String, String)| (!of.is_empty()).then(|| (in_package(&of), it));
+        let gives = gives.into_iter().filter(|(of, _)| !of.is_empty());
+        let mut said = File {
+            language,
+            package: package.clone(),
+            has_module,
+            imports: Vec::new(),
+            types: Vec::new(),
+            gives: gives.map(|(of, it)| (in_package(&of), it)).collect(),
+            injected: injected.into_iter().filter_map(of_type).collect(),
+            local: local.into_iter().collect(),
+        };
+        let reading = Reading {
+            language,
+            extends_inside: !said.local.is_empty(),
+        };
+        let mut uses = Uses::of(&text, &units, &imports, reading);
+
         let mut extents = Vec::new();
         // The one that has all that the file mentions, for those that would have to have
         // it too: when following took too long, and there is no type to fall back on.
@@ -1198,22 +1359,8 @@ impl AstIndex {
                     }
                 }
             }
-            // In order but for what was added last.
-            let ordered = deps.len().saturating_sub(1);
-            for base in &one.bases {
-                let short = base.rsplit('.').next().unwrap_or(base);
-                for parent in [base.as_str(), short] {
-                    self.register_inheritance(&key, parent);
-                    self.register_inheritance(&one.of, parent);
-                    let (known, added) = deps.split_at(ordered);
-                    let is_there = known
-                        .binary_search_by(|dep| dep.as_str().cmp(parent))
-                        .is_ok()
-                        || added.iter().any(|dep| dep == parent);
-                    if !is_there {
-                        deps.push(parent.to_string());
-                    }
-                }
+            if one.member.is_none() {
+                said.types.push((key.clone(), one.bases));
             }
 
             let kind = match (one.is_test, &one.member) {
@@ -1242,5 +1389,9 @@ impl AstIndex {
             *nodes_count += 1;
         }
         self.record_extents(file_path, extents);
+        drop(uses);
+        said.imports = imports;
+        let mut files = self.jvm_files.write().unwrap();
+        files.insert(file_path.to_string(), said);
     }
 }

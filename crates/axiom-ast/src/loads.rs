@@ -99,7 +99,7 @@ pub(crate) struct Loads {
     /// symbols that do.
     managed: HashSet<String>,
     containers: Vec<(String, BTreeSet<String>)>,
-    /// The services that a type provides, by the last name of that.
+    /// The services that a type provides, by its key.
     provides: HashMap<String, Vec<String>>,
 }
 
@@ -1320,7 +1320,7 @@ impl Loads {
                         found.symbols.extend(symbols.iter().cloned());
                     }
                 }
-                let of_type = AstIndex::simple_name_of(key.split("::").next().unwrap_or(key));
+                let of_type = key.split_once("::").map_or(key, |(of_type, _)| of_type);
                 let services = self.provides.get(of_type).into_iter().flatten();
                 found.services.extend(services.cloned());
             }
@@ -1628,9 +1628,11 @@ impl AstIndex {
             let content = texts.text_of(path).unwrap_or("");
             services.extend(provided(&text_of(path, content, Strings::Plain)));
         }
+        // A service file has the names that class files have: `a.Codecs$Plain`.
+        let key_of = |name: String| name.trim_end_matches('$').replace('$', ".");
         for (service, by) in services {
-            let by = by.rsplit(['.', '$']).next().unwrap_or(&by).to_string();
-            loads.provides.entry(by).or_default().push(service);
+            let of_type = loads.provides.entry(key_of(by)).or_default();
+            of_type.push(key_of(service));
         }
 
         // Where a file says so in code. The import of a name starts nothing.

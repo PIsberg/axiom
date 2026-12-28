@@ -266,7 +266,10 @@ fn a_brace_in_a_java_string_closes_nothing() {
         "public class Gate {\n    public class Inner {\n        public String close() {\n            return \"}}\";\n        }\n        public String after() {\n            return \"\";\n        }\n    }\n}\n",
     );
     let symbols = scan(&dir).symbol_paths();
-    assert!(symbols.contains(&"Inner::after".to_string()), "{symbols:?}");
+    assert!(
+        symbols.contains(&"Gate.Inner::after".to_string()),
+        "{symbols:?}"
+    );
 }
 
 /// What a comment is depends on the language, and what is code inside a string

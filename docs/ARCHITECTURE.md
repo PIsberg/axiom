@@ -151,7 +151,11 @@ names within a file: a method depends on what its lines mention and on what the
 helpers, fields and nested types it mentions do in turn, and a test also on what
 runs before it. Once every file is read, the types that its calls and field reads
 give are added, because a test calling `ctx.sharedRaceConditionDetector()` never
-names the type. A type depends on everything in it and on its imports.
+names the type. A type depends on everything in it and on its imports. What the name of
+a type means then comes from the imports, the package and the types around it
+(`jvm_names.rs`), as the compiler reads them, so a private record `Path` in one test is
+not the `Path` that another file imports. Where that leaves a doubt, it means each type
+it can. A string can name a type as well, as `Class.forName("a.Gate")` does.
 
 **Go is resolved, not matched.** A name that stands alone is of the package and one
 behind an import is of that package, so `go.rs` works out which declaration each means
@@ -192,9 +196,9 @@ than be silently over- or under-served.
 
 **What it prunes is measured, not asserted.** Run
 `.github/scripts/blast_radius_stats.py` against a scanned tree; the README quotes
-its output for two trees. The short version: on an 11,404-test Java suite a symbol
-selects a median of 6 tests, and on this 653-test repository it selects a median
-of 3 (2026-12-27, depth 1). The saving scales with the suite, and no fixed percentage holds across
+its output for two trees. The short version: on an 11,427-test Java suite a symbol
+selects a median of 7 tests, and on this 670-test repository it selects a median
+of 3 (2026-12-28, depth 1). The saving scales with the suite, and no fixed percentage holds across
 repositories.
 
 **Ground truth comes from `axiom cache-validate`, not from the graph's opinion of
@@ -389,7 +393,7 @@ never measured against anything.
 | Zero-syscall memory cycling via `MADV_DONTNEED` | Not built. There is no guest RAM to cycle. |
 | `<0.1ms` and `<15ms` sandbox latencies | A snippet is compiled and run. Rust median 220 ms on the development machine, or 125 ms when the compiled artifact is reused; `rustc` dominates. Measure with `axiom bench`. |
 | Global CAS reuse of pre-compiled bytecode for `0ms` compilation | Built differently. The compiled artifact of a snippet is kept on disk and reused for the same source under the same toolchain (`crates/axiom-vmm/src/artifact_cache.rs`). It still runs, and nothing takes 0 ms. |
-| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 6 of 11,404 on a Java tree, 3 of 653 here. Some symbols reach no test at all. |
+| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 7 of 11,427 on a Java tree, 3 of 670 here. Some symbols reach no test at all. |
 | Optimistic staging pipeline re-evaluating merged CRDT deltas | Not built. The CRDT converges; nothing type-checks the merged result. |
 | Synthetic dependency edges for `@Inject` and `@Provides` | Built for Java's annotations, read from the source like everything else (`crates/axiom-ast/tests/synthetic_di_blast_radius.rs`). |
 | SLSA Level 4+ attestation | A provenance record tying a prompt, a symbol and a check together. Not SLSA at any level. |

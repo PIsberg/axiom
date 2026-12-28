@@ -3,7 +3,8 @@
 //! Leaving a test out is a claim that it cannot fail. So what a change can reach has to be in
 //! the answer, and what cannot be told has to be a reason to run everything.
 
-use axiom_core::Affected;
+use axiom_ast::AstIndex;
+use axiom_core::{Affected, Recording};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -414,13 +415,22 @@ fn a_test_that_reads_the_tree_is_always_run() {
             "src/test/java/p/TreeTest.java",
             &test("TreeTest", "read(System.getProperty(\"user.dir\"));"),
         ),
+        // ArchUnit reads the class files of a package.
+        (
+            "src/test/java/p/LayersTest.java",
+            &test(
+                "LayersTest",
+                "new ClassFileImporter().importPackages(\"p\");",
+            ),
+        ),
     ]);
     door.edit("src/main/java/p/Door.java", "return 1", "return 2");
-    assert_eq!(door.tests(), ["p.DoorTest::runs", "p.TreeTest::runs"]);
+    let reached = ["p.DoorTest::runs", "p.LayersTest::runs", "p.TreeTest::runs"];
+    assert_eq!(door.tests(), reached);
     door.reset();
     // A change to that itself is one for each of them.
     door.edit("src/test/java/p/Where.java", "root(", "top(");
-    assert_eq!(door.tests().len(), 3);
+    assert_eq!(door.tests().len(), 4);
 }
 
 /// In Rust an import can change what a call means in a file that nobody touched.
@@ -793,4 +803,21 @@ fn a_manifest_that_is_a_link_out_of_the_tree_is_not_read() {
         gate.affected().commands,
         [format!("mvn -f core {tests} \"-Dtest=GateTest\"")]
     );
+}
+
+/// `axiom record` puts its probes into the classes of these packages. The key of a type in a
+/// type starts with the outer one, and that is no package.
+#[test]
+fn the_packages_of_a_project_have_no_type_in_them() {
+    let gate = "package a.b;\n\nclass Gate {\n    static class Key {\n        static class Part { void turn() {} }\n    }\n}\n";
+    let repository = Repository::of(&[
+        ("src/main/java/a/b/Gate.java", gate),
+        ("src/main/java/Lone.java", "class Lone { class Key {} }\n"),
+        ("src/main/kotlin/top.kt", "package c\n\nfun open() {}\n"),
+        ("tool.py", "class A:\n    pass\n"),
+    ]);
+    let index = AstIndex::new();
+    index.scan_directory(&repository.0).expect("scan");
+    let packages = Recording::packages(&index);
+    assert_eq!(Vec::from_iter(packages), ["", "a/b", "c"]);
 }

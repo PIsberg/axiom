@@ -10,7 +10,7 @@ busy. Two rows are older and say when they were taken. The figures of
 and from a server that did not look whether its answers still held; they are
 superseded, and the two sets are not comparable.
 
-The blast-radius selection was measured again on 2026-12-27, after the parsers had been
+The blast-radius selection was measured again on 2026-12-28, after the parsers had been
 rewritten, on newer commits of both trees. Its table names their size. The latencies and
 the figure are still those of 2026-12-24. The index of Tree A is smaller since: 42 MB on
 2026-12-27, where it was 214 MB.
@@ -53,19 +53,23 @@ Tree A unless noted.
 | `axiom swarm --agents 10 --ops 50` | 9.5 ms for 1,000 operations | Taken 2026-08-25; 24 to 39 ms on the busy machine of 2026-12-24. Zero merge conflicts, replicas converged. |
 
 Blast-radius selection across many symbols, from
-`.github/scripts/blast_radius_stats.py` at depth 1, on 2026-12-27:
+`.github/scripts/blast_radius_stats.py` at depth 1, on 2026-12-28:
 
-| | Tree A (sample of 60) | Tree B (all 1,912) |
+| | Tree A (sample of 60) | Tree B (all 1,975) |
 |---|---|---|
-| Source files | 3,398 | 158 |
-| Suite | 11,404 tests | 653 tests |
-| Reach at least one test | 52 of 60 asked | 514 of 1,912 |
-| Tests selected | mean 147.3, median 6, max 2,066 | mean 6.1, median 3, max 115 |
-| Pruned | mean 98.7%, median 99.9% | mean 99.1%, median 99.5% |
-| Mean pairwise Jaccard | 0.01 | 0.01 |
+| Source files | 3,398 | 160 |
+| Suite | 11,427 tests | 670 tests |
+| Reach at least one test | 54 of 60 asked | 522 of 1,975 |
+| Tests selected | mean 70.8, median 7, max 1,037 | mean 6.1, median 3, max 116 |
+| Pruned | mean 99.4%, median 99.9% | mean 99.1%, median 99.6% |
+| Mean pairwise Jaccard | 0.01 | below 0.01 |
 
 On 2026-12-24 the means were 309.6 of 10,312 and 37.5 of 484. A call was then followed to
-each function of that name.
+each function of that name. On 2026-12-27, before the names of Java types were read by their
+imports, a sample of 60 on Tree A had a mean of 147.3 and a median of 6. That is another
+sample and no gain: with 500 symbols the mean was 129.2 before and 137.6 after, and the
+median 7 and 6. What those names cost shows further from the change, in what
+`axiom affected` selects.
 
 The sample is seeded (`--seed 1`) so it repeats. The population of Tree B is
 pinned by `crates/axiom-cli/tests/docs_quote_the_real_numbers.rs`.
@@ -89,14 +93,14 @@ repeat: the one that comes with Git for Windows would have made this 25 times.
 
 **Test selection is where the saving is, and its size depends on your suite.**
 The fraction of a second it takes to compute a blast radius is beside the point.
-The point is running 6 tests instead of 11,404 while a change is being made. The
+The point is running 7 tests instead of 11,427 while a change is being made. The
 whole suite still has to run once at the end, since the selection misses tests:
 `cache-validate` in [verdict_cache_audit.md](verdict_cache_audit.md) counts them.
 How much wall-clock that saves depends entirely on how long those tests take, so no multiplier is offered here, and none should be
 quoted from this repository. Measure your own.
 
 Read the mean beside the median. A class that much of the suite uses selects many
-tests, 2,066 at the most here, and that is the right answer for it. **The value of selection scales with the suite it is applied to**,
+tests, 1,037 at the most here, and that is the right answer for it. **The value of selection scales with the suite it is applied to**,
 and with how the code is divided.
 
 **The Jaccard number is the one that says selection is real.** A selector that
@@ -104,8 +108,8 @@ returned the same tests for every symbol would report the same pruning
 percentage and predict nothing. At 0.01 on Tree A, two symbols' answers are
 almost disjoint.
 
-**Symbols that reach no test are not a defect and not a pass.** 1,398 of Tree B's
-1,912 reach nothing at depth 1. For a private helper nothing exercises directly
+**Symbols that reach no test are not a defect and not a pass.** 1,453 of Tree B's
+1,975 reach nothing at depth 1. For a private helper nothing exercises directly
 that is the honest answer. It is not a statement that changing it is safe.
 
 **Zero-clone setup is not free, it is prepaid.** Querying a running server does
@@ -193,5 +197,5 @@ The honest summary is narrower than a table of multipliers and more useful. On a
 codebase of this size axiom answers a question about the code as it is now in a
 fraction of a second once it is warm, takes three to five seconds to get there,
 runs a snippet in a few hundred milliseconds in eight languages and refuses in the
-rest, and earns its place by cutting an 11,404-test suite to 6 tests for the median
+rest, and earns its place by cutting an 11,427-test suite to 7 tests for the median
 symbol that a test reaches.

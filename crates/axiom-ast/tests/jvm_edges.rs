@@ -59,12 +59,12 @@ fn a_method_has_what_it_can_get_to_in_its_file() {
     };
     for method in ["save", "flush"] {
         let key = format!("b.Store::{method}");
-        assert!(has(&key, "Disk") && !has(&key, "Gate"), "{method}");
+        assert!(has(&key, "a.Disk") && !has(&key, "a.Gate"), "{method}");
     }
-    assert!(has("b.Store::ready", "Gate") && !has("b.Store::ready", "Disk"));
-    assert!(!has("b.Store::name", "Gate") && !has("b.Store::name", "Disk"));
+    assert!(has("b.Store::ready", "a.Gate") && !has("b.Store::ready", "a.Disk"));
+    assert!(!has("b.Store::name", "a.Gate") && !has("b.Store::name", "a.Disk"));
     // The class stands for all that is in it, and for what the file imports.
-    for name in ["Disk", "Gate", "a.Disk", "a.Gate", "java.util.List"] {
+    for name in ["a.Disk", "a.Gate", "java.util.List"] {
         assert!(has("b.Store", name), "{name}");
     }
     // What is in no file here is no edge.
@@ -186,7 +186,7 @@ class Checks extends Base {
         ),
     ]);
     let index = indexed(&files);
-    let both = ["b.Checks::outer", "b.WhenOpen::inner"];
+    let both = ["b.Checks.WhenOpen::inner", "b.Checks::outer"];
     assert_eq!(selected(&index, "b.Store", 1), both);
     assert_eq!(selected(&index, "b.Base", 1), both);
     assert_eq!(selected(&index, "b.DiskRule", 1), both);
@@ -281,7 +281,7 @@ fn a_large_file_costs_no_method_its_own_lines() {
         let node = index
             .get_symbol(&format!("a.LargeTest::m{i}"))
             .expect("indexed");
-        assert!(node.dependencies.contains(&format!("T{i}")), "m{i}");
+        assert!(node.dependencies.contains(&format!("a.T{i}")), "m{i}");
         let tests = selected(&index, &format!("a.T{i}"), 1);
         assert_eq!(tests, ["a.LargeTest::also", "a.LargeTest::it"], "T{i}");
     }
@@ -319,7 +319,11 @@ fn a_class_that_inherits_tests_is_a_test() {
     );
     assert_eq!(
         selected(&index, "a.Iron", 1),
-        ["a.IronTest", "a.IronTest::shines", "a.IronTests::isIron"]
+        [
+            "a.GateTest.IronTests::isIron",
+            "a.IronTest",
+            "a.IronTest::shines"
+        ]
     );
     assert_eq!(index.total_tests_count(), 6);
 }
