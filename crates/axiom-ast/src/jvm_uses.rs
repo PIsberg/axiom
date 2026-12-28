@@ -34,6 +34,8 @@ pub(crate) struct Unit {
     /// Where it is in the text, and where in that its annotations end.
     pub(crate) span: (usize, usize),
     pub(crate) declared: usize,
+    /// Where a method says what it is called. That is no mention of others of the name.
+    pub(crate) named_at: Option<usize>,
 }
 
 /// What a file calls something that another one declares.
@@ -299,6 +301,7 @@ impl<'a> Uses<'a> {
             });
             found.push((at, id));
         };
+        let declares: HashSet<usize> = units.iter().filter_map(|unit| unit.named_at).collect();
         // The types that the word is in, from the outside in.
         let mut around: Vec<usize> = Vec::new();
         let mut types = (0..units.len())
@@ -313,6 +316,10 @@ impl<'a> Uses<'a> {
                 around.push(next);
             }
             around.retain(|i| units[*i].span.1 > at);
+            if declares.contains(&at) {
+                (chain, before_annotation) = (None, None);
+                continue;
+            }
             let next = text.code[end..].iter().find(|c| **c != ' ');
             let is_called = text.code[..at].ends_with(&[':', ':'])
                 || matches!(next, Some('('))
@@ -659,21 +666,24 @@ impl<'a> Uses<'a> {
 
     /// The units that the annotations of a test name in a string, as
     /// `@MethodSource("cases")` does, and those with the name of the test itself, which
-    /// is where the cases come from when no string says so.
+    /// is where the cases come from when no string says so. No other test gives any.
     fn named_in_annotations(&self, test: &Unit) -> Vec<usize> {
         let raw = &self.text.raw[test.span.0..test.declared.max(test.span.0)];
-        words(raw)
-            .map(|(_, word)| word.iter().collect::<String>())
-            .chain(test.names.iter().cloned())
-            // A name that many units have says little, and there can be many tests.
-            .flat_map(|word| {
-                let units = self.by_name.get(word.as_str());
-                units
-                    .into_iter()
-                    .flat_map(|units| units.iter().take(MOST_OF_A_NAME))
-            })
-            .copied()
-            .collect()
+        // A name that many units have says little, and there can be many tests.
+        let called = |word: &str| {
+            let units = self.by_name.get(word).cloned().unwrap_or_default();
+            units.iter().copied().take(MOST_OF_A_NAME).collect()
+        };
+        let words = words(raw).map(|(_, word)| word.iter().collect::<String>());
+        let mut found: Vec<usize> = words
+            .flat_map(|word| -> Vec<usize> { called(&word) })
+            .collect();
+        for name in &test.names {
+            let mut same: Vec<usize> = called(name);
+            same.retain(|unit| !self.units[*unit].is_test);
+            found.extend(same);
+        }
+        found
     }
 }
 

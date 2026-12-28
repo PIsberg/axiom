@@ -193,6 +193,130 @@ class Checks extends Base {
     assert_eq!(selected(&index, "a.Gate", 2), both);
 }
 
+/// Two classes in one file can have a method of the same name, and nested test classes mostly do.
+/// Where a method says what it is called it does not call the other one.
+#[test]
+fn a_method_does_not_use_what_has_the_same_name() {
+    let java = "package b;
+
+import a.*;
+
+class StoreTest {
+    @Nested
+    class WhenOpen {
+        @Test
+        void empty() {
+            new Gate();
+        }
+    }
+
+    @Nested
+    class WhenShut {
+        @Test
+        void empty() {
+        }
+    }
+
+    static class Loud implements Runnable {
+        public void run() {
+            new Disk();
+        }
+    }
+
+    static class Quiet implements Runnable {
+        public void run() {
+        }
+    }
+
+    @Test
+    void quiet() {
+        new Quiet().run();
+    }
+
+    @ParameterizedTest
+    @MethodSource
+    void cases(Object it) {
+    }
+
+    static Stream<Object> cases() {
+        return Stream.of(new Store());
+    }
+
+    @Test
+    void again() {
+        again(1);
+    }
+
+    void again(int times) {
+        new Store();
+    }
+}
+";
+    let kotlin = "package b
+
+import a.*
+
+class StoreTest {
+    @Nested
+    inner class WhenOpen {
+        @Test
+        fun empty() {
+            Gate()
+        }
+    }
+
+    @Nested
+    inner class WhenShut {
+        @Test
+        fun empty() {
+        }
+    }
+
+    class Loud : Runnable {
+        override fun run() {
+            Disk()
+        }
+    }
+
+    class Quiet : Runnable {
+        override fun run() {
+        }
+    }
+
+    @Test
+    fun again() {
+        again(1)
+    }
+
+    fun again(times: Int) {
+        Store()
+    }
+}
+";
+    for (name, source) in [("StoreTest.java", java), ("StoreTest.kt", kotlin)] {
+        let mut files = MAIN.to_vec();
+        files.push((name, source));
+        let index = indexed(&files);
+        let uses = |key: &str, name: &str| {
+            let node = index.get_symbol(key).expect(key);
+            node.dependencies.iter().any(|dep| dep == name)
+        };
+        assert_eq!(
+            selected(&index, "a.Gate", 1),
+            ["b.StoreTest.WhenOpen::empty"],
+            "{name}"
+        );
+        assert!(uses("b.StoreTest.Loud::run", "a.Disk"), "{name}");
+        assert!(!uses("b.StoreTest.Quiet::run", "a.Disk"), "{name}");
+        // A call to its other half is one, and the cases of a test can be called as it is.
+        let mut stored = vec!["b.StoreTest::again"];
+        if name.ends_with("java") {
+            stored.push("b.StoreTest::cases");
+        }
+        assert_eq!(selected(&index, "b.Store", 1), stored, "{name}");
+    }
+}
+
 /// A function outside any type is called by its own name, and nobody writes the name
 /// of its file.
 #[test]

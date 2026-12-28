@@ -412,6 +412,7 @@ impl Reader<'_> {
             );
         }
         let runs_first = is_constructor || self.is_set_up(&annotations, &name);
+        let name = (name, head[open - 1]);
         self.declare_member(around, name, &parts, is_test, runs_first);
         end
     }
@@ -976,6 +977,7 @@ impl Reader<'_> {
         let keyword = parts.header;
         let mut at = keyword + 1;
         let mut name = None;
+        let mut named_at = at;
         while at < to {
             match text.kind(at) {
                 Some(Kind::Mark('<')) => at = self.past_angle(at),
@@ -984,6 +986,7 @@ impl Reader<'_> {
                 Some(Kind::Mark('.' | '?')) if is_kotlin => at += 1,
                 Some(Kind::Word | Kind::Literal) if name.is_none() || text.is(at - 1, '.') => {
                     name = self.name(at);
+                    named_at = at;
                     at += 1;
                 }
                 _ => break,
@@ -1033,7 +1036,7 @@ impl Reader<'_> {
         let is_test = self.is_test(annotations, &name);
         let runs_first = self.is_set_up(annotations, &name)
             || (parts.declared..keyword).any(|i| text.is_word(i, "override"));
-        self.declare_member(around, name, &parts, is_test, runs_first);
+        self.declare_member(around, (name, named_at), &parts, is_test, runs_first);
         end.max(at)
     }
 
@@ -1196,16 +1199,19 @@ impl Reader<'_> {
         self.declared.push(one);
     }
 
+    /// Add a method, of which the name is given with the token that it is.
     fn declare_member(
         &mut self,
         around: &Around,
-        name: String,
+        (name, at): (String, usize),
         parts: &Parts,
         is_test: bool,
         runs_first: bool,
     ) {
+        let unit = self.add_unit(around, vec![name.clone()], parts, runs_first, is_test);
+        self.units[unit].named_at = self.text.tokens.get(at).map(|token| token.start);
         let one = Declared {
-            unit: self.add_unit(around, vec![name.clone()], parts, runs_first, is_test),
+            unit,
             of: around.path.clone(),
             member: Some(name),
             is_test,

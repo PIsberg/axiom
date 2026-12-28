@@ -433,7 +433,10 @@ returned whichever was parsed last. Two steps replaced both (#142):
   helpers, fields and nested types it mentions do in turn, and what is written on the types around it. A test
   also has what runs for it without a mention: `@Before...` and `@After...` methods, initialised fields,
   blocks, constructors, what overrides a method of a class above, and what `@MethodSource` names. A type has
-  everything in it and every import, which is what `closure_hash` needs.
+  everything in it and every import, which is what `closure_hash` needs. Where a method says what it is called it
+  mentions nothing (`named_at`): `empty()` in two `@Nested` classes of one file had each other's edges, so a change
+  selected both. Of the 37,750 symbols of async-test-lib 512 had such edges, and no test that ran a method is missed
+  without them (2026-12-28).
 - **`Tree` works out what a call gives, when all files are read.** `door.check().verdict` names neither type.
   Each type's methods, fields and record components are kept with the types they give, and looked up for the
   types a declaration mentions and those above them, until nothing is added.
