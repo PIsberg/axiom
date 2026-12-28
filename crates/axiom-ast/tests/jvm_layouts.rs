@@ -385,6 +385,8 @@ infix fun Int.at(y: Int) = Point(this, y)
     found.sort();
     let expected = [
         "Base",
+        "Base.Part",
+        "Base.Part::turn",
         "Base::last",
         "Base::of",
         "Level",
@@ -392,8 +394,6 @@ infix fun Int.at(y: Int) = Point(this, y)
         "Marked",
         "Opens",
         "Opens::open",
-        "Part",
-        "Part::turn",
         "Point",
         "Point::compareTo",
         "Registry",
@@ -410,8 +410,8 @@ infix fun Int.at(y: Int) = Point(this, y)
         parents.sort();
         parents
     };
-    assert_eq!(parents("Point"), ["Comparable", "Shape"]);
-    assert_eq!(parents("Base"), ["Gateway", "Shape"]);
+    assert_eq!(parents("Point"), ["Comparable", "com.example.Shape"]);
+    assert_eq!(parents("Base"), ["Gateway", "com.example.Shape"]);
 }
 
 /// With braces, and with the indentation that Scala 3 takes in their place.
@@ -473,10 +473,10 @@ def top() = 1
         "Color",
         "Color::shown",
         "Indented",
+        "Indented.Inner",
+        "Indented.Inner::area",
         "Indented::first",
         "Indented::second",
-        "Inner",
-        "Inner::area",
         "Nothing",
         "Nothing::scaled",
         "Shape",
@@ -497,7 +497,7 @@ def top() = 1
     );
     let mut parents = index.get_supertypes("Square");
     parents.sort();
-    assert_eq!(parents, ["Ordered", "Shape"]);
+    assert_eq!(parents, ["Ordered", "com.example.shapes.Shape"]);
 }
 
 /// ScalaTest and Kotest name a test by a text in a call, and run a whole class of

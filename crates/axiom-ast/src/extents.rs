@@ -8,7 +8,7 @@
 
 use crate::AstIndex;
 use crate::go;
-use crate::jvm_uses::Tree;
+use crate::jvm_names;
 use crate::python::{READ, settle};
 use crate::rust;
 use rayon::prelude::*;
@@ -214,7 +214,7 @@ impl AstIndex {
         *self.loads.write().unwrap() = None;
         let mut pending = std::mem::take(&mut *self.pending_refs.write().unwrap());
         let extents = std::mem::take(&mut *self.extents.write().unwrap());
-        let gives = std::mem::take(&mut *self.gives.write().unwrap());
+        let jvm_files = std::mem::take(&mut *self.jvm_files.write().unwrap());
         let modules = std::mem::take(&mut *self.modules.write().unwrap());
         let go_files = std::mem::take(&mut *self.go_files.write().unwrap());
         let rust_files = std::mem::take(&mut *self.rust_files.write().unwrap());
@@ -334,48 +334,27 @@ impl AstIndex {
             added.entry(symbol).or_default().extend(names);
         }
 
-        let mut kept: Vec<(String, (Vec<String>, bool))> = Vec::new();
-        let mut no_tests: Vec<String> = Vec::new();
-        let is_jvm = |file: &str| Self::JVM.contains(&Self::extension_of(file));
-        if extents.keys().any(|file| is_jvm(file)) {
-            let above = self.type_hierarchy.read().unwrap();
-            let tree = Tree::of(&nodes, &known, &gives, &above);
-            no_tests = tree.only_hold_tests();
-            let files = extents.keys().filter(|file| is_jvm(file));
-            let keys = files.filter_map(|file| file_syms.get(file)).flatten();
-            let found: Vec<_> = keys.filter_map(|key| nodes.get_key_value(key)).collect();
-            // On one thread this took longer than reading all files.
-            kept = found
-                .into_par_iter()
-                .map(|(key, node)| (key.clone(), tree.known_names(key, &node.dependencies)))
-                .collect();
-
-            // The first of those whose calls give too much has all that any call gives,
-            // and the others have what it has.
-            let ran_out = kept.iter().filter(|(_, (_, is_all))| !is_all);
-            if let Some(first) = ran_out.map(|(key, _)| key.clone()).min() {
-                for (key, (names, is_all)) in &mut kept {
-                    if *key == first {
-                        let own: HashSet<String> = names.iter().cloned().collect();
-                        let given = tree.all_given().into_iter();
-                        let given = given.filter(|name| *name != first && !own.contains(*name));
-                        names.extend(given.map(str::to_string));
-                    } else if !*is_all {
-                        names.push(format!("{first}::"));
-                    }
+        if !jvm_files.is_empty() {
+            let hierarchy = self.type_hierarchy.read().unwrap();
+            let settled = jvm_names::settle(&nodes, &jvm_files, &file_syms, &hierarchy);
+            drop(hierarchy);
+            for (key, names) in settled.dependencies {
+                if let Some(node) = nodes.get_mut(&key) {
+                    node.dependencies = names;
                 }
             }
-        }
-        for (key, (names, _)) in kept {
-            if let Some(node) = nodes.get_mut(&key) {
-                node.dependencies = names;
+            for key in settled.only_hold_tests {
+                if let Some(node) = nodes.get_mut(&key) {
+                    node.kind = "class".to_string();
+                }
             }
-        }
-
-        for key in no_tests {
-            if let Some(node) = nodes.get_mut(&key) {
-                node.kind = "class".to_string();
-            }
+            let turned = |pairs: &[(String, String)]| -> Vec<(String, String)> {
+                pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect()
+            };
+            Self::add_all(&self.interface_implementors, turned(&settled.extends));
+            Self::add_all(&self.type_hierarchy, settled.extends);
+            Self::add_all(&self.di_consumers, turned(&settled.injected));
+            Self::add_all(&self.di_providers, settled.injected);
         }
 
         for (symbol, names) in added {
@@ -439,11 +418,17 @@ impl AstIndex {
 
     /// What a caller can write to mean the symbol with this key: the key, its
     /// last name, and for what runs without being named the name of its type. Nobody
-    /// writes `__init__` or `__enter__`.
+    /// writes `__init__` or `__enter__`. What is in a Java type goes by that type, whose
+    /// key a caller there has.
     pub(crate) fn names_of(key: &str) -> Vec<&str> {
         let mut names = vec![key];
+        if let Some((of, _)) = key.split_once("::")
+            && !Self::is_file_keyed(of)
+        {
+            names.push(of);
+        }
         let simple = Self::simple_name_of(key);
-        if simple != key {
+        if !names.contains(&simple) {
             names.push(simple);
         }
         if let Some((of, last)) = key.rsplit_once("::")

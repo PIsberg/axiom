@@ -651,7 +651,9 @@ fn java_records_sealed_classes_generic_returns_and_junit5_annotations_are_indexe
         "sealed class ServiceSuite indexed: {symbols:?}"
     );
     assert!(
-        index.get_symbol("com.example.service.TokenPair").is_some(),
+        index
+            .get_symbol("com.example.service.ServiceSuite.TokenPair")
+            .is_some(),
         "record TokenPair indexed: {symbols:?}"
     );
     assert!(
@@ -701,22 +703,26 @@ fn java_nested_and_inner_classes_are_scoped_hierarchically() {
         "Outer indexed: {symbols:?}"
     );
     assert!(
-        index.get_symbol("com.example.model.NestedConfig").is_some(),
+        index
+            .get_symbol("com.example.model.Outer.NestedConfig")
+            .is_some(),
         "NestedConfig indexed: {symbols:?}"
     );
     assert!(
         index
-            .get_symbol("com.example.model.NestedConfig::getEndpoint")
+            .get_symbol("com.example.model.Outer.NestedConfig::getEndpoint")
             .is_some(),
         "NestedConfig::getEndpoint indexed: {symbols:?}"
     );
     assert!(
-        index.get_symbol("com.example.model.InnerWorker").is_some(),
+        index
+            .get_symbol("com.example.model.Outer.InnerWorker")
+            .is_some(),
         "InnerWorker indexed: {symbols:?}"
     );
     assert!(
         index
-            .get_symbol("com.example.model.InnerWorker::doWork")
+            .get_symbol("com.example.model.Outer.InnerWorker::doWork")
             .is_some(),
         "InnerWorker::doWork indexed: {symbols:?}"
     );

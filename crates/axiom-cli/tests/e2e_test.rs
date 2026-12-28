@@ -739,7 +739,7 @@ public class ConcurrencyRunnerTest {
     // 2. Verify nested interface unwrap is indexed under ContentionBarrier
     assert!(
         ast_index
-            .get_symbol("se.deversity.asynctest.runner.ContentionBarrier::unwrap")
+            .get_symbol("se.deversity.asynctest.runner.ConcurrencyRunner.ContentionBarrier::unwrap")
             .is_some()
     );
 
@@ -752,7 +752,9 @@ public class ConcurrencyRunnerTest {
     );
     assert!(
         ast_index
-            .get_symbol("se.deversity.asynctest.runner.ContentionBarrier::buildMultiFailureError")
+            .get_symbol(
+                "se.deversity.asynctest.runner.ConcurrencyRunner.ContentionBarrier::buildMultiFailureError"
+            )
             .is_none()
     );
     assert!(

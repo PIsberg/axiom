@@ -103,7 +103,7 @@ public class SqlUserRepositoryTest {
     );
 
     let supertypes = index.get_supertypes("SqlUserRepository");
-    assert!(supertypes.contains(&"UserRepository".to_string()));
+    assert_eq!(supertypes, ["com.example.repo.UserRepository"]);
 
     // Verify blast radius of interface includes the test for the implementing class
     let radius = index.compute_blast_radius("com.example.repo.UserRepository", 3);

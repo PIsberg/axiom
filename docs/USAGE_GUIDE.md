@@ -194,11 +194,13 @@ answers that one.
 
 Two mechanisms, and which one applies depends on the language.
 
-Java, Kotlin and Scala symbols are keyed by package, `pkg.Class::method`, and
-each method has edges of its own: what its code mentions, what the helpers, fields
+Java, Kotlin and Scala symbols are keyed by package, `pkg.Class::method`, with the types
+around a nested one, `pkg.Outer.Inner::method`, and each method has edges of its own: what its code mentions, what the helpers, fields
 and nested types it uses in the same file mention, and the types that its calls
 return, so a test calling `ctx.sharedRaceConditionDetector()` still reaches
-`RaceConditionDetector`. A test also has what runs before and after it. A test
+`RaceConditionDetector`. The name of a type means what the imports, the package and the
+types around it say, and a full name in a string, as in `Class.forName("a.Gate")`, means
+that type. A test also has what runs before and after it. A test
 class is listed only when it runs tests the index does not have one by one: those
 it inherits, or the cases of a ScalaTest or Kotest spec.
 
@@ -234,11 +236,11 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 `com.example.GateTest::opens when it is deep`, and a ScalaTest or Kotest spec is one
 test, its class.
 
-Measured on this repository on 2026-12-27 with
-`.github/scripts/blast_radius_stats.py`, 1912 non-test symbols against 653 tests at
-depth 1: 514 symbols reach at least one test, and those select a mean of 6.1 and
-a median of 3, pruning a mean of 99.1% and a median of 99.5%. Mean pairwise
-Jaccard overlap between two symbols' answers is 0.01. The 1,398 symbols that reach
+Measured on this repository on 2026-12-28 with
+`.github/scripts/blast_radius_stats.py`, 1975 non-test symbols against 670 tests at
+depth 1: 522 symbols reach at least one test, and those select a mean of 6.1 and
+a median of 3, pruning a mean of 99.1% and a median of 99.6%. Mean pairwise
+Jaccard overlap between two symbols' answers is below 0.01. The 1,453 symbols that reach
 no test are the honest answer for what nothing exercises directly, not a claim that
 changing one is safe.
 

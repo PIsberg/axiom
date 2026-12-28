@@ -1,0 +1,857 @@
+//! What the name of a type means in Java, Kotlin and Scala.
+//!
+//! Types used to go by their last name. A private record called `Path` in one test then
+//! stood for `java.nio.file.Path`, and whoever reads a file was linked with whoever uses
+//! that test (#160). A name means here what the language lets it mean: these pin that it
+//! means no more than that, and, in the same trees, that nothing that is meant is missed.
+
+mod common;
+
+use common::{indexed, selected};
+
+/// A test of `body` in package `c`, with these lines above its class.
+fn test_file(name: &str, imports: &str, body: &str) -> (String, String) {
+    (
+        format!("src/test/java/c/{name}.java"),
+        format!("package c;\n\n{imports}\n\nclass {name} {{\n{body}\n}}\n"),
+    )
+}
+
+/// Which of the types that are asked about lead to a test with this in it. Its class is not
+/// called after one of them: where nothing else leads to a test, its name is enough.
+fn meant(files: &[(&str, &str)], imports: &str, body: &str, of: &[&str]) -> Vec<String> {
+    let (path, source) = test_file("NamesTest", imports, body);
+    let mut files = files.to_vec();
+    files.push((&path, &source));
+    let index = indexed(&files);
+    let is_meant = |of: &&&str| {
+        assert!(index.get_symbol(of).is_some(), "{of} is not in the index");
+        let tests = selected(&index, of, 1);
+        tests.iter().any(|test| test.starts_with("c.NamesTest"))
+    };
+    of.iter()
+        .filter(is_meant)
+        .map(|of| of.to_string())
+        .collect()
+}
+
+/// The way that linked most of async-test-lib.
+#[test]
+fn a_nested_record_is_not_what_another_file_imports() {
+    let index = indexed(&[
+        (
+            "src/test/java/a/CoverageTest.java",
+            "package a;\n\nclass CoverageTest {\n    private record Path(int depth) {}\n\n    @Test\n    void covers() { new Path(1).depth(); }\n}\n",
+        ),
+        (
+            "src/test/java/a/FilesTest.java",
+            "package a;\n\nimport java.nio.file.Path;\n\nclass FilesTest {\n    @Test\n    void reads() { Path.of(\"x\"); }\n}\n",
+        ),
+        (
+            "src/test/java/a/StarTest.java",
+            "package a;\n\nimport java.nio.file.*;\n\nclass StarTest {\n    @Test\n    void reads() { Path.of(\"x\"); }\n}\n",
+        ),
+    ]);
+    for depth in 1..4 {
+        assert_eq!(
+            selected(&index, "a.CoverageTest.Path", depth),
+            ["a.CoverageTest::covers"],
+            "depth {depth}"
+        );
+    }
+    let all = index.tests_reaching(["a.CoverageTest.Path"]);
+    assert_eq!(Vec::from_iter(all), ["a.CoverageTest::covers"]);
+}
+
+/// Three types of one name in three packages, and one inside another type.
+const GATES: [(&str, &str); 5] = [
+    (
+        "src/main/java/a/Gate.java",
+        "package a;\n\npublic class Gate {\n    public static final int MOST = 3;\n    public static int count() { return 1; }\n    public static class Key {}\n}\n",
+    ),
+    (
+        "src/main/java/b/Gate.java",
+        "package b;\n\npublic class Gate {\n    public static class Key {}\n}\n",
+    ),
+    (
+        "src/main/java/d/e/Gate.java",
+        "package d.e;\n\npublic class Gate {}\n",
+    ),
+    (
+        "src/main/java/b/Yard.java",
+        "package b;\n\npublic class Yard {\n    public static class Gate {}\n    public static class Fence extends a.Gate {}\n}\n",
+    ),
+    (
+        "src/main/java/b/Iron.java",
+        "package b;\n\npublic class Iron extends Yard {}\n",
+    ),
+];
+
+#[test]
+fn a_name_means_what_java_lets_it_mean() {
+    let of = [
+        "a.Gate",
+        "b.Gate",
+        "d.e.Gate",
+        "b.Yard.Gate",
+        "a.Gate.Key",
+        "b.Gate.Key",
+    ];
+    let cases: [(&str, &str, &str, &[&str]); 18] = [
+        (
+            "an import",
+            "import a.Gate;",
+            "@Test void it() { new Gate(); }",
+            &["a.Gate"],
+        ),
+        (
+            "a star",
+            "import b.*;",
+            "@Test void it() { new Gate(); }",
+            &["b.Gate"],
+        ),
+        (
+            "two stars",
+            "import java.util.*;\nimport d.e.*;",
+            "@Test void it() { new Gate(); }",
+            &["d.e.Gate"],
+        ),
+        (
+            "nothing that brings it",
+            "import java.util.List;",
+            "@Test void it() { new Gate(); }",
+            &[],
+        ),
+        (
+            "an import from elsewhere",
+            "import org.other.Gate;",
+            "@Test void it() { new Gate(); }",
+            &[],
+        ),
+        (
+            "all of its name",
+            "",
+            "@Test void it() { new d.e.Gate(); }",
+            &["d.e.Gate"],
+        ),
+        (
+            "all of its name in lines",
+            "",
+            "@Test void it() { new d\n .e\n .Gate(); }",
+            &["d.e.Gate"],
+        ),
+        (
+            "the type around it",
+            "import b.Yard;",
+            "@Test void it() { new Yard.Gate(); }",
+            &["b.Yard.Gate"],
+        ),
+        (
+            "an import of a type in it",
+            "import b.Yard.Gate;",
+            "@Test void it() { new Gate(); }",
+            &["b.Yard.Gate"],
+        ),
+        (
+            "all that is in a type",
+            "import b.Yard.*;",
+            "@Test void it() { new Gate(); }",
+            &["b.Yard.Gate"],
+        ),
+        (
+            "the same for static",
+            "import static b.Yard.*;",
+            "@Test void it() { new Gate(); }",
+            &["b.Yard.Gate"],
+        ),
+        (
+            "a type below the one around it",
+            "import b.Iron;",
+            "@Test void it() { new Iron.Gate(); }",
+            &["b.Yard.Gate"],
+        ),
+        (
+            "an import by a type below",
+            "import b.Iron.Gate;",
+            "@Test void it() { new Gate(); }",
+            &["b.Yard.Gate"],
+        ),
+        (
+            "two in one name",
+            "",
+            "@Test void it() { new a.Gate.Key(); }",
+            &["a.Gate", "a.Gate.Key"],
+        ),
+        (
+            "one of two of a name",
+            "import b.Gate;",
+            "@Test void it() { new Gate.Key(); }",
+            &["b.Gate", "b.Gate.Key"],
+        ),
+        (
+            "a method that is imported",
+            "import static a.Gate.count;",
+            "@Test void it() { check(count()); }",
+            &["a.Gate"],
+        ),
+        (
+            "a constant that is imported",
+            "import static a.Gate.MOST;",
+            "@Test void it() { check(MOST); }",
+            &["a.Gate"],
+        ),
+        (
+            "a class without a name",
+            "import b.Yard;",
+            "@Test void it() { run(new Yard() { Object x() { return new Gate(); } }); }",
+            &["b.Yard.Gate"],
+        ),
+    ];
+    for (how, imports, body, expected) in cases {
+        assert_eq!(meant(&GATES, imports, body, &of), expected, "{how}");
+    }
+}
+
+/// `Class.forName`, `@MethodSource`, a weaver that puts calls into bytecode: each has the name of
+/// a type in a string, and nothing else in the source says so.
+#[test]
+fn a_string_can_name_a_type() {
+    let of = [
+        "a.Gate",
+        "b.Gate",
+        "d.e.Gate",
+        "b.Yard.Gate",
+        "b.Yard.Fence",
+        "a.Gate.Key",
+    ];
+    let cases: [(&str, &str, &[&str]); 13] = [
+        (
+            "all of its name",
+            "@Test void it() { load(\"a.Gate\"); }",
+            &["a.Gate"],
+        ),
+        (
+            "as bytecode has it",
+            "@Test void it() { load(\"d/e/Gate\"); }",
+            &["d.e.Gate"],
+        ),
+        (
+            "as a descriptor has it",
+            "@Test void it() { load(\"(ILa/Gate;)V\"); }",
+            &["a.Gate"],
+        ),
+        (
+            "one in another",
+            "@Test void it() { load(\"b.Yard$Gate\"); }",
+            &["b.Yard.Gate"],
+        ),
+        (
+            "a method of it",
+            "@Test @MethodSource(\"a.Gate#count\") void it(int i) {}",
+            &["a.Gate"],
+        ),
+        (
+            "a member of it",
+            "@Test void it() { load(\"a.Gate.count\"); }",
+            &["a.Gate"],
+        ),
+        (
+            "in a sentence",
+            "@Test void it() { is(\"No a.Gate is open\"); }",
+            &["a.Gate"],
+        ),
+        (
+            "by a constant",
+            "static final String AT = \"a.Gate\";\n@Test void it() { load(AT); }",
+            &["a.Gate"],
+        ),
+        (
+            "put together",
+            "@Test void it() { load(ROOT + \"Fence\"); }",
+            &["b.Yard.Fence"],
+        ),
+        (
+            "put together with a dot",
+            "@Test void it() { load(ROOT + \".Gate\"); }",
+            &["a.Gate", "b.Gate", "d.e.Gate", "b.Yard.Gate"],
+        ),
+        (
+            "a word",
+            "@Test void it() { is(\"Gate\"); is(\"The Gate\", 1 + \"Gate is\", 1 + \"Gate.\"); }",
+            &[],
+        ),
+        (
+            "of no package here",
+            "@Test void it() { load(\"x.Gate\"); load(\"/a.b/Gate\"); }",
+            &[],
+        ),
+        (
+            "in a comment",
+            "@Test void it() { /* \"a.Gate\" */ run(); // \"a.Gate\"\n }",
+            &[],
+        ),
+    ];
+    for (how, body, expected) in cases {
+        assert_eq!(meant(&GATES, "", body, &of), expected, "{how}");
+    }
+}
+
+/// Nothing is called on a type that only a string names, so what its methods give is not what
+/// the calls beside it give.
+#[test]
+fn nothing_is_called_on_what_a_string_names() {
+    let files = [
+        (
+            "src/main/java/a/Gate.java",
+            "package a;\n\npublic class Gate {\n    public Lock open() { return null; }\n}\n",
+        ),
+        (
+            "src/main/java/a/Lock.java",
+            "package a;\n\npublic class Lock {}\n",
+        ),
+    ];
+    let of = ["a.Gate", "a.Lock"];
+    let by_string = "@Test void it() { load(\"a.Gate\"); door.open(); }";
+    assert_eq!(meant(&files, "", by_string, &of), ["a.Gate"]);
+    let by_name = "@Test void it() { new a.Gate().open(); }";
+    assert_eq!(meant(&files, "", by_name, &of), of);
+}
+
+/// What a type inherits has a name in it, and one of its own package needs no import.
+#[test]
+fn a_name_means_what_the_types_around_it_have() {
+    let mut files = GATES.to_vec();
+    files.extend([
+        (
+            "src/test/java/c/Gate.java",
+            "package c;\n\nclass Gate {}\n",
+        ),
+        (
+            "src/test/java/c/YardTest.java",
+            "package c;\n\nclass YardTest extends b.Iron {\n    @Test void inherits() { new Gate(); }\n\n    @Nested\n    class Inside {\n        @Test void too() { new Gate(); }\n    }\n}\n",
+        ),
+        (
+            "src/test/java/c/OwnTest.java",
+            "package c;\n\nimport b.*;\n\nclass OwnTest {\n    @Test void own() { new Gate(); }\n}\n",
+        ),
+        (
+            "src/test/java/c/HelperTest.java",
+            "package c;\n\nimport a.Gate;\n\nclass HelperTest {\n    @Test void helped() { help(); }\n    static class Helper {\n        static class Lock {}\n        static void help() { new Lock(); }\n    }\n}\n",
+        ),
+        (
+            "src/main/java/a/Lock.java",
+            "package a;\n\nclass Lock {}\n",
+        ),
+    ]);
+    let index = indexed(&files);
+    let tests = |of: &str| selected(&index, of, 1);
+    let inherits = ["c.YardTest.Inside::too", "c.YardTest::inherits"];
+    assert_eq!(tests("b.Yard.Gate"), inherits);
+    assert!(tests("c.Gate").contains(&"c.OwnTest::own".to_string()));
+    assert_eq!(tests("c.HelperTest.Helper.Lock"), ["c.HelperTest::helped"]);
+    for other in ["a.Gate", "a.Lock", "d.e.Gate"] {
+        assert!(tests(other).is_empty(), "{other}");
+    }
+}
+
+/// What a call gives is named in the file that declares it, with the imports of that one.
+#[test]
+fn what_a_call_gives_is_a_name_in_another_file() {
+    let index = indexed(&[
+        (
+            "src/main/java/a/Door.java",
+            "package a;\n\nimport x.Report;\n\npublic class Door {\n    public Report check() { return null; }\n    public y.Verdict judge() { return null; }\n    public Lock lock() { return null; }\n    public static class Lock {}\n}\n",
+        ),
+        (
+            "src/main/java/x/Report.java",
+            "package x;\n\npublic class Report {}\n",
+        ),
+        (
+            "src/main/java/y/Report.java",
+            "package y;\n\npublic class Report {}\n",
+        ),
+        (
+            "src/main/java/x/Verdict.java",
+            "package x;\n\npublic class Verdict {}\n",
+        ),
+        (
+            "src/main/java/y/Verdict.java",
+            "package y;\n\npublic class Verdict {}\n",
+        ),
+        (
+            "src/main/java/y/Lock.java",
+            "package y;\n\npublic class Lock {}\n",
+        ),
+        (
+            "src/test/java/c/DoorTest.java",
+            "package c;\n\nimport a.Door;\nimport y.*;\n\nclass DoorTest {\n    @Test void checks() { new Door().check(); }\n    @Test void judges() { new Door().judge(); }\n    @Test void locks() { new Door().lock(); }\n}\n",
+        ),
+    ]);
+    let cases: [(&str, &[&str]); 6] = [
+        ("x.Report", &["c.DoorTest::checks"]),
+        ("y.Report", &[]),
+        ("x.Verdict", &[]),
+        ("y.Verdict", &["c.DoorTest::judges"]),
+        ("a.Door.Lock", &["c.DoorTest::locks"]),
+        ("y.Lock", &[]),
+    ];
+    for (of, expected) in cases {
+        assert_eq!(selected(&index, of, 1), expected, "{of}");
+    }
+}
+
+/// A class extends one type and not each of that name, and is injected with one.
+#[test]
+fn a_type_above_is_one_type() {
+    let index = indexed(&[
+        (
+            "src/main/java/a/Handler.java",
+            "package a;\n\npublic interface Handler {}\n",
+        ),
+        (
+            "src/main/java/b/Handler.java",
+            "package b;\n\npublic interface Handler {}\n",
+        ),
+        (
+            "src/main/java/b/Runnable.java",
+            "package b;\n\npublic interface Runnable {}\n",
+        ),
+        (
+            "src/main/java/c/Open.java",
+            "package c;\n\nimport a.Handler;\n\npublic class Open implements Handler, Runnable, java.io.Closeable {}\n",
+        ),
+        (
+            "src/main/java/c/Shut.java",
+            "package c;\n\npublic class Shut implements b.Handler {}\n",
+        ),
+        (
+            "src/main/java/d/Desk.java",
+            "package d;\n\nimport b.Handler;\n\n@Component\npublic class Desk {\n    @Autowired private Handler handler;\n}\n",
+        ),
+        (
+            "src/test/java/d/DeskTest.java",
+            "package d;\n\nclass DeskTest {\n    @Test void stands() { new Desk(); }\n}\n",
+        ),
+    ]);
+    let sorted = |mut names: Vec<String>| {
+        names.sort();
+        names
+    };
+    assert_eq!(sorted(index.get_implementors("a.Handler")), ["c.Open"]);
+    assert_eq!(sorted(index.get_implementors("b.Handler")), ["c.Shut"]);
+    assert!(index.get_implementors("b.Runnable").is_empty());
+    // A name on its own stands for all that have it.
+    assert_eq!(
+        sorted(index.get_implementors("Handler")),
+        ["c.Open", "c.Shut"]
+    );
+    let above = sorted(index.get_supertypes("c.Open"));
+    assert!(above.contains(&"a.Handler".to_string()), "{above:?}");
+    assert!(
+        above.contains(&"java.io.Closeable".to_string()),
+        "{above:?}"
+    );
+    // What implements the one that is injected can be behind it.
+    let test = ["d.DeskTest::stands"];
+    assert_eq!(Vec::from_iter(index.tests_reaching(["c.Shut"])), test);
+    assert!(index.tests_reaching(["c.Open"]).is_empty());
+}
+
+/// What is injected is known by a type from outside the tree as well, however each of the
+/// two files brings it in, and also when a type of the tree has the same last name.
+#[test]
+fn a_type_from_outside_joins_who_has_it_with_who_wants_it() {
+    let index = indexed(&[
+        (
+            "src/main/java/z/Clock.java",
+            "package z;\n\npublic class Clock {}\n",
+        ),
+        (
+            "src/main/java/a/Quartz.java",
+            "package a;\n\nimport java.time.*;\n\npublic class Quartz extends Clock {}\n",
+        ),
+        (
+            "src/main/java/b/Desk.java",
+            "package b;\n\nimport java.time.Clock;\n\n@Component\npublic class Desk {\n    @Autowired private Clock clock;\n}\n",
+        ),
+        (
+            "src/test/java/b/DeskTest.java",
+            "package b;\n\nclass DeskTest {\n    @Test void ticks() { new Desk(); }\n}\n",
+        ),
+    ]);
+    let test = ["b.DeskTest::ticks"];
+    assert_eq!(Vec::from_iter(index.tests_reaching(["a.Quartz"])), test);
+    assert!(index.tests_reaching(["z.Clock"]).is_empty());
+}
+
+/// Two types of one name in two types of one package were one symbol.
+#[test]
+fn the_key_of_a_nested_type_has_the_types_around_it() {
+    let index = indexed(&[
+        (
+            "src/main/java/a/Door.java",
+            "package a;\n\npublic class Door {\n    public static class Builder {\n        Builder() {}\n        Door build() { return null; }\n        static class Step { void go() {} }\n    }\n}\n",
+        ),
+        (
+            "src/main/java/a/Gate.java",
+            "package a;\n\npublic class Gate {\n    public static class Builder {\n        Gate build() { return null; }\n    }\n}\n",
+        ),
+        (
+            "src/main/kotlin/a/Shop.kt",
+            "package a\n\nclass Shop {\n    companion object {\n        fun open() = Shop()\n        class Sign\n    }\n    object Till { fun count() = 1 }\n}\n",
+        ),
+        (
+            "src/main/scala/a/Yard.scala",
+            "package a\n\nobject Yard {\n  case class Fence(height: Int)\n  class Post { def stand() = 1 }\n}\n",
+        ),
+    ]);
+    let keys = index.symbol_paths();
+    for key in [
+        "a.Door.Builder",
+        "a.Door.Builder::Builder",
+        "a.Door.Builder::build",
+        "a.Door.Builder.Step::go",
+        "a.Gate.Builder::build",
+        "a.Shop::open",
+        "a.Shop.Sign",
+        "a.Shop.Till::count",
+        "a.Yard.Fence",
+        "a.Yard.Post::stand",
+    ] {
+        assert!(keys.iter().any(|k| k == key), "{key} is not in {keys:?}");
+    }
+    assert!(!keys.iter().any(|key| key.starts_with("a.Builder")));
+    // The last part of a key is enough to ask for it, as long as only one has it.
+    let step = index.get_symbol("Step::go").expect("one of that name");
+    assert_eq!(step.symbol_path, "a.Door.Builder.Step::go");
+    assert_eq!(index.candidates_for("Builder::build").len(), 2);
+}
+
+const SHAPES: [(&str, &str); 3] = [
+    (
+        "src/main/kotlin/a/Shapes.kt",
+        "package a\n\nsealed class Shape {\n    class Circle : Shape()\n    companion object {\n        class Unit\n    }\n}\n\nclass Circle\n",
+    ),
+    (
+        "src/main/kotlin/b/Circle.kt",
+        "package b\n\nclass Circle\n\nclass Shape {\n    class Circle\n}\n",
+    ),
+    (
+        "src/main/kotlin/b/Bent.kt",
+        "package b\n\nopen class Bent : a.Shape()\n",
+    ),
+];
+
+#[test]
+fn a_name_means_what_kotlin_lets_it_mean() {
+    let of = ["a.Circle", "a.Shape.Circle", "b.Circle", "b.Shape.Circle"];
+    let cases: [(&str, &str, &str, &[&str]); 8] = [
+        ("an import", "import a.Circle", "Circle()", &["a.Circle"]),
+        (
+            "another name",
+            "import b.Circle as Round",
+            "Round()",
+            &["b.Circle"],
+        ),
+        (
+            "another name leaves the first",
+            "import b.Circle as Round",
+            "Circle()",
+            &[],
+        ),
+        ("a star", "import b.*", "Circle()", &["b.Circle"]),
+        (
+            "the type around it",
+            "import a.Shape",
+            "Shape.Circle()",
+            &["a.Shape.Circle"],
+        ),
+        (
+            "all of its name",
+            "",
+            "a.Shape.Circle()",
+            &["a.Shape.Circle"],
+        ),
+        (
+            "a type from elsewhere",
+            "import org.other.Circle",
+            "Circle()",
+            &[],
+        ),
+        (
+            "all that is in a type",
+            "import b.Shape.*",
+            "Circle()",
+            &["b.Shape.Circle"],
+        ),
+    ];
+    for (how, import, code, expected) in cases {
+        let source = format!(
+            "package c\n\n{import}\n\nclass NamesTest {{\n    @Test\n    fun it() {{ check({code}) }}\n}}\n"
+        );
+        let mut files = SHAPES.to_vec();
+        files.push(("src/test/kotlin/c/NamesTest.kt", &source));
+        let index = indexed(&files);
+        let is_meant = |of: &&&str| !selected(&index, of, 1).is_empty();
+        let found: Vec<&&str> = of.iter().filter(is_meant).collect();
+        assert_eq!(found, expected.iter().collect::<Vec<_>>(), "{how}");
+    }
+}
+
+/// In Scala an import can start from where it stands, and a package has what is in those
+/// around it. Where none of the rules here find a name, it means all that have it.
+#[test]
+fn a_name_means_what_scala_lets_it_mean() {
+    let files = [
+        (
+            "src/main/scala/a/Gate.scala",
+            "package a\n\nclass Gate\n\nobject Gates {\n  class Lock\n}\n",
+        ),
+        (
+            "src/main/scala/a/model/User.scala",
+            "package a.model\n\nclass User\nclass Gate\n",
+        ),
+        (
+            "src/main/scala/b/User.scala",
+            "package b\n\nclass User\nclass Gate\n",
+        ),
+    ];
+    let of = [
+        "a.Gate",
+        "a.Gates.Lock",
+        "a.model.User",
+        "a.model.Gate",
+        "b.User",
+        "b.Gate",
+    ];
+    let cases: [(&str, &str, &str, &str, &[&str]); 9] = [
+        (
+            "an import",
+            "package c",
+            "import b.User",
+            "new User",
+            &["b.User"],
+        ),
+        ("a star", "package c", "import b._", "new User", &["b.User"]),
+        (
+            "a star of Scala 3",
+            "package c",
+            "import b.*",
+            "new User",
+            &["b.User"],
+        ),
+        (
+            "another name",
+            "package c",
+            "import b.{User => Person}",
+            "new Person",
+            &["b.User"],
+        ),
+        (
+            "a package around it",
+            "package a\npackage core",
+            "",
+            "new Gate",
+            &["a.Gate"],
+        ),
+        (
+            "an import from where it is",
+            "package a\npackage core",
+            "import model.User",
+            "new User",
+            &["a.model.User"],
+        ),
+        (
+            "a package that is imported",
+            "package c",
+            "import a.model",
+            "new model.User",
+            &["a.model.User"],
+        ),
+        (
+            "what an object has",
+            "package c",
+            "import a.Gates._",
+            "new Lock",
+            &["a.Gates.Lock"],
+        ),
+        (
+            "a value that has it",
+            "package c",
+            "",
+            "new User",
+            &["a.model.User", "b.User"],
+        ),
+    ];
+    for (how, package, import, code, expected) in cases {
+        let source = format!(
+            "{package}\n\n{import}\n\nclass NamesTest {{\n  @Test def it() = {{ check({code}) }}\n}}\n"
+        );
+        let mut files = files.to_vec();
+        files.push(("src/test/scala/c/NamesTest.scala", &source));
+        let index = indexed(&files);
+        let is_meant = |of: &&&str| !selected(&index, of, 1).is_empty();
+        let found: Vec<&&str> = of.iter().filter(is_meant).collect();
+        assert_eq!(found, expected.iter().collect::<Vec<_>>(), "{how}");
+    }
+}
+
+/// `import module` brings all packages of a module, and no file here says which those are.
+#[test]
+fn a_name_from_a_module_can_be_any_of_that_name() {
+    let index = indexed(&[
+        (
+            "src/main/java/a/Gate.java",
+            "package a;\n\npublic class Gate {}\n",
+        ),
+        (
+            "src/main/java/b/Door.java",
+            "package b;\n\npublic class Door {}\n",
+        ),
+        (
+            "src/test/java/c/NamesTest.java",
+            "package c;\n\nimport module my.gates;\nimport org.other.Door;\n\nclass NamesTest {\n    @Test void it() { new Gate(); new Door(); }\n}\n",
+        ),
+    ]);
+    assert_eq!(selected(&index, "a.Gate", 1), ["c.NamesTest::it"]);
+    assert!(selected(&index, "b.Door", 1).is_empty());
+}
+
+/// A service file writes the name that the JVM has for a type in another.
+#[test]
+fn a_service_is_found_by_all_of_its_name() {
+    let index = indexed(&[
+        (
+            "src/main/java/a/Codecs.java",
+            "package a;\n\npublic class Codecs {\n    public interface Codec {}\n    static class Plain implements Codec {}\n    static Object load() { return ServiceLoader.load(Codec.class); }\n}\n",
+        ),
+        (
+            "src/main/java/b/Plain.java",
+            "package b;\n\npublic class Plain {}\n",
+        ),
+        (
+            "src/test/java/a/CodecsTest.java",
+            "package a;\n\nclass CodecsTest {\n    @Test void loads() { Codecs.load(); }\n}\n",
+        ),
+        (
+            "src/test/java/a/OtherTest.java",
+            "package a;\n\nclass OtherTest {\n    @Test void other() { check(1); }\n}\n",
+        ),
+    ]);
+    index.provides("a.Codecs$Codec", ["a.Codecs$Plain"]);
+    let tests = index.tests_reaching(["a.Codecs.Plain"]);
+    assert_eq!(Vec::from_iter(tests), ["a.CodecsTest::loads"]);
+    assert!(index.tests_reaching(["b.Plain"]).is_empty());
+}
+
+/// An edit that brings in a type of the same name changes what the others mean by it.
+#[test]
+fn a_type_that_is_new_takes_over_its_name() {
+    let test = (
+        "src/test/java/b/NamesTest.java",
+        "package b;\n\nimport a.*;\n\nclass NamesTest {\n    @Test void it() { new Gate(); }\n}\n",
+    );
+    let gate = (
+        "src/main/java/a/Gate.java",
+        "package a;\n\npublic class Gate {}\n",
+    );
+    let own = ("src/main/java/b/Gate.java", "package b;\n\nclass Gate {}\n");
+    let before = indexed(&[test, gate]);
+    assert_eq!(selected(&before, "a.Gate", 1), ["b.NamesTest::it"]);
+    let after = indexed(&[test, gate, own]);
+    assert_eq!(selected(&after, "b.Gate", 1), ["b.NamesTest::it"]);
+    assert!(
+        after
+            .differs_from(&before)
+            .contains(&"b.NamesTest::it".to_string())
+    );
+}
+
+/// Many types of one name in one file, and many who mention it.
+#[test]
+fn many_types_of_one_name_are_not_kept_for_each_who_mentions_it() {
+    const MANY: usize = 2_000;
+    let types: String = (0..MANY)
+        .map(|i| format!("    static class T{i} {{ static class Key {{}} void m{i}() {{ new Key(); all(); }} }}\n"))
+        .collect();
+    let calls: String = (0..MANY).map(|i| format!("m{i}(); ")).collect();
+    let index = indexed(&[(
+        "src/test/java/a/AllTest.java",
+        &format!(
+            "package a;\n\nclass AllTest {{\n{types}    static void all() {{ {calls} }}\n    @Test void it() {{ all(); }}\n}}\n"
+        ),
+    )]);
+    let kept: usize = index
+        .list_symbols()
+        .iter()
+        .map(|n| n.dependencies.len())
+        .sum();
+    assert!(kept < 5_000_000, "{kept} dependencies");
+    for i in [0, MANY / 2, MANY - 1] {
+        let key = format!("a.AllTest.T{i}.Key");
+        assert!(!index.tests_reaching([key.as_str()]).is_empty(), "{key}");
+    }
+}
+
+/// A hundred types for a name are kept. For each name of a long file they are not, and the
+/// way to a test is there all the same.
+#[test]
+fn many_names_that_mean_many_types_do_not_multiply() {
+    let count = |many: usize, one: &str, between: &str| {
+        let all = (0..many).map(|i| one.replace('#', &i.to_string()));
+        all.collect::<Vec<_>>().join(between)
+    };
+    let holders = |many: usize| {
+        let holder = |i| format!("interface S{i} {{ {} }}\n", count(200, "class N# {}", " "));
+        (0..many).map(holder).collect::<String>()
+    };
+    let nested = "class L0123456789 {\n".repeat(40);
+    let shapes = [
+        // What many methods mention.
+        format!(
+            "{}class AllTest implements {} {{\n{}\n@Test void it() {{ N7 last; }}\n}}",
+            holders(100),
+            count(100, "S#", ", "),
+            count(
+                500,
+                &format!("void m() {{ {} }}", count(200, "N# a;", " ")),
+                "\n"
+            )
+            .split("void m()")
+            .enumerate()
+            .map(|(i, part)| if i == 0 {
+                part.into()
+            } else {
+                format!("void m{i}(){part}")
+            })
+            .collect::<String>(),
+        ),
+        // What is found in a type around them.
+        format!(
+            "class AllTest {{\n{}class T implements {} {{}}\n{}\n@Test void it() {{ T.N7 last; }}\n}}",
+            holders(150),
+            count(150, "S#", ", "),
+            count(40_000, "class X# extends T.N7 {}", "\n"),
+        ),
+        // The keys of the types around them.
+        format!(
+            "{nested}{}\n@Test void it() {{ m7(); }}\n{}",
+            count(60_000, "void m#() {}", "\n"),
+            "}".repeat(40),
+        ),
+    ];
+    let reached = ["a.S50.N7", "a.AllTest.S50.N7", "a.L0123456789"];
+    let mut wrong = Vec::new();
+    for (source, changed) in shapes.iter().zip(reached) {
+        let source = format!("package a;\n\n{source}\n");
+        let index = indexed(&[("src/test/java/a/AllTest.java", &source)]);
+        let symbols = index.list_symbols();
+        let names = symbols.iter().flat_map(|node| &node.dependencies);
+        let room: usize = names.map(|name| name.len() + 24).sum();
+        let is_reached = !index.tests_reaching([changed]).is_empty();
+        if room > 200_000_000 || !is_reached {
+            wrong.push((changed, room, is_reached));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}

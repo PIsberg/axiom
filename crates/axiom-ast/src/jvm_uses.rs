@@ -6,10 +6,14 @@
 //! depends on. A name that more than one piece has means all of them: a type too
 //! many costs a test run, and one too few hides a test.
 
-use crate::tokens::Text;
-use crate::{AstIndex, in_key_order};
+use crate::AstIndex;
+use crate::jvm_names::{
+    Above, IMPORT, INHERITED, Language, MEMBER, STRING, Types, WHOLE, with_above,
+};
+use crate::tokens::{Kind, Text};
 use axiom_proto::AstNode;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 /// A type, a method, a field or a block.
 #[derive(Default)]
@@ -20,6 +24,10 @@ pub(crate) struct Unit {
     pub(crate) of: Option<usize>,
     /// For a type, where its body starts.
     pub(crate) body: Option<usize>,
+    /// For a type, its key.
+    pub(crate) key: Option<String>,
+    /// Whether it extends something, and so can have types that the file does not say.
+    pub(crate) extends: bool,
     /// Whether it runs for each test of its type, whatever the test mentions.
     pub(crate) runs_first: bool,
     pub(crate) is_test: bool,
@@ -37,23 +45,6 @@ pub(crate) struct Import {
     pub(crate) name: Option<String>,
 }
 
-impl Import {
-    /// What it stands for: the last types in its path, in short and in full, and the
-    /// function that it ends in. Nobody has types in types in more types than that.
-    fn means(&self) -> Vec<String> {
-        let parts: Vec<&str> = self.path.split('.').collect();
-        let mut found = Vec::new();
-        for (i, part) in parts.iter().enumerate().skip(parts.len().saturating_sub(6)) {
-            let is_last = i + 1 == parts.len();
-            if part.starts_with(char::is_uppercase) || (is_last && *part != "*") {
-                found.push(part.to_string());
-                found.push(parts[..=i].join("."));
-            }
-        }
-        found
-    }
-}
-
 /// What a method, a field or several fields in one statement give to who calls or reads
 /// them. Kept as two lists, because each name with each type takes the product of them.
 #[derive(Default)]
@@ -62,21 +53,33 @@ pub(crate) struct Given {
     pub(crate) types: Vec<String>,
 }
 
+/// Of a file, what its names can mean.
+#[derive(Clone, Copy)]
+pub(crate) struct Reading {
+    pub(crate) language: Language,
+    /// Whether something in a method extends a type, by a class without a name or one that
+    /// is declared there.
+    pub(crate) extends_inside: bool,
+}
+
 pub(crate) struct Uses<'a> {
     units: &'a [Unit],
     /// The names in the file that can matter, by where they are.
     words: Vec<(usize, usize)>,
     names: Vec<String>,
-    ids: HashMap<String, usize>,
     /// Which units each of the names means.
-    named: Vec<Vec<usize>>,
+    named: Vec<Rc<[usize]>>,
+    /// The units by what the file calls them.
+    by_name: HashMap<&'a str, Rc<[usize]>>,
     /// What each type runs for its tests.
     first: HashMap<usize, Vec<usize>>,
-    imported: HashMap<&'a str, Vec<String>>,
+    /// The paths that each name is imported by.
+    imported: HashMap<&'a str, Vec<&'a str>>,
     /// What `import static a.Gate.*` brings, which can be used by any name.
     everywhere: Vec<String>,
     /// All imports as they are written.
     imports: &'a [Import],
+    language: Language,
     text: &'a Text,
     /// How many more words may be looked at.
     steps: usize,
@@ -88,6 +91,30 @@ pub(crate) struct Uses<'a> {
     found: Marked,
     seen: Marked,
 }
+
+/// Names with dots between them, up to the last one that was read.
+struct Chain {
+    /// Where that ends.
+    end: usize,
+    /// All of it as it is written. Nothing when it starts from a value, or is longer than
+    /// anybody writes.
+    text: String,
+    parts: usize,
+    /// The key of the type that it is in this file, or starts from.
+    key: Option<String>,
+    /// That type.
+    unit: Option<usize>,
+    /// Whether a type around it can inherit another one of that name.
+    can_be_inherited: bool,
+    /// Whether it went on from a type to something in it that is none.
+    is_over: bool,
+}
+
+/// How many types of one name are all gone through where that name is mentioned.
+const MOST_OF_A_NAME: usize = 100;
+
+/// How many names one in a file can have in front of it.
+const MOST_PARTS: usize = 16;
 
 /// Some of the numbers up to a limit. Emptying it costs nothing, and there is one
 /// for every method of a file.
@@ -136,9 +163,59 @@ const CALLED: &str = "()";
 /// file, 200 steps for each word, cut 2,600 methods of the JDK short.
 const MOST_STEPS: usize = 50_000_000;
 const MOST_NAMES: usize = 3_000_000;
+/// How long a name is, about, where one can be much longer.
+const A_NAME: usize = 16;
+
+fn is_upper(name: &str) -> bool {
+    name.starts_with(char::is_uppercase)
+}
+
+/// The first part of a name, and the rest with its dot.
+pub(crate) fn head_of(name: &str) -> (&str, &str) {
+    name.split_at(name.find('.').unwrap_or(name.len()))
+}
 
 fn in_name(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+/// The types that the strings of a file name, with where each string is: `a.Gate`, and
+/// `a/Gate` or `La/Gate;` as bytecode has it, wherever that is in a string. A type without
+/// its package is one where it is put together with something, as in `ROOT + "Gate"`. Any
+/// other word in a string is a word.
+fn named_in_strings(text: &Text) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    for (i, token) in text.tokens.iter().enumerate() {
+        if token.kind != Kind::Literal {
+            continue;
+        }
+        let raw = &text.raw[token.start..token.end];
+        let in_path = |c: &char| in_name(*c) || matches!(c, '.' | '/' | '$');
+        for path in raw.split(|c| !in_path(c)).filter(|path| !path.is_empty()) {
+            let is_all = path.len() + 2 == raw.len() && !path.ends_with(&['.']);
+            let path: String = path.iter().collect();
+            let is_descriptor = path.contains('/');
+            let path = path.replace(['/', '$'], ".");
+            let path = path.trim_matches('.');
+            let parts = path.split('.').count();
+            if parts > MOST_PARTS || path.len() > AstIndex::LONGEST_NAME {
+                continue;
+            }
+            if parts == 1 {
+                let is_added = i > 0 && text.tokens[i - 1].kind == Kind::Mark('+');
+                if is_all && is_added && is_upper(path) {
+                    found.push((token.start, format!("{STRING}{path}")));
+                }
+            } else if path.split('.').skip(1).any(is_upper) {
+                found.push((token.start, format!("{STRING}{path}")));
+                // Of `(ILa/Gate;)V` this has `ILa/Gate`.
+                if is_descriptor && let Some(start) = path.find('L') {
+                    found.push((token.start, format!("{STRING}{}", &path[start + 1..])));
+                }
+            }
+        }
+    }
+    found
 }
 
 /// The words of a text, with where they start.
@@ -157,20 +234,29 @@ fn words(text: &[char]) -> impl Iterator<Item = (usize, &[char])> {
 }
 
 impl<'a> Uses<'a> {
-    /// `calls` is whether a function can be declared outside a type, and then be
-    /// called by nothing but its name.
     pub(crate) fn of(
         text: &'a Text,
         units: &'a [Unit],
         imports: &'a [Import],
-        calls: bool,
+        reading: Reading,
     ) -> Self {
-        let mut imported: HashMap<&str, Vec<String>> = HashMap::new();
+        let Reading {
+            language,
+            extends_inside,
+        } = reading;
+        // Whether a function can be declared outside a type, and then be called by nothing
+        // but its name.
+        let calls = language != Language::Java;
+        let mut imported: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut everywhere = Vec::new();
         for import in imports {
+            let has_type = || import.path.split('.').any(is_upper);
             match &import.name {
-                Some(name) => imported.entry(name).or_default().extend(import.means()),
-                None => everywhere.extend(import.means()),
+                Some(name) => imported.entry(name).or_default().push(&import.path),
+                None if language == Language::Scala || has_type() => {
+                    everywhere.push(format!("{IMPORT}{}", import.path));
+                }
+                None => {}
             }
         }
         let known: HashSet<&str> = units
@@ -178,48 +264,197 @@ impl<'a> Uses<'a> {
             .flat_map(|unit| unit.names.iter().map(String::as_str))
             .chain(imported.keys().copied())
             .collect();
-
-        let mut ids: HashMap<String, usize> = HashMap::new();
-        let mut names = Vec::new();
-        let mut found = Vec::new();
-        let mut add = |at: usize, word: String| {
-            let id = *ids.entry(word).or_insert_with_key(|word| {
-                names.push(word.clone());
-                names.len() - 1
-            });
-            found.push((at, id));
-        };
-        for (at, word) in words(&text.code) {
-            let end = at + word.len();
-            let next = text.code[end..].iter().find(|c| **c != ' ');
-            let is_called = text.code[..at].ends_with(&[':', ':'])
-                || matches!(next, Some('('))
-                || (calls && matches!(next, Some('{' | '<')));
-            let word: String = word.iter().collect();
-            if word.starts_with(char::is_uppercase) {
-                add(at, word);
-                continue;
-            }
-            if is_called || text.code[..at].ends_with(&['.']) {
-                add(at, format!("{word}{CALLED}"));
-            }
-            if known.contains(word.as_str()) || (calls && is_called) {
-                add(at, word);
-            }
-        }
-
-        let mut named: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        // The types, by the one that each is in.
+        let mut inside: HashMap<(Option<usize>, &str), usize> = HashMap::new();
         let mut first: HashMap<usize, Vec<usize>> = HashMap::new();
         for (i, unit) in units.iter().enumerate() {
             for name in &unit.names {
-                if let Some(id) = ids.get(name) {
-                    named[*id].push(i);
+                by_name.entry(name).or_default().push(i);
+                if unit.key.is_some() {
+                    inside.insert((unit.of, name), i);
                 }
             }
             if let Some(of) = unit.of.filter(|_| unit.runs_first) {
                 first.entry(of).or_default().push(i);
             }
         }
+        let by_name = by_name.into_iter().map(|(name, all)| (name, all.into()));
+        let by_name: HashMap<&str, Rc<[usize]>> = by_name.collect();
+
+        let mut ids: HashMap<String, usize> = HashMap::new();
+        let mut names = Vec::new();
+        let mut named: Vec<Rc<[usize]>> = Vec::new();
+        let mut found = Vec::new();
+        let mut add = |at: usize, word: String, unit: Option<usize>| {
+            let id = *ids.entry(word).or_insert_with_key(|word| {
+                let last = word.rsplit('.').next().unwrap_or(word);
+                let last = last.trim_start_matches([WHOLE, INHERITED, STRING]);
+                // Which of many types it is comes out when the name is settled.
+                let is_open = |all: &&Rc<[usize]>| !is_upper(last) || all.len() <= MOST_OF_A_NAME;
+                let all = by_name.get(last).filter(is_open).cloned();
+                named.push(unit.map_or(all.unwrap_or_default(), |unit| [unit].into()));
+                names.push(word.clone());
+                names.len() - 1
+            });
+            found.push((at, id));
+        };
+        // The types that the word is in, from the outside in.
+        let mut around: Vec<usize> = Vec::new();
+        let mut types = (0..units.len())
+            .filter(|i| units[*i].body.is_some())
+            .peekable();
+        let mut chain: Option<Chain> = None;
+        // What `java.util.@Nullable List` goes on with after the annotation.
+        let mut before_annotation: Option<Chain> = None;
+        for (at, word) in words(&text.code) {
+            let end = at + word.len();
+            while let Some(next) = types.next_if(|i| units[*i].span.0 <= at) {
+                around.push(next);
+            }
+            around.retain(|i| units[*i].span.1 > at);
+            let next = text.code[end..].iter().find(|c| **c != ' ');
+            let is_called = text.code[..at].ends_with(&[':', ':'])
+                || matches!(next, Some('('))
+                || (calls && matches!(next, Some('{' | '<')));
+            let word: String = word.iter().collect();
+
+            // Whether it goes on from the names before it, or from something else.
+            let mark = |to: usize| {
+                let i = text.code[..to].iter().rposition(|c| !c.is_whitespace());
+                i.map(|i| (i, text.code[i]))
+            };
+            let is_annotation = matches!(mark(at), Some((_, '@')));
+            let dot = |to: usize| match mark(to) {
+                Some((dot, '.')) if dot == 0 || text.code[dot - 1] != '.' => Some(dot),
+                _ => None,
+            };
+            let ends_at = |dot: usize| mark(dot).map_or(0, |(i, _)| i + 1);
+            let mut goes_on = dot(at).is_some();
+            let is_next = |chain: &Chain| dot(at).is_some_and(|dot| ends_at(dot) == chain.end);
+            let mut last = chain.take().filter(|last| {
+                if is_annotation
+                    && let Some((sign, _)) = mark(at)
+                    && dot(sign).is_some_and(|dot| ends_at(dot) == last.end)
+                {
+                    return true;
+                }
+                is_next(last) || (last.text == "new" && last.parts > 1)
+            });
+            if is_annotation {
+                before_annotation = last.take();
+            } else if last.is_none() && !goes_on {
+                last = before_annotation.take();
+            }
+            goes_on |= last.is_some();
+            if last.as_ref().is_some_and(|last| last.text == "new") {
+                last = None;
+            }
+
+            let is_type = is_upper(&word);
+            if !is_type {
+                if is_called || text.code[..at].ends_with(&['.']) {
+                    add(at, format!("{word}{CALLED}"), None);
+                }
+                if known.contains(word.as_str()) || (calls && is_called) {
+                    add(at, word.clone(), None);
+                }
+            }
+            let mut now = Chain {
+                end,
+                text: String::new(),
+                parts: 1,
+                key: None,
+                unit: None,
+                can_be_inherited: false,
+                is_over: false,
+            };
+            if !goes_on {
+                now.text = word;
+                if !is_type {
+                    chain = Some(now);
+                    continue;
+                }
+                let word = &now.text;
+                now.can_be_inherited = extends_inside;
+                let mut of = around.iter().rev().map(|i| Some(*i)).chain([None]);
+                let unit = of.find_map(|of| {
+                    let unit = inside.get(&(of, word.as_str())).copied();
+                    now.can_be_inherited |= unit.is_none() && of.is_some_and(|i| units[i].extends);
+                    Some((unit?, of))
+                });
+                now.unit = unit.map(|(unit, _)| unit);
+                now.key = now.unit.and_then(|unit| units[unit].key.clone());
+                // What a type declares has no name yet where the type begins, but in a
+                // record.
+                let is_in_header = unit.is_some_and(|(_, of)| {
+                    of.is_some_and(|of| units[of].body.is_some_and(|body| at < body))
+                });
+                if let Some(key) = &now.key {
+                    add(at, format!("{WHOLE}{key}"), now.unit);
+                }
+                if now.can_be_inherited && (now.key.is_some() || imported.contains_key(&**word)) {
+                    add(at, format!("{INHERITED}{word}"), None);
+                }
+                if now.key.is_none() || is_in_header {
+                    add(at, word.clone(), None);
+                }
+                chain = Some(now);
+                continue;
+            }
+            // `gate.new Key()` in Java.
+            if word == "new" {
+                (now.text, now.parts) = (word, 2);
+                chain = Some(now);
+                continue;
+            }
+            let whole = last.filter(|last| {
+                let is_long = last.parts == MOST_PARTS
+                    || last.text.len() + word.len() >= AstIndex::LONGEST_NAME;
+                !last.text.is_empty() && !is_long
+            });
+            let Some(last) = whole else {
+                if is_type {
+                    add(at, format!("{MEMBER}{word}"), None);
+                }
+                chain = Some(now);
+                continue;
+            };
+            let was_type = last.key.is_some() || last.text.split('.').any(is_upper);
+            if !is_type && was_type {
+                // Whatever that is, it is a value.
+                chain = Some(now);
+                continue;
+            }
+            now.text = format!("{}.{word}", last.text);
+            now.parts = last.parts + 1;
+            now.can_be_inherited = last.can_be_inherited;
+            now.is_over = last.is_over;
+            if let Some(key) = last.key {
+                now.unit = last
+                    .unit
+                    .and_then(|of| inside.get(&(Some(of), word.as_str())).copied());
+                // A type that extends nothing has only what is in the file.
+                now.is_over |= now.unit.is_none() && last.unit.is_some_and(|of| !units[of].extends);
+                let key = format!("{key}.{word}");
+                if !now.is_over {
+                    add(at, format!("{WHOLE}{key}"), now.unit);
+                }
+                if now.can_be_inherited {
+                    add(at, format!("{INHERITED}{}", now.text), None);
+                }
+                now.key = Some(key);
+            } else if is_type || (calls && is_called) {
+                // The path of a type, or in Kotlin and Scala of a function.
+                add(at, now.text.clone(), None);
+            }
+            chain = Some(now);
+        }
+        for (at, name) in named_in_strings(text) {
+            add(at, name, None);
+        }
+        found.sort_by_key(|(at, _)| *at);
+
         Self {
             steps: MOST_STEPS,
             names_left: MOST_NAMES,
@@ -229,12 +464,13 @@ impl<'a> Uses<'a> {
             units,
             words: found,
             names,
-            ids,
             named,
+            by_name,
             first,
             imported,
             everywhere,
             imports,
+            language,
             text,
         }
     }
@@ -262,21 +498,24 @@ impl<'a> Uses<'a> {
         }
 
         let mut deps = self.meant_by_found();
+        let mut keys: Vec<String> = Vec::new();
         let mut around = one.of.filter(|_| !is_type);
         while let Some(i) = around {
-            deps.extend(self.units[i].names.iter().cloned());
+            let key = self.units[i].key.iter();
+            keys.extend(key.map(|key| format!("{WHOLE}{key}")));
             around = self.units[i].of;
         }
+        // Each has those further out in it, so what they take is counted and not how many.
+        let further: usize = keys.iter().skip(1).map(String::len).sum();
+        if !self.may_name(further / A_NAME) {
+            keys.truncate(1);
+        }
+        deps.extend(keys);
         let imports = if is_type { self.imports.len() } else { 0 };
         if self.may_name(self.everywhere.len() + imports) {
             deps.extend(self.everywhere.iter().cloned());
             let imports = self.imports[..imports].iter();
-            deps.extend(imports.map(|import| import.path.clone()));
-        }
-        if is_type {
-            for name in &one.names {
-                deps.remove(name);
-            }
+            deps.extend(imports.map(|import| format!("{IMPORT}{}", import.path)));
         }
         deps.into_iter().collect()
     }
@@ -285,8 +524,8 @@ impl<'a> Uses<'a> {
     pub(crate) fn all(&self) -> Vec<String> {
         let all: Vec<usize> = (0..self.names.len()).collect();
         let mut deps = self.meant(&all);
-        deps.extend(self.everywhere.iter().cloned());
-        deps.extend(self.imports.iter().map(|import| import.path.clone()));
+        let imports = self.imports.iter();
+        deps.extend(imports.map(|import| format!("{IMPORT}{}", import.path)));
         deps.into_iter().collect()
     }
 
@@ -294,7 +533,7 @@ impl<'a> Uses<'a> {
     /// too many: a hundred imports can end in one name.
     fn meant_by_found(&mut self) -> BTreeSet<String> {
         let names = self.found.all.iter().map(|id| self.names[*id].as_str());
-        let means = names.filter_map(|name| self.imported.get(name));
+        let means = names.filter_map(|name| self.imported.get(head_of(name).0));
         let count = means.map(Vec::len).sum();
         if self.may_name(count) {
             return self.meant(&self.found.all);
@@ -303,16 +542,27 @@ impl<'a> Uses<'a> {
         names.collect()
     }
 
-    /// What the names stand for in this file.
+    /// What the names stand for in this file: with the path of what is imported. That is
+    /// looked up again when all files are read, and it is here so that a declaration is
+    /// not the same when an import gives its names to something else.
     fn meant(&self, names: &[usize]) -> BTreeSet<String> {
         let mut deps = BTreeSet::new();
         for id in names {
             let name = &self.names[*id];
-            match self.imported.get(name.as_str()) {
-                Some(means) => deps.extend(means.iter().cloned()),
-                None => {
-                    deps.insert(name.clone());
-                }
+            let (head, rest) = head_of(name);
+            let paths = self.imported.get(head).filter(|_| !head.is_empty());
+            let mark = match self.language {
+                _ if rest.is_empty() => String::from(IMPORT),
+                // That can start from any package around.
+                Language::Scala => String::new(),
+                _ => String::from(WHOLE),
+            };
+            for path in paths.into_iter().flatten() {
+                deps.insert(format!("{mark}{path}{rest}"));
+            }
+            // In Scala an import can be for one method only.
+            if paths.is_none() || self.language == Language::Scala {
+                deps.insert(name.clone());
             }
         }
         deps
@@ -388,9 +638,9 @@ impl<'a> Uses<'a> {
                     if !self.found.insert(id) {
                         continue;
                     }
-                    let count = self.named[id].len();
-                    if count > 0 && self.step(count) {
-                        waiting.extend(&self.named[id]);
+                    let named = self.named[id].clone();
+                    if !named.is_empty() && self.step(named.len()) {
+                        waiting.extend(named.iter());
                     }
                 }
                 let more = self.found.all.len() - already;
@@ -415,24 +665,25 @@ impl<'a> Uses<'a> {
         words(raw)
             .map(|(_, word)| word.iter().collect::<String>())
             .chain(test.names.iter().cloned())
-            .filter_map(|word| Some(&self.named[*self.ids.get(&word)?]))
             // A name that many units have says little, and there can be many tests.
-            .flat_map(|units| units.iter().take(100))
+            .flat_map(|word| {
+                let units = self.by_name.get(word.as_str());
+                units
+                    .into_iter()
+                    .flat_map(|units| units.iter().take(MOST_OF_A_NAME))
+            })
             .copied()
             .collect()
     }
 }
 
 /// What the declarations of a whole tree say about a name.
-pub(crate) struct Tree<'a> {
-    pub(crate) nodes: &'a HashMap<String, AstNode>,
-    /// The short name of every symbol.
-    pub(crate) known: &'a HashSet<&'a str>,
-    /// The functions that are in no type, by their names.
-    functions: HashMap<&'a str, Vec<&'a str>>,
+pub(crate) struct Tree<'t, 'a> {
+    nodes: &'a HashMap<String, AstNode>,
+    types: &'t Types<'a>,
+    above: &'t Above<'a>,
     /// What the methods and fields of a type give, by type and name.
-    gives: HashMap<&'a str, BTreeMap<&'a str, Vec<&'a Given>>>,
-    above: &'a HashMap<String, Vec<String>>,
+    gives: HashMap<&'a str, BTreeMap<&'a str, Vec<&'t [&'a str]>>>,
 }
 
 /// How much is looked at for what the calls of one declaration give, and how many types
@@ -444,37 +695,28 @@ pub(crate) struct Tree<'a> {
 const LOOKUPS: usize = 50_000;
 const MOST_GIVEN: usize = 1_000;
 
-impl<'a> Tree<'a> {
+impl<'t, 'a> Tree<'t, 'a> {
     pub(crate) fn of(
         nodes: &'a HashMap<String, AstNode>,
-        known: &'a HashSet<&'a str>,
-        gives: &'a HashMap<String, Vec<Given>>,
-        above: &'a HashMap<String, Vec<String>>,
-    ) -> Self {
-        let mut functions: HashMap<&str, Vec<&str>> = HashMap::new();
-        for (key, node) in in_key_order(nodes) {
-            if let Some((owner, name)) = key.split_once("::")
-                && node.kind == "function"
-                && !AstIndex::is_file_keyed(owner)
-            {
-                functions.entry(name).or_default().push(key);
-            }
-        }
-        let mut by_type: HashMap<&str, BTreeMap<&str, Vec<&Given>>> = HashMap::new();
-        for (of, members) in gives {
+        types: &'t Types<'a>,
+        above: &'t Above<'a>,
+        gives: impl Iterator<Item = &'t (&'a str, &'a Given, Vec<&'a str>)>,
+    ) -> Self
+    where
+        'a: 't,
+    {
+        let mut by_type: HashMap<&str, BTreeMap<&str, Vec<&[&str]>>> = HashMap::new();
+        for (of, given, types) in gives.filter(|(_, _, types)| !types.is_empty()) {
             let of = by_type.entry(of).or_default();
-            for given in members {
-                for name in &given.names {
-                    of.entry(name).or_default().push(given);
-                }
+            for name in &given.names {
+                of.entry(name).or_default().push(types);
             }
         }
         Self {
             nodes,
-            known,
-            functions,
-            gives: by_type,
+            types,
             above,
+            gives: by_type,
         }
     }
 
@@ -485,65 +727,48 @@ impl<'a> Tree<'a> {
     /// nothing else in the index says so.
     pub(crate) fn only_hold_tests(&self) -> Vec<String> {
         let mut with_tests: HashSet<&str> = HashSet::new();
+        let mut hold: HashSet<&str> = HashSet::new();
         for (key, node) in self.nodes {
             if let Some((owner, _)) = key.split_once("::")
                 && node.kind == "test"
-                && !AstIndex::is_file_keyed(owner)
+                && self.types.keys.contains(owner)
+                && with_tests.insert(owner)
             {
-                with_tests.insert(owner);
-                with_tests.insert(owner.rsplit('.').next().unwrap_or(owner));
-            }
-        }
-        let inherits = |key: &str| {
-            let mut waiting = vec![key];
-            let mut seen: HashSet<&str> = HashSet::from([key]);
-            while let Some(of) = waiting.pop() {
-                for parent in self.above.get(of).into_iter().flatten() {
-                    if with_tests.contains(parent.as_str()) {
-                        return true;
-                    }
-                    if seen.insert(parent) {
-                        waiting.push(parent);
-                    }
+                // A type around it holds them as well.
+                let mut around = Some(owner);
+                while let Some(of) = around.filter(|of| hold.insert(of)) {
+                    around = of.rsplit_once('.').map(|(up, _)| up);
                 }
             }
-            false
+        }
+        let inherits = |key: &'a str| {
+            let mut all = with_above([key], self.above);
+            all.remove(key);
+            all.iter().any(|up| with_tests.contains(up))
         };
         let types = self.nodes.iter();
         types
-            .filter(|(key, node)| node.kind == "test" && !key.contains("::"))
-            // What is in it is in what it depends on, and a type in it can have the tests.
-            .filter(|(key, node)| {
-                let package = key.rsplit_once('.').map_or("", |(package, _)| package);
-                let holds = |name: &String| {
-                    !name.contains(['.', ':'])
-                        && with_tests.contains(format!("{package}.{name}").trim_start_matches('.'))
-                };
-                with_tests.contains(key.as_str()) || node.dependencies.iter().any(holds)
-            })
+            .filter(|(key, node)| node.kind == "test" && hold.contains(key.as_str()))
             .filter(|(key, _)| !inherits(key))
             .map(|(key, _)| key.clone())
             .collect()
     }
 
     /// What a Java, Kotlin or Scala declaration depends on, of what `uses` says: what
-    /// some file here declares, and for a type what its file imports as well.
+    /// some file here declares, and for a type what its file imports as well. `meaning` is
+    /// what those names are in each file that has the declaration.
     ///
     /// And whether that is all. When its calls give too much, the caller has to add
     /// `all_given`.
-    pub(crate) fn known_names<'b>(
-        &'b self,
-        key: &'b str,
-        uses: &'b [String],
+    pub(crate) fn known_names(
+        &self,
+        key: &str,
+        uses: &[String],
+        meaning: &[&HashMap<&str, Vec<&'a str>>],
     ) -> (Vec<String>, bool) {
         let is_type = !key.contains("::");
         let mut kept: Vec<String> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::from([key]);
-        let mut keep = |name| {
-            if seen.insert(name) {
-                kept.push(name.to_string());
-            }
-        };
         // The types that something here can be called on.
         let mut types: Vec<&str> = Vec::new();
         let mut calls: BTreeSet<&str> = BTreeSet::new();
@@ -552,44 +777,46 @@ impl<'a> Tree<'a> {
                 calls.insert(name);
                 continue;
             }
-            if name.ends_with("::") {
-                keep(name);
-                continue;
+            if name.ends_with("::") && seen.insert(name) {
+                kept.push(name.clone());
             }
-            for key in self.functions.get(name.as_str()).into_iter().flatten() {
-                keep(key);
-                types.push(AstIndex::simple_name_of(key));
+            let meant = meaning
+                .iter()
+                .filter_map(|of_file| of_file.get(name.as_str()));
+            let mut is_here = false;
+            for one in meant.flatten() {
+                is_here = true;
+                if !name.starts_with(STRING) {
+                    types.push(one.split_once("::").map_or(one, |(of, _)| of));
+                }
+                if seen.insert(one) {
+                    kept.push(one.to_string());
+                }
             }
-            // Java calls what is in Gate.kt and in no type there `GateKt.open()`.
-            let file = name.strip_suffix("Kt");
-            if let Some(file) = file.filter(|file| self.known.contains(file)) {
-                keep(file);
-                types.push(file);
-            }
-            let is_kept = if name.contains('.') {
-                is_type || self.nodes.contains_key(name)
-            } else {
-                // Any other language here can have a function called `open`.
-                name.starts_with(char::is_uppercase) && self.known.contains(name.as_str())
-            };
-            if is_kept {
-                keep(name);
-                types.push(name);
+            if let Some(path) = name.strip_prefix(IMPORT)
+                && is_type
+                && !is_here
+                && seen.insert(path)
+            {
+                kept.push(path.to_string());
             }
         }
         let given = self.given_by(&calls, types);
-        given.iter().flatten().for_each(|name| keep(name));
+        for name in given.iter().flatten() {
+            if seen.insert(name) {
+                kept.push(name.to_string());
+            }
+        }
         (kept, given.is_some())
     }
 
     /// Every type that a call of anything gives.
-    pub(crate) fn all_given(&self) -> BTreeSet<&str> {
+    pub(crate) fn all_given(&self) -> BTreeSet<&'a str> {
         // Each only once, however many names it goes by.
-        let mut had: HashSet<*const Given> = HashSet::new();
+        let mut had: HashSet<*const &str> = HashSet::new();
         let members = self.gives.values().flat_map(BTreeMap::values).flatten();
-        let members = members.filter(|given| had.insert(std::ptr::from_ref(**given)));
-        let types = members.flat_map(|given| &given.types).map(String::as_str);
-        types.filter(|one| self.known.contains(one)).collect()
+        let members = members.filter(|types| had.insert(types.as_ptr()));
+        members.flat_map(|types| types.iter()).copied().collect()
     }
 
     /// The types that the calls give, when each is made on any of `types` or on what
@@ -597,32 +824,35 @@ impl<'a> Tree<'a> {
     /// checked nor its verdict, and depends on both.
     ///
     /// Nothing when that is too much to look at or to keep.
-    fn given_by<'b>(
-        &'b self,
-        calls: &BTreeSet<&str>,
-        mut types: Vec<&'b str>,
-    ) -> Option<Vec<&'b str>> {
+    fn given_by(&self, calls: &BTreeSet<&str>, mut types: Vec<&'a str>) -> Option<Vec<&'a str>> {
+        if calls.is_empty() {
+            return Some(Vec::new());
+        }
         let mut seen: HashSet<&str> = types.iter().copied().collect();
         let mut given: Vec<&str> = Vec::new();
         let mut is_given: HashSet<&str> = HashSet::new();
         // Each only once, however many of its names are called.
-        let mut had: HashSet<*const Given> = HashSet::new();
+        let mut had: HashSet<*const &str> = HashSet::new();
         let mut left = LOOKUPS;
         while let Some(of) = types.pop() {
-            let parents = self.above.get(of).map_or(&[][..], Vec::as_slice);
+            let mut above = self.above.get(of).map_or(&[][..], Vec::as_slice);
             let members = self.gives.get(of);
+            if members.is_none() && above.is_empty() && !self.types.keys.contains(of) {
+                // A last name, that stands for all that have it.
+                above = self.types.named(of);
+            }
             let count = members.map_or(0, |members| members.len().min(calls.len()));
-            left = left.checked_sub(1 + parents.len() + count)?;
+            left = left.checked_sub(1 + above.len() + count)?;
             // It can be declared by any type above.
-            for parent in parents {
-                if seen.insert(parent) {
-                    types.push(parent);
+            for up in above {
+                if seen.insert(up) {
+                    types.push(up);
                 }
             }
             let Some(members) = members else {
                 continue;
             };
-            let called: Vec<&Vec<&Given>> = if calls.len() < members.len() {
+            let called: Vec<&Vec<&[&str]>> = if calls.len() < members.len() {
                 calls.iter().filter_map(|call| members.get(call)).collect()
             } else {
                 let called = members.iter().filter(|(name, _)| calls.contains(*name));
@@ -630,11 +860,11 @@ impl<'a> Tree<'a> {
             };
             for one in called.into_iter().flatten() {
                 left = left.checked_sub(1)?;
-                if !had.insert(std::ptr::from_ref(*one)) {
+                if !had.insert(one.as_ptr()) {
                     continue;
                 }
-                left = left.checked_sub(one.types.len())?;
-                for gives in one.types.iter().filter(|t| self.known.contains(t.as_str())) {
+                left = left.checked_sub(one.len())?;
+                for gives in one.iter() {
                     if is_given.insert(gives) {
                         given.push(gives);
                     }

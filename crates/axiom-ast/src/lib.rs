@@ -30,6 +30,7 @@ mod edit;
 mod extents;
 mod go;
 mod jvm;
+mod jvm_names;
 mod jvm_uses;
 mod loads;
 mod locals;
@@ -398,10 +399,9 @@ pub struct AstIndex {
     cas_cache: RwLock<HashMap<String, String>>,
     /// Zoekt-style in-memory file text & trigram index
     zoekt_index: RwLock<ZoektIndex>,
-    /// What the methods and fields of a type give to who calls or reads them, by the
-    /// short name of the type. Nobody writes down what a call returns, so
-    /// `resolve_reference_edges` looks it up here. Scan-scoped, like `extents`.
-    gives: RwLock<HashMap<String, Vec<jvm_uses::Given>>>,
+    /// What each Java, Kotlin or Scala file says that takes the others to be understood.
+    /// Only while a scan runs.
+    jvm_files: RwLock<HashMap<String, jvm_names::File>>,
     /// What each Python file says about its tests. Only while a scan runs.
     modules: RwLock<HashMap<String, python::Module>>,
     /// The same for each Go file.
@@ -502,7 +502,7 @@ impl AstIndex {
             reverse_deps: RwLock::new(HashMap::new()),
             cas_cache: RwLock::new(HashMap::new()),
             zoekt_index: RwLock::new(ZoektIndex::new()),
-            gives: RwLock::new(HashMap::new()),
+            jvm_files: RwLock::new(HashMap::new()),
             modules: RwLock::new(HashMap::new()),
             go_files: RwLock::new(HashMap::new()),
             rust_files: RwLock::new(HashMap::new()),
@@ -558,35 +558,44 @@ impl AstIndex {
     }
 
     /// Look up all implementing or derived subclasses for a given interface or base class.
+    /// The last name of one stands for each type that has it.
     pub fn get_implementors(&self, type_name: &str) -> Vec<String> {
-        let mut results = HashSet::new();
-        let impls = self.interface_implementors.read().unwrap();
-        let simple = Self::simple_name_of(type_name);
-
-        for key in [type_name, simple] {
-            if let Some(children) = impls.get(key) {
-                for c in children {
-                    results.insert(c.clone());
-                }
-            }
-        }
-        results.into_iter().collect()
+        Self::said_of(&self.interface_implementors, type_name)
     }
 
     /// Look up all superclasses or interfaces that a given type implements or extends.
     pub fn get_supertypes(&self, type_name: &str) -> Vec<String> {
-        let mut results = HashSet::new();
-        let hier = self.type_hierarchy.read().unwrap();
-        let simple = Self::simple_name_of(type_name);
+        Self::said_of(&self.type_hierarchy, type_name)
+    }
 
-        for key in [type_name, simple] {
-            if let Some(parents) = hier.get(key) {
-                for p in parents {
-                    results.insert(p.clone());
-                }
-            }
+    /// What one of the tables of types has for a name, for its last part, and for each key
+    /// that ends in it when it is no more than that, in order.
+    fn said_of(table: &RwLock<HashMap<String, Vec<String>>>, name: &str) -> Vec<String> {
+        let table = table.read().unwrap();
+        let mut found: BTreeSet<&String> = BTreeSet::new();
+        for name in [name, Self::simple_name_of(name)] {
+            found.extend(table.get(name).into_iter().flatten());
         }
-        results.into_iter().collect()
+        if !name.contains(['.', ':', '/']) {
+            let all = table.iter();
+            let named = all.filter(|(key, _)| Self::simple_name_of(key) == name);
+            found.extend(named.flat_map(|(_, types)| types));
+        }
+        found.into_iter().cloned().collect()
+    }
+
+    /// Add these to a table of types, each with what it is for.
+    fn add_all(table: &RwLock<HashMap<String, Vec<String>>>, all: Vec<(String, String)>) {
+        let mut table = table.write().unwrap();
+        let mut more: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (key, one) in all {
+            more.entry(key).or_default().push(one);
+        }
+        for (key, more) in more {
+            let had = table.entry(key).or_default();
+            let known: HashSet<String> = had.iter().cloned().collect();
+            had.extend(more.into_iter().filter(|one| !known.contains(one)));
+        }
     }
 
     /// Register a synthetic DI dependency: `consumer` injects `injected_type`
@@ -620,23 +629,9 @@ impl AstIndex {
     }
 
     /// Look up all consumer symbols that inject a given service or interface.
+    /// The last name of one stands for each type that has it.
     pub fn get_di_consumers(&self, service_or_type: &str) -> Vec<String> {
-        let cons = self.di_consumers.read().unwrap();
-        let simple = Self::simple_name_of(service_or_type);
-        let mut results = HashSet::new();
-
-        let keys = [service_or_type, simple];
-        for key in keys
-            .iter()
-            .take(if simple == service_or_type { 1 } else { 2 })
-        {
-            if let Some(consumers) = cons.get(*key) {
-                for c in consumers {
-                    results.insert(c.clone());
-                }
-            }
-        }
-        results.into_iter().collect()
+        Self::said_of(&self.di_consumers, service_or_type)
     }
 
     /// Look up all injected services/types required by a given consumer.
@@ -1649,10 +1644,18 @@ impl AstIndex {
     /// Whoever uses this one name.
     fn users_of(&self, key: &str, rev: &HashMap<String, Vec<Arc<str>>>) -> Vec<Arc<str>> {
         let mut users: Vec<Arc<str>> = rev.get(key).into_iter().flatten().cloned().collect();
-        users.extend(self.get_implementors(key).into_iter().map(Arc::from));
-        users.extend(self.get_di_consumers(key).into_iter().map(Arc::from));
-        for parent in self.get_supertypes(key) {
-            users.extend(self.get_di_consumers(&parent).into_iter().map(Arc::from));
+        let mut add = |found: Option<&Vec<String>>| {
+            let found = found.into_iter().flatten();
+            users.extend(found.map(|one| Arc::from(one.as_str())));
+        };
+        let consumers = self.di_consumers.read().unwrap();
+        add(self.interface_implementors.read().unwrap().get(key));
+        add(consumers.get(key));
+        // By this name and no other: a type of the tree and one from outside can have the
+        // same last name.
+        let hierarchy = self.type_hierarchy.read().unwrap();
+        for parent in hierarchy.get(key).into_iter().flatten() {
+            add(consumers.get(parent));
         }
         users
     }
@@ -2179,11 +2182,9 @@ impl AstIndex {
         append(&self.interface_implementors, part.interface_implementors);
         append(&self.di_consumers, part.di_consumers);
         append(&self.di_providers, part.di_providers);
-        let mut gives = self.gives.write().unwrap();
-        for (of, given) in taken(part.gives) {
-            gives.entry(of).or_default().extend(given);
-        }
-        drop(gives);
+        let mut jvm_files = self.jvm_files.write().unwrap();
+        jvm_files.extend(taken(part.jvm_files));
+        drop(jvm_files);
         let mut modules = self.modules.write().unwrap();
         modules.extend(taken(part.modules));
         let mut go_files = self.go_files.write().unwrap();
@@ -2889,7 +2890,7 @@ impl AstIndex {
             symbol_lines: RwLock::new(HashMap::new()),
             pending_refs: RwLock::new(HashMap::new()),
             extents: RwLock::new(HashMap::new()),
-            gives: RwLock::new(HashMap::new()),
+            jvm_files: RwLock::new(HashMap::new()),
             modules: RwLock::new(HashMap::new()),
             go_files: RwLock::new(HashMap::new()),
             rust_files: RwLock::new(HashMap::new()),

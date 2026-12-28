@@ -348,7 +348,10 @@ impl Text {
     }
 
     pub(crate) fn is_word(&self, i: usize, word: &str) -> bool {
-        self.word(i).is_some_and(|w| w == word)
+        self.tokens.get(i).is_some_and(|t| {
+            let code = &self.code[t.start..t.end];
+            t.kind == Kind::Word && code.iter().copied().eq(word.chars())
+        })
     }
 
     pub(crate) fn name(&self, i: usize) -> Option<String> {

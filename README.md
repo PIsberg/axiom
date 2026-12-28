@@ -33,11 +33,11 @@ snippet in that symbol's own language, and gets an answer in milliseconds.
 
 The blast radius walks the reverse dependency graph from a changed symbol to the
 tests that use it, so an agent runs those while it works instead of the whole
-suite. On a 38,920-symbol Java tree with 11,404 tests, a change to one symbol selects a
-median of **6 tests** and prunes a median of **99.9%** of the suite (seeded
-sample of 60 symbols, 8 of which no test reaches directly), and the selection itself
-takes a median of 0.24 s (measured 2026-12-27). A class that much of the suite uses
-selects more, 2,066 tests at the most here. The answers are specific to the
+suite. On a 39,958-symbol Java tree with 11,427 tests, a change to one symbol selects a
+median of **7 tests** and prunes a median of **99.9%** of the suite (seeded
+sample of 60 symbols, 6 of which no test reaches directly), and the selection itself
+takes a median of 0.14 s (measured 2026-12-28). A class that much of the suite uses
+selects more, 1,037 tests at the most here. The answers are specific to the
 symbol: the mean pairwise Jaccard overlap between two symbols' selections is
 0.01, so two different changes get two different test sets rather than one
 generic subset. The saving grows with the suite, which makes large, slow test
@@ -150,19 +150,19 @@ which 10,312 are tests.
 8 to 10 ms.
 
 The latencies above are from 2026-12-24. The blast-radius figures were taken again on
-2026-12-27, after the parsers had been rewritten, on newer commits of both trees: 3,398
-files and 11,404 tests in Tree A, 158 files and 653 tests in Tree B. They come from
+2026-12-28, after the parsers had been rewritten, on newer commits of both trees: 3,398
+files and 11,427 tests in Tree A, 160 files and 670 tests in Tree B. They come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
 which asks a running server about each non-test symbol in turn. Its output on
 this repository, at depth 1:
 
 ```text
-suite             653 tests
-non-test symbols  1912
-reach >= 1 test   514 of 1912 asked
-tests selected    mean 6.1, median 3, max 115
-pruned            mean 99.1%, median 99.5%
-mean Jaccard      0.01
+suite             670 tests
+non-test symbols  1975
+reach >= 1 test   522 of 1975 asked
+tests selected    mean 6.1, median 3, max 116
+pruned            mean 99.1%, median 99.6%
+mean Jaccard      0.00
 ```
 
 On 2026-12-24 a symbol here selected 37.5 tests on average. Fewer are selected now because
@@ -175,8 +175,8 @@ test when its own name began with `test_`, so 210 of this repository's own
 tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
-The two trees together show how the value scales: a median of 99.5% pruned on a
-653-test suite, 99.9% on an 11,404-test one, and the wall-clock saving grows with
+The two trees together show how the value scales: a median of 99.6% pruned on a
+670-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -402,9 +402,9 @@ for the other.
 
 ## Running Tests
 
-The suite is 653 test functions across 98 integration test files. 43 of those
+The suite is 670 test functions across 99 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 648 of the 653: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+Windows runs 665 of the 670: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
 `execve` race that has no Windows equivalent, so its three compile to nothing there, and
 two tests about files behind a symbolic link are for Unix alone.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is
