@@ -3,6 +3,7 @@
 //! The recorder is `record/Ran.java`, compiled by the JDK that the project has and handed to
 //! every JVM by `JAVA_TOOL_OPTIONS`, so that no build file has to know about it.
 
+use crate::suite::{Reports, shell};
 use anyhow::{Context, Result, ensure};
 use axiom_core::{Recording, differences, git};
 use std::collections::BTreeSet;
@@ -69,14 +70,17 @@ pub fn run(path: &Path, test_command: &str) -> Result<()> {
         Ok(theirs) if !theirs.trim().is_empty() => format!("{theirs} {agent}"),
         _ => agent,
     };
-    let started = SystemTime::now();
+    let before = Reports::below(&root);
     let status = shell(test_command)
         .current_dir(path)
         .env("JAVA_TOOL_OPTIONS", options)
         .status()
         .context("the command did not start")?;
     // A test that fails stops early and has not run all that it would.
-    let failed = failed_since(&root, started);
+    let failed: BTreeSet<String> = (before.failed_since(&root).into_iter())
+        .map(|test| test.class.unwrap_or_default())
+        .map(|class| class.split('$').next().unwrap_or_default().to_string())
+        .collect();
     ensure!(
         status.success() || !failed.is_empty(),
         "The command failed, {status}, and no report below {} says in which test, so nothing was kept",
@@ -125,49 +129,6 @@ pub fn run(path: &Path, test_command: &str) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// The classes of which a report written since then has a test that failed, in the form that
-/// Surefire and Gradle give it.
-fn failed_since(directory: &Path, started: SystemTime) -> BTreeSet<String> {
-    let mut failed = BTreeSet::new();
-    let entries = std::fs::read_dir(directory).into_iter().flatten().flatten();
-    for entry in entries {
-        let (path, name) = (entry.path(), entry.file_name());
-        let name = name.to_string_lossy();
-        // This does not follow a link.
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() && !matches!(&*name, ".git" | "node_modules") {
-            failed.extend(failed_since(&path, started));
-        }
-        let of_report = name
-            .strip_prefix("TEST-")
-            .and_then(|n| n.strip_suffix(".xml"));
-        let Some(of_report) = of_report.filter(|_| kind.is_file()) else {
-            continue;
-        };
-        let written = entry.metadata().and_then(|meta| meta.modified());
-        if written.is_ok_and(|written| written < started) {
-            continue;
-        }
-        let text = std::fs::read(&path).unwrap_or_default();
-        for test in String::from_utf8_lossy(&text).split("<testcase").skip(1) {
-            let test = test.split("</testcase>").next().unwrap_or(test);
-            if !["<failure", "<error"]
-                .iter()
-                .any(|mark| test.contains(mark))
-            {
-                continue;
-            }
-            let class = test.split_once("classname=\"").map(|(_, rest)| rest);
-            let class = class.and_then(|rest| rest.split('"').next());
-            let class = class.filter(|class| !class.is_empty()).unwrap_or(of_report);
-            failed.insert(class.split('$').next().unwrap_or(class).to_string());
-        }
-    }
-    failed
 }
 
 /// Compiles the recorder and packs it.
@@ -219,20 +180,4 @@ fn recorder(scratch: &Path) -> Result<PathBuf> {
         );
     }
     Ok(scratch.join("ran.jar"))
-}
-
-#[cfg(windows)]
-fn shell(command: &str) -> Command {
-    use std::os::windows::process::CommandExt;
-    let mut shell = Command::new("cmd");
-    // Only the outer quotes are taken off, so those in the command stay what they are.
-    shell.raw_arg(format!("/S /C \"{command}\""));
-    shell
-}
-
-#[cfg(not(windows))]
-fn shell(command: &str) -> Command {
-    let mut shell = Command::new("sh");
-    shell.args(["-c", command]);
-    shell
 }

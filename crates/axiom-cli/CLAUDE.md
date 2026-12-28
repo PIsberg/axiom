@@ -1,7 +1,8 @@
 # axiom-cli
 
 clap subcommands (21 as of 2026-12-27), all of which drive `AxiomMcpServer`. Nothing depends on
-this crate. `src/mutate.rs` holds the in-place symbol mutation that `cache-validate` uses.
+this crate. `src/mutate.rs` holds the in-place symbol mutation that `cache-validate` uses, and `src/suite.rs`
+the run of a project's own tests and the reading of which failed, which `axiom record` uses as well.
 
 ## Ground truth comes from `cache-validate`, not from the audit
 
@@ -15,23 +16,43 @@ and restores them from `Drop`, so a panic between writing and restoring still pu
 Three rules keep it honest. A mutation that does not compile is thrown away, since it fails every
 test for one reason and says nothing about dependencies. A run where nothing failed is reported as
 establishing nothing rather than as a pass. And the suite runs once without a change first: a test that
-is red already is left out, and a project that does not compile is refused.
+is red already is left out, and a project that does not compile is refused, as is a command that fails and names
+no test.
 `tests/cache_validate_blames_only_what_it_broke.rs` pins the last one, because two red tests were
 reported as 20 holes in the graph.
 
 Whether a mutation compiled is told by whether a test ran, and not by a compiler error in the output
 alone: a failing test here quotes one often, and the mutations that broke the most tests were thrown away.
 
+A command that fails is not one of which no test failed. Only cargo's output used to be read, so on a pytest
+project a test failed and the tool said that none did (#151). JUnit XML is read too now, and a failure that nothing
+names is counted apart: it may have been a compiler. A report has the class of a test, so two tests of one name are
+told apart, and where the index has none in that class, as for an inherited one, every test of the name will do.
+Gradle has a run of a parameterised test by what it displays, `[1] 1`, and such a title stands for its class. A name
+that could be one of a test does not: it stays unknown and counts as missed.
+`tests/cache_validate_reads_any_suite.rs` and the tests in `suite.rs` pin these. pytest 9.0.2, Surefire and Gradle 9.9.1
+were tried with a small project each on 2026-12-27, and no other runner was.
+
+Python kept bytecode of the broken source: it goes by the size and the second of the last change, and `<` is as long
+as `>`. In 10 of 12 repeats a quick suite then ran the wrong code, and after 5 of the 12 so did the project, with
+everything put back. So no command is run without `PYTHONDONTWRITEBYTECODE`.
+
 A test that failed and that the index does not know as a test counts as missed. It used to be passed over,
 which made the graph look best where it was blind. The table of depths at the end is from the same runs, so
 what a deeper radius costs in tests stands beside what it finds. The test command has to have
 `--no-fail-fast` or the like, since a test that did not get to run looks like one that passed.
 
-On 2026-12-27 ten mutations broke 293 tests here. The blast radius at depth 2 had picked 92 of them, and
-`axiom affected`, which the tool asks as well, all 293. On 2026-12-24 the same ten symbols broke 240 tests and
-depth 2 had 84. The selector was changed in between because of them, so the 293 are a check that those holes are
-closed and no measure of others (#153). `docs/verdict_cache_audit.md` has both tables. A run takes about 15 minutes
-for each symbol, so do it in a clone and not in the tree somebody works in.
+On 2026-12-27 it broke 20 symbols drawn at random from those that no earlier run had used (#153). 15 of the changes
+broke 214 tests. The blast radius at depth 2 had picked 8 of them, and `axiom affected`, which the tool asks as well,
+all 214. That is the figure to quote, with the 15 beside it. The 293 of ten symbols from the same day are no measure of
+that: the selector had been changed because of them. After a change to the selector the next figure needs symbols that
+are new again. `docs/verdict_cache_audit.md` has all tables.
+
+Two things went wrong in that run and are not seen in what the tool prints. A test with a time limit failed because
+the machine was busy, and looked like a miss: a miss counts when the test fails again alone with the change, and
+passes alone without it. And a change made a test run without end, which the tool waits for: give the command a limit.
+A symbol takes 5 to 7 minutes on an idle machine and up to 30 on a busy one, so do it in a clone and not in the tree
+somebody works in.
 
 ## Behind the selector, the cache's saving and its unsafety are one number
 

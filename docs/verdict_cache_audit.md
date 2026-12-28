@@ -515,5 +515,74 @@ price of leaving out the other 59% of the suite without a miss here. It is ten
 symbols of one repository, half of them ones that most of it goes through, and the
 selector was changed after these ten had failed. 200 of the 293 come from one symbol.
 So the table shows that the holes found on 2026-12-24 are closed, and not how often
-`axiom affected` misses a test on symbols nobody looked at (#153). A verdict
-cache is no nearer: the keys of 42 of the 293 tests did not move.
+`axiom affected` misses a test on symbols nobody looked at. The next section does. A
+verdict cache is no nearer: the keys of 42 of the 293 tests did not move.
+
+## Twenty symbols that nobody had tried (2026-12-27)
+
+Commit 7a48753, on Windows, with `cargo test --release --no-fail-fast` and nothing red
+before. The rules were written down before the first suite ran (#153):
+
+- **Drawn from** the 587 symbols in `crates/*/src` that `cache-validate` can break,
+  outside test modules and without those that earlier runs are known to have broken.
+- **By** Python's `random.Random(153).sample` over the sorted names. One change did not
+  compile (`rust.rs::Reader::alias`), and the next one drawn took its place.
+- **Asked** before any suite ran, with the real git diff of each change. A failing test
+  counts as found when one of the commands of `axiom affected` runs it. `cache-validate`
+  also holds it against the list of tests, and there too none was missing.
+- **A miss counts** when the test fails again on its own with the change and passes on
+  its own without it.
+
+| Symbol that was broken | Tests that failed | Not in the blast radius, depth 2 | Not in `axiom affected` | Tests listed, of 640 | Tests its commands run, of 635 |
+|---|---|---|---|---|---|
+| `mcp.rs::load_fix_cache` | 7 | 4 | 0 | 195 | 239 |
+| `extents.rs::AstIndex::names_of` | 10 | 10 | 0 | 306 | 344 |
+| `c_family.rs::Reader::take` | 6 | 6 | 0 | 491 | 635 |
+| `trigram.rs::ZoektIndex::remove_document` | 0 | | | 476 | 635 |
+| `unrun.rs::end_by_brace` | 0 | | | 229 | 272 |
+| `native.rs::run_with_timeout` | 50 | 48 | 0 | 233 | 274 |
+| `names.rs::Tree::callable` | 4 | 4 | 0 | 461 | 635 |
+| `dashboard.rs::render` | 0 | | | 68 | 136 |
+| `python.rs::Reader::indent` | 39 | 39 | 0 | 491 | 635 |
+| `axiom-crdt/src/lib.rs::TreeOp::decode_binary` | 2 | 0 | 0 | 14 | 138 |
+| `axiom-crdt/src/lib.rs::apply_apart` | 0 | | | 205 | 251 |
+| `names.rs::Tree::below` | 4 | 4 | 0 | 461 | 635 |
+| `loads.rs::Reader::dotted` | 4 | 4 | 0 | 219 | 264 |
+| `python.rs::Reader::parts` | 2 | 2 | 0 | 491 | 635 |
+| `loads.rs::is_below` | 5 | 5 | 0 | 219 | 264 |
+| `dashboard.rs::gather` | 0 | | | 68 | 136 |
+| `extents.rs::AstIndex::is_titled` | 2 | 2 | 0 | 473 | 635 |
+| `python.rs::Reader::statement` | 77 | 77 | 0 | 491 | 635 |
+| `loads.rs::Reader::python` | 1 | 1 | 0 | 219 | 264 |
+| `scip_ingest.rs::render_symbol` | 1 | 0 | 0 | 78 | 146 |
+| Total | 214 | 206 | 0 | | |
+
+What each depth would have found, over the 15 changes that broke a test:
+
+| | Of the 214 | Tests listed for a change, of 640 |
+|---|---|---|
+| depth 1 | 4 (2%) | 0.5 |
+| depth 2 | 8 (4%) | 4.9 |
+| depth 3 | 22 (10%) | 23.3 |
+| depth 5 | 75 (35%) | 62.9 |
+| depth 8 | 110 (51%) | 135.7 |
+| `axiom affected` | 214 (100%) | 322.8 |
+
+How to read it:
+
+- **15 changes and no miss.** With 15 the share of changes that would have one can still
+  be up to 18% (95% confidence). The 214 are not 214 trials: 166 come from three changes.
+- **It costs half of the suite.** 323 tests are listed on average, and 425 of 635 are
+  run, because a build with more than half of its tests selected is run whole. For 7 of
+  the 15 that was everything, so there the commands could not miss.
+- **The blast radius does far worse here than on the ten symbols before**, 4% at depth 2
+  where it was 31%. It is what to run first, and says little about what else can fail.
+- **Two runs needed a second look.** `two_long_lists_do_not_multiply` failed beside the
+  first change and was not selected. It has a time limit and the machine was busy. Alone
+  it passed 3 of 3 times with the change and 3 of 3 without, so it is not in the table.
+  The third change made `a_file_nested_without_end_is_read_to_its_end` run without end.
+  That test counts as failed, and the suite was run again without it for the rest.
+- **One repository, in Rust, by the author of the tool,** and one kind of change for each
+  symbol: the first comparison, `&&` or `true` in it that can be turned around.
+
+A verdict cache is further away than it looked: the keys of 139 of the 214 did not move.

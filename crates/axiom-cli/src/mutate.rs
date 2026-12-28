@@ -207,28 +207,3 @@ mod tests {
         assert_eq!(mutated, source.replace("return True", "return False"));
     }
 }
-
-#[cfg(test)]
-mod output_tests {
-    /// Cargo's summary line begins with "test " and contains FAILED, exactly as
-    /// a failing test does. Counting it invented a failing test called
-    /// "result:", which accused nobody, since no symbol answers to that name,
-    /// and inflated the number a reader uses to judge how much ground truth a
-    /// run produced.
-    #[test]
-    fn the_summary_line_is_not_a_failing_test() {
-        let output = "\
-test test_totally_unrelated ... ok
-test test_gate_opens ... FAILED
-test result: FAILED. 1 passed; 1 failed; 0 ignored
-";
-        let names = crate::failing_test_names(output);
-        assert_eq!(names, vec!["test_gate_opens".to_string()], "{names:?}");
-    }
-
-    #[test]
-    fn a_passing_run_reports_nothing() {
-        let output = "test a ... ok\ntest b ... ok\ntest result: ok. 2 passed; 0 failed\n";
-        assert!(crate::failing_test_names(output).is_empty());
-    }
-}

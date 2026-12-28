@@ -12,9 +12,11 @@ mod gate;
 mod mutate;
 mod record;
 mod serve;
+mod suite;
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Instant;
+use suite::{Failed, Run};
 
 #[derive(Parser)]
 #[command(
@@ -84,7 +86,10 @@ enum Commands {
         #[arg(short, long, default_value = ".")]
         path: String,
         /// The project's own test command, run once per mutation. It has to go on after a
-        /// failure, or the tests that it did not get to look as if they had passed.
+        /// failure, or the tests that it did not get to look as if they had passed. Which test
+        /// failed is read from cargo's output and from JUnit XML reports written below the path.
+        /// Surefire and Gradle write them. For pytest it takes --junitxml=report.xml and
+        /// --continue-on-collection-errors
         #[arg(short, long, default_value = "cargo test --no-fail-fast")]
         test_command: String,
         /// How many symbols to mutate. Each one costs a full test run.
@@ -1485,6 +1490,8 @@ enum Outcome {
     /// Nothing failed. The mutation was equivalent, or nothing covers the
     /// symbol. Either way there is no ground truth in it.
     NothingFailed,
+    /// The command failed and nothing says in which test, or whether it was one.
+    FailedWithoutAName,
     /// Tests failed, and here is what the graph said about each.
     Failed {
         missed_by_closure: Vec<String>,
@@ -1497,6 +1504,12 @@ enum Outcome {
         by_depth: Vec<Reach>,
     },
 }
+
+/// Where `suite` looks for the tests that failed.
+const HOW_A_TEST_IS_NAMED: &str =
+    " Failing tests are read from cargo's output and from JUnit XML reports written
+ below --path. Surefire and Gradle write them. For pytest it takes
+ --junitxml=report.xml --continue-on-collection-errors";
 
 /// How far the blast radius is followed to say what each depth would have given.
 const DEEPEST: usize = 8;
@@ -1613,23 +1626,30 @@ fn run_cache_validate(
     // fails under every mutation too, and would be reported each time as one the
     // graph missed.
     println!(" Running the suite once without a change...");
-    let unchanged = run_test_command(test_command, root)?;
-    if did_not_compile(&unchanged) {
+    let unchanged = Run::of(test_command, root)?;
+    if unchanged.did_not_compile() {
         anyhow::bail!(
             "the project does not compile with `{test_command}` before anything is changed, so breaking a symbol would show nothing"
         );
     }
-    let red_already = failing_test_names(&unchanged);
+    if unchanged.failed_without_a_name() {
+        anyhow::bail!(
+            "`{test_command}` fails before anything is changed and names no test that did, so breaking a symbol would show nothing.\n{HOW_A_TEST_IS_NAMED}"
+        );
+    }
+    let red_already = unchanged.failed;
     if !red_already.is_empty() {
+        let names: Vec<String> = red_already.iter().map(Failed::to_string).collect();
         println!(
             " {} test(s) fail without a change and are left out: {}",
-            red_already.len(),
-            red_already.join(", ")
+            names.len(),
+            names.join(", ")
         );
     }
 
     let mut produced_failure = 0usize;
     let mut equivalent = 0usize;
+    let mut without_a_name = 0usize;
     let mut skipped = 0usize;
     let mut closure_holes: Vec<(String, String)> = Vec::new();
     let mut radius_holes: Vec<(String, String)> = Vec::new();
@@ -1662,6 +1682,10 @@ fn run_cache_validate(
             Some(Outcome::NothingFailed) => {
                 equivalent += 1;
                 println!("no test failed");
+            }
+            Some(Outcome::FailedWithoutAName) => {
+                without_a_name += 1;
+                println!("the command failed and names no test");
             }
             Some(Outcome::Failed {
                 missed_by_closure,
@@ -1698,16 +1722,28 @@ fn run_cache_validate(
     println!();
     println!(" Mutations that produced a real failure: {produced_failure}");
     println!(" Mutations nothing noticed:              {equivalent}");
+    println!(" Mutations that failed without a name:   {without_a_name}");
     println!(" Mutations skipped:                      {skipped}");
     println!();
+    if without_a_name > 0 {
+        println!(
+            " After {without_a_name} of them the command failed and no failing test could be read, so"
+        );
+        println!(" whether the graph has it is not known. The change may not compile, or the");
+        println!(" command does not say.");
+        println!("{HOW_A_TEST_IS_NAMED}");
+        println!();
+    }
 
     // An empty findings list means nothing only if something was actually
     // tested. Absence of findings is not evidence of correctness, and a run
     // where no mutation broke anything must not read like a clean bill.
     if produced_failure == 0 {
         println!(" No mutation produced a failing test, so this run establishes nothing.");
-        println!(" Raise --samples, or point --test-command at a suite that covers the");
-        println!(" code being mutated.");
+        if without_a_name == 0 {
+            println!(" Raise --samples, or point --test-command at a suite that covers the");
+            println!(" code being mutated.");
+        }
         return Ok(());
     }
 
@@ -1785,7 +1821,7 @@ fn mutate_and_run(
     root: &std::path::Path,
     depth: usize,
     closures: &std::collections::HashMap<String, std::collections::HashSet<String>>,
-    red_already: &[String],
+    red_already: &[Failed],
 ) -> anyhow::Result<Option<Outcome>> {
     let Some(node) = index.get_symbol(symbol) else {
         return Ok(None);
@@ -1797,15 +1833,18 @@ fn mutate_and_run(
     // Restore before looking at the output, so a parse that panics still leaves
     // the tree as it was found.
     let guard = mutate::Restore::write(&mutation.file, &mutation.mutated)?;
-    let output = run_test_command(test_command, root);
+    let run = Run::of(test_command, root);
     guard.restore()?;
-    let output = output?;
+    let run = run?;
 
-    if did_not_compile(&output) {
+    if run.did_not_compile() {
         return Ok(Some(Outcome::DidNotCompile));
     }
+    if run.failed_without_a_name() {
+        return Ok(Some(Outcome::FailedWithoutAName));
+    }
 
-    let mut failed = failing_test_names(&output);
+    let mut failed = run.failed;
     failed.retain(|test| !red_already.contains(test));
     if failed.is_empty() {
         return Ok(Some(Outcome::NothingFailed));
@@ -1830,27 +1869,23 @@ fn mutate_and_run(
     let mut left_out = Vec::new();
     let mut unknown = 0;
 
-    for name in &failed {
-        // A failing test is reported by its short name, and several indexed
-        // symbols can answer to one. A hole is claimed only when none of them
-        // covers the symbol: accusing the graph on an ambiguous match would be
-        // the confident wrong answer this tool exists to catch.
-        let matching: Vec<&String> = closures
-            .keys()
-            .filter(|key| key.rsplit([':', '#', '.']).next() == Some(name))
-            .collect();
+    for test in &failed {
+        // Several indexed symbols can answer to the name a run gives a test. A hole is
+        // claimed only when none of them covers the symbol: accusing the graph on an
+        // ambiguous match would be the confident wrong answer this tool exists to catch.
+        let matching = test.among(closures.keys());
         if matching.is_empty() {
             unknown += 1;
-            missed_by_closure.push(name.clone());
-            missed_by_blast_radius.push(name.clone());
-            left_out.push(name.clone());
+            missed_by_closure.push(test.to_string());
+            missed_by_blast_radius.push(test.to_string());
+            left_out.push(test.to_string());
             continue;
         }
         if !matching
             .iter()
             .any(|k| closures.get(*k).is_some_and(|c| c.contains(&canonical)))
         {
-            missed_by_closure.push(name.clone());
+            missed_by_closure.push(test.to_string());
         }
         // A type is listed for the tests in it that no symbol stands for.
         let has_it = |tests: &[String]| {
@@ -1861,13 +1896,13 @@ fn mutate_and_run(
             tests.iter().any(is_it)
         };
         if !has_it(&selected) {
-            missed_by_blast_radius.push(name.clone());
+            missed_by_blast_radius.push(test.to_string());
         }
         for (reach, tests) in by_depth.iter_mut().zip(&survey) {
             reach.failed += usize::from(has_it(tests));
         }
         if !survey.last().is_some_and(|tests| has_it(tests)) {
-            left_out.push(name.clone());
+            left_out.push(test.to_string());
         }
     }
 
@@ -1879,66 +1914,4 @@ fn mutate_and_run(
         unknown,
         by_depth: by_depth.to_vec(),
     }))
-}
-
-fn run_test_command(test_command: &str, root: &std::path::Path) -> anyhow::Result<String> {
-    let mut parts = test_command.split_whitespace();
-    let program = parts.next().unwrap_or("cargo");
-    let args: Vec<&str> = parts.collect();
-
-    let out = std::process::Command::new(program)
-        .args(&args)
-        .current_dir(root)
-        .output()?;
-
-    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-    combined.push_str(&String::from_utf8_lossy(&out.stderr));
-    Ok(combined)
-}
-
-/// Whether nothing was run because the project does not compile. Cargo builds every test
-/// before it runs the first, so where one has run, the compiler error is one that a test
-/// speaks of.
-fn did_not_compile(output: &str) -> bool {
-    let is_a_result = |line: &str| line.trim_start().starts_with("test result: ");
-    (output.contains("error[E") || output.contains("could not compile"))
-        && !output.lines().any(is_a_result)
-}
-
-/// Test names a run reported as failing, in cargo's shape:
-/// `test some::name ... FAILED`.
-///
-/// A suite reporting differently yields nothing here, which is why the summary
-/// counts how many mutations produced a real failure. A run where nothing parses
-/// reads as "this establishes nothing" rather than as a clean bill of health.
-fn failing_test_names(output: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    for line in output.lines() {
-        let Some(rest) = line.trim().strip_prefix("test ") else {
-            continue;
-        };
-        // `test result: FAILED. 1 passed; 1 failed` also begins with "test " and
-        // also contains FAILED, and counting it invented a failing test called
-        // "result:". It matched no indexed symbol so it accused nobody, but it
-        // inflated the count this tool reports, which is the number a reader
-        // would use to judge how much ground truth a run produced.
-        if rest.starts_with("result:") {
-            continue;
-        }
-        let Some((name, status)) = rest.split_once(" ... ") else {
-            continue;
-        };
-        if !status.trim_start().starts_with("FAILED") || name.is_empty() {
-            continue;
-        }
-        let short = name
-            .rsplit([':', '#', '.'])
-            .next()
-            .unwrap_or(name)
-            .to_string();
-        if !names.contains(&short) {
-            names.push(short);
-        }
-    }
-    names
 }

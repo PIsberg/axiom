@@ -46,11 +46,13 @@ suites exactly where the feature earns the most.
 The blast radius is a first pass. What may be left out at the end is what
 `axiom affected` answers, for a whole diff and with no limit on depth, and that is
 measured too. `axiom cache-validate` breaks symbols on purpose and runs the project's
-own suite. On this repository on 2026-12-27 ten such changes made 293 tests fail.
-The blast radius at depth 2 had 92 of them, and `axiom affected` had all 293 while
-it left out 59% of the suite. The selector had been changed after an earlier run on the
-same ten symbols, so this shows those holes closed and not how often it misses elsewhere
-([#153](https://github.com/PIsberg/axiom/issues/153)).
+own suite. On this repository on 2026-12-27 it broke 20 symbols, drawn at random from
+those it can break and that no earlier run had used. 15 of the changes made a test fail,
+214 tests in all. `axiom affected` had every one, and the blast radius at depth 2 had 8.
+For that `axiom affected` lists half of the suite on average, and its commands run two
+thirds. No miss in 15 changes still leaves room for one in up to 18% of them (95%
+confidence), and this is one Rust repository: see
+[verdict_cache_audit.md](docs/verdict_cache_audit.md#twenty-symbols-that-nobody-had-tried-2026-12-27).
 
 ### Coordinate many agents on one codebase
 
@@ -149,17 +151,17 @@ which 10,312 are tests.
 
 The latencies above are from 2026-12-24. The blast-radius figures were taken again on
 2026-12-27, after the parsers had been rewritten, on newer commits of both trees: 3,398
-files and 11,404 tests in Tree A, 156 files and 640 tests in Tree B. They come from
+files and 11,404 tests in Tree A, 158 files and 653 tests in Tree B. They come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
 which asks a running server about each non-test symbol in turn. Its output on
 this repository, at depth 1:
 
 ```text
-suite             640 tests
-non-test symbols  1889
-reach >= 1 test   507 of 1889 asked
+suite             653 tests
+non-test symbols  1912
+reach >= 1 test   514 of 1912 asked
 tests selected    mean 6.1, median 3, max 115
-pruned            mean 99.0%, median 99.5%
+pruned            mean 99.1%, median 99.5%
 mean Jaccard      0.01
 ```
 
@@ -174,7 +176,7 @@ tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
 The two trees together show how the value scales: a median of 99.5% pruned on a
-640-test suite, 99.9% on an 11,404-test one, and the wall-clock saving grows with
+653-test suite, 99.9% on an 11,404-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -382,7 +384,7 @@ for the other.
 | `axiom affected [--since REV] [--format text\|commands\|json]` | Every test that the change since a git revision can make fail, and the commands that run them, or what makes a full run necessary. `HEAD`, the default, is what is not committed yet; `main` is the whole branch |
 | `axiom symbol --path <SYM>` | AST node metadata, signature and direct dependencies |
 | `axiom record --test-command <CMD>` | Runs the tests of a Java project once and keeps which test ran which methods and read which files, in `.axiom/ran.json`. `axiom affected` then leaves out the tests that did not run a method whose body changed |
-| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select, and what each depth and `axiom affected` would have selected. `--symbol <SYM>` breaks that one instead of a sample |
+| `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select, and what each depth and `axiom affected` would have selected. `--symbol <SYM>` breaks that one instead of a sample. `--test-command <CMD>` is `cargo test --no-fail-fast` unless given; another suite is read from the JUnit XML reports it writes |
 | `axiom cache-audit --path <DIR>` | Measures what a verdict cache would decide against what the blast radius selects, without caching anything or skipping any test. See [docs/verdict_cache_audit.md](docs/verdict_cache_audit.md) |
 | `axiom bench --iterations <N>` | Measures how long one Rust evaluation takes on this machine: min, median, max, mean |
 | `axiom demo` | Walks through one change as an agent makes it, against a seeded fixture in a temporary workspace, and prints how long each step took |
@@ -400,9 +402,9 @@ for the other.
 
 ## Running Tests
 
-The suite is 640 test functions across 97 integration test files. 43 of those
+The suite is 653 test functions across 98 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 635 of the 640: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+Windows runs 648 of the 653: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
 `execve` race that has no Windows equivalent, so its three compile to nothing there, and
 two tests about files behind a symbolic link are for Unix alone.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is
