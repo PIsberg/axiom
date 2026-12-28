@@ -1,5 +1,7 @@
 //! How the runners of each language are told which tests to run.
 
+mod jvm;
+
 use axiom_ast::AstIndex;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -24,7 +26,17 @@ struct Build<'a> {
     is_everything: bool,
 }
 
-/// The commands that run `tests`, and the tests that no runner is known for here. A command
+/// What an agent is told to do about the tests that a change can break.
+#[derive(Default)]
+pub(crate) struct ToRun {
+    pub commands: Vec<String>,
+    /// Tests that no runner is known for here.
+    pub by_hand: Vec<String>,
+    /// Why some of those have no command, though their runner is known.
+    pub because: BTreeSet<&'static str>,
+}
+
+/// The commands that run `tests`, and the tests that there is none for. A command
 /// can run more than it has to and never less. Those of the builds that a changed file is in
 /// come first: the others may use what was installed of it, and not what is here.
 pub(crate) fn to_run(
@@ -33,18 +45,25 @@ pub(crate) fn to_run(
     changed: &[String],
     tests: &BTreeSet<String>,
     every: &BTreeSet<String>,
-) -> (Vec<String>, Vec<String>) {
+) -> ToRun {
     let by_file = index.by_file(every);
     let manifests = Manifests::of(index, root);
     let mut by_hand = BTreeSet::new();
+    let mut because = BTreeSet::new();
     let mut by_language: BTreeMap<&str, BTreeMap<(&str, &str), Build>> = BTreeMap::new();
     for (file, all) in &by_file {
         let total = all.len();
+        // What a runner is told: the test, its class, or no more than its file.
+        let is_said = |key: &&str| match language_of(file) {
+            "jvm" => is_name(index.outer_class(key)),
+            "script" => true,
+            _ => can_be_said(key),
+        };
         let (names, unsaid): (Vec<&str>, Vec<&str>) = all
             .iter()
             .copied()
             .filter(|key| tests.contains(*key))
-            .partition(|key| is_run_by_file(file) || can_be_said(key));
+            .partition(is_said);
         by_hand.extend(unsaid.iter().map(|key| key.to_string()));
         let build = can_be_said(file)
             .then(|| manifests.build_of(file))
@@ -76,12 +95,18 @@ pub(crate) fn to_run(
         builds.retain(|_, build| !build.files.is_empty());
         for ((tool, dir), build) in &builds {
             let is_other = !own.contains(&(tool, dir));
+            let of_jvm = match *tool {
+                "mvn" => jvm::maven(&manifests, dir, build),
+                "gradle" => jvm::gradle(&manifests, dir, build),
+                _ => jvm::Told::default(),
+            };
+            by_hand.extend(of_jvm.left.iter().map(|key| key.to_string()));
+            because.extend(of_jvm.because);
             let run = match *tool {
                 "cargo" => cargo(&manifests, dir, build),
                 "pytest" => pytest(build),
                 "go" => go(dir, build),
-                "mvn" => maven(dir, build),
-                "gradle" => gradle(dir, build),
+                "mvn" | "gradle" => of_jvm.commands,
                 _ => script(&manifests, dir, build),
             };
             commands.extend(run.into_iter().map(|command| (is_other, command)));
@@ -95,7 +120,11 @@ pub(crate) fn to_run(
     }
     commands.sort_by_key(|(is_other, _)| *is_other);
     let commands = commands.into_iter().map(|(_, command)| command);
-    (commands.collect(), by_hand.into_iter().collect())
+    ToRun {
+        commands: commands.collect(),
+        by_hand: by_hand.into_iter().collect(),
+        because,
+    }
 }
 
 /// Files with one of these are run by the same runner.
@@ -105,11 +134,6 @@ fn language_of(file: &str) -> &str {
         "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => "script",
         other => other,
     }
-}
-
-/// Whether the runner of a file is told no more than that, or the class it is named after.
-fn is_run_by_file(file: &str) -> bool {
-    matches!(language_of(file), "jvm" | "script")
 }
 
 /// What says how a directory is built, each file read once.
@@ -168,8 +192,7 @@ impl<'a> Manifests<'a> {
             "py" => Some(("pytest", "")),
             "go" => Some(("go", self.above(file, &["go.mod"]).next()?)),
             "jvm" => {
-                let settings = &["settings.gradle", "settings.gradle.kts"];
-                let builds = &["build.gradle", "build.gradle.kts"];
+                let (settings, builds) = (&jvm::SETTINGS, &jvm::BUILDS);
                 let mut poms = self.above(file, &["pom.xml"]);
                 let of_gradle = self.above(file, builds).next();
                 // Whichever is nearer, and Maven where a directory has both.
@@ -266,21 +289,17 @@ fn is_letter(c: char) -> bool {
 /// given, and a repository can have a file called `$(...)`, which a shell runs between quotes
 /// as well. This lists what is harmless there and not what is not: PowerShell takes three
 /// more characters for a double quote, which a list of the others had missed. No part starts
-/// with a dash, since a runner that is started further down gets the rest as an option. What
-/// runs Java is given a class, between no quotes, so that has to be a name.
+/// with a dash, since a runner that is started further down gets the rest as an option.
 fn can_be_said(path: &str) -> bool {
-    let is_name = |class: &str| class.chars().all(|c| is_letter(c) || c == '_');
-    (language_of(path) != "jvm" || is_name(class_of(path)))
-        && !path.split('/').any(|part| part.starts_with('-'))
+    !path.split('/').any(|part| part.starts_with('-'))
         && path
             .chars()
             .all(|c| is_letter(c) || "_-./:=@+, []()".contains(c))
 }
 
-/// The name of a Java, Kotlin or Scala file, which is that of the class in it.
-fn class_of(path: &str) -> &str {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.split('.').next().unwrap_or(name)
+/// Whether a class can stand in a command. What runs Java is given it between no quotes.
+fn is_name(class: &str) -> bool {
+    class.chars().all(|c| is_letter(c) || c == '_')
 }
 
 /// A path that can be said, as an argument for a shell.
@@ -489,39 +508,6 @@ fn go(module: &str, build: &Build) -> Vec<String> {
         }
     };
     packages.into_iter().map(run).collect()
-}
-
-/// By class: the graph goes by types there, and so does what is selected.
-fn classes<'a>(build: &Build<'a>) -> BTreeSet<&'a str> {
-    build.files.iter().map(|of| class_of(of.file)).collect()
-}
-
-fn maven(dir: &str, build: &Build) -> Vec<String> {
-    let start = match dir {
-        "" => "mvn test".to_string(),
-        dir => format!("mvn -f {} test", quoted(dir)),
-    };
-    if build.is_everything {
-        return vec![start];
-    }
-    // A module that has none of them would end the build. Without the quotes PowerShell splits
-    // the one at its dot, and cannot read the other for its commas.
-    let start = format!("{start} \"-Dsurefire.failIfNoSpecifiedTests=false\" \"-Dtest=");
-    let classes = classes(build).into_iter().map(str::to_string);
-    in_parts((&start, "\""), ",", classes)
-}
-
-fn gradle(dir: &str, build: &Build) -> Vec<String> {
-    let start = match dir {
-        "" => "./gradlew test".to_string(),
-        dir => format!("./gradlew -p {} test", quoted(dir)),
-    };
-    if build.is_everything {
-        return vec![start];
-    }
-    let classes = classes(build).into_iter();
-    let classes = classes.map(|class| format!("--tests {class}"));
-    in_parts((&format!("{start} "), ""), " ", classes)
 }
 
 /// By file, which is what all of these runners take.

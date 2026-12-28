@@ -36,6 +36,8 @@ pub struct Affected {
     pub commands: Vec<String>,
     /// Tests for which there is no telling how they are run.
     pub by_hand: Vec<String>,
+    /// Why some of those have no command, though something runs the tests beside them.
+    pub why_by_hand: BTreeSet<&'static str>,
     /// What a recorded run said to this, if there is one.
     pub recorded: Option<Recorded>,
     /// The tests that a recording has with what changed, whatever the graph says.
@@ -167,8 +169,9 @@ impl Affected {
         } else {
             &every
         };
-        (found.commands, found.by_hand) =
-            commands::to_run(&now, &root, &found.files, to_run, &every);
+        let to_run = commands::to_run(&now, &root, &found.files, to_run, &every);
+        (found.commands, found.by_hand) = (to_run.commands, to_run.by_hand);
+        found.why_by_hand = to_run.because;
         Ok(found)
     }
 
@@ -455,6 +458,9 @@ impl Affected {
                 answer["shown_in_part"][name] = json!(all.len());
             }
             answer[name] = json!(&all[..all.len().min(most)]);
+        }
+        if !self.why_by_hand.is_empty() {
+            answer["without_a_command_because"] = json!(self.why_by_hand);
         }
         match &self.recorded {
             Some(Recorded::Used {

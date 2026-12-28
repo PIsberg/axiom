@@ -736,10 +736,19 @@ they are worth running first.
   file in them come first. Another one may use what was installed of your code and not
   what you changed, so install it before you run those. Where a command would name more
   than 50 tests and at least half of a build, it runs all of it.
+
+  Java, Kotlin and Scala tests are named by their outermost class, whatever its file is
+  called. In Gradle each project is told its own, `./gradlew :core:test --tests GateTest`,
+  since a project that is given a name it does not have ends the build. A source set beside
+  `src/test` is run by the task of its name where a build file mentions that name. In Maven
+  a class called `IT*`, `*IT` or `*ITCase` is for Failsafe, and gets a `mvn verify` of its
+  own with `-Dit.test=`, where a `pom.xml` says that Failsafe runs in that module.
 * `tests_without_a_command`: tests that no known runner has, which is all of C and C++,
   Java that neither Maven nor Gradle builds, and those whose name, or that of their file,
   has anything in it but letters, digits, spaces and `_-./:=@+,[]()`, since that may not be
-  safe in every shell.
+  safe in every shell. An integration test of Maven without Failsafe and a Gradle source
+  set that no build file mentions are listed here too, and `without_a_command_because` says
+  so. It is only there then.
 * `shown_in_part`: only there when a list was cut, with how many it really has. The lists
   end at 100, and `commands` at 40; `axiom affected --format commands` prints them all.
 * `changed_and_untested`: changed symbols that no test leads to. A green run says nothing

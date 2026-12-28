@@ -252,6 +252,19 @@ impl AstIndex {
         files.iter().filter_map(of_file).collect()
     }
 
+    /// The class that a runner knows a test of Java, Kotlin or Scala by: the outermost of the
+    /// types around it, without its package. That need not be the name of the file.
+    pub fn outer_class<'a>(&self, key: &'a str) -> &'a str {
+        let nodes = self.nodes.read().unwrap();
+        let owner = key.split_once("::").map_or(key, |(owner, _)| owner);
+        let ends = owner.match_indices('.').map(|(at, _)| at);
+        let outer = ends
+            .map(|at| &owner[..at])
+            .find(|outer| nodes.contains_key(*outer))
+            .unwrap_or(owner);
+        outer.rsplit('.').next().unwrap_or(outer)
+    }
+
     /// The files that the scan read.
     pub fn files(&self) -> Vec<String> {
         self.file_roots.read().unwrap().keys().cloned().collect()

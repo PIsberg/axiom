@@ -689,7 +689,7 @@ fn a_test_is_run_by_the_build_that_it_is_a_part_of() {
             "plugin/src/test/java/a/PluginTest.java",
             &test("PluginTest"),
         ),
-        ("mobile/settings.gradle.kts", "x"),
+        ("mobile/settings.gradle.kts", "include(\":app\")"),
         ("mobile/build.gradle.kts", "x"),
         ("mobile/app/build.gradle.kts", "x"),
         ("mobile/app/src/test/java/a/AppTest.java", &test("AppTest")),
@@ -721,7 +721,7 @@ fn a_test_is_run_by_the_build_that_it_is_a_part_of() {
         [
             format!("mvn {tests} \"-Dtest=CoreTest,WebTest\""),
             "cargo test --manifest-path rust/Cargo.toml -p in --test a -- opens".to_string(),
-            "./gradlew -p mobile test --tests AppTest".to_string(),
+            "./gradlew -p mobile :app:test --tests AppTest".to_string(),
             format!("mvn -f old {tests} \"-Dtest=OldTest\""),
             format!("mvn -f plugin {tests} \"-Dtest=PluginTest\""),
             "cargo test --manifest-path rust/out/Cargo.toml -p out --test a -- opens".to_string(),
@@ -745,6 +745,240 @@ fn a_test_is_run_by_the_build_that_it_is_a_part_of() {
             "cargo test --manifest-path rust/out/Cargo.toml --workspace --doc",
         ]
     );
+}
+
+const GATE_JAVA: &str = "package a;\npublic class Gate {\n    public int open() { return 1; }\n}\n";
+
+/// A test class in package `a` whose one test opens the gate.
+fn opens(name: &str) -> String {
+    format!("class {name} {{\n    @Test void opens() {{ new Gate().open(); }}\n}}\n")
+}
+
+/// What there is to run once the gate opens in another way.
+fn to_run(gate: &str, files: &[(&str, &str)]) -> Affected {
+    let mut all = vec![(gate, GATE_JAVA)];
+    all.extend(files);
+    let repository = Repository::of(&all);
+    repository.edit(gate, "return 1", "return 2");
+    let found = repository.affected();
+    assert_eq!(found.reasons, [""; 0]);
+    found
+}
+
+/// Maven finds no class that is called as its file and is content: a green run of nothing.
+#[test]
+fn a_class_is_named_and_not_the_file_that_it_is_in() {
+    let two = format!("package a;\n{}{}", opens("PairTest"), opens("SecondTest"));
+    let quiet = "class QuietTest {\n    @Test void quiet() { }\n}\n";
+    let second = format!("package a;\n{quiet}{}", opens("ApartTest"));
+    let nested = "package a;\nclass NestTest {\n    @Test void other() { }\n    @Nested class Inner {\n        @Nested class Deep { @Test void opens() { new Gate().open(); } }\n    }\n}\n";
+    let kotlin = "package a\n\nclass OpenTest {\n    @Test fun opens() { Gate().open() }\n}\n\nclass OtherTest {\n    @Test fun other() { }\n}\n\nclass `a;id` {\n    @Test fun opens() { Gate().open() }\n}\n";
+    let files = |build: &'static str| {
+        to_run(
+            "src/main/java/a/Gate.java",
+            &[
+                (build, "x"),
+                ("src/test/java/a/PairTest.java", &two),
+                ("src/test/java/a/QuietTest.java", &second),
+                ("src/test/java/a/NestTest.java", nested),
+                ("src/test/kotlin/a/gate cases.kt", kotlin),
+                (
+                    "src/test/java/a/HeirTest.java",
+                    "package a;\nclass HeirTest extends PairTest { }\n",
+                ),
+            ],
+        )
+    };
+    let classes = [
+        "ApartTest",
+        "HeirTest",
+        "NestTest",
+        "OpenTest",
+        "PairTest",
+        "SecondTest",
+    ];
+    let found = files("pom.xml");
+    assert_eq!(
+        found.commands,
+        [format!(
+            "mvn test \"-Dsurefire.failIfNoSpecifiedTests=false\" \"-Dtest={}\"",
+            classes.join(",")
+        )]
+    );
+    // What is no name to a shell is said to be left.
+    assert_eq!(found.by_hand.len(), 1, "{found:?}");
+    assert!(found.by_hand[0].contains("a;id"), "{found:?}");
+    assert_eq!(
+        files("build.gradle").commands,
+        [format!(
+            "./gradlew test --tests {}",
+            classes.join(" --tests ")
+        )]
+    );
+}
+
+/// `gradle test --tests GateTest` goes through all projects of the build and ends it at the
+/// first one that has no `GateTest`.
+#[test]
+fn each_project_of_a_gradle_build_is_told_its_own_tests() {
+    let test = |name: &str| format!("package a;\n{}", opens(name));
+    let other = "package a;\nclass OtherTest {\n    @Test void other() { }\n}\n";
+    let (at_root, core, deep) = (test("RootTest"), test("CoreTest"), test("DeepTest"));
+    let (slow, smoke) = (test("SlowTest"), test("SmokeTest"));
+    let files = |settings: &'static str| {
+        to_run(
+            "core/src/main/java/a/Gate.java",
+            &[
+                ("settings.gradle.kts", settings),
+                ("build.gradle.kts", "x"),
+                ("src/test/java/a/RootTest.java", &at_root),
+                (
+                    "core/build.gradle.kts",
+                    "val integrationTest by testing.suites.registering(JvmTestSuite::class)",
+                ),
+                ("core/src/test/java/a/CoreTest.java", &core),
+                ("core/src/test/java/a/OtherTest.java", other),
+                ("core/src/integrationTest/java/a/SlowTest.java", &slow),
+                // A build file that says nothing of these.
+                ("core/src/smoke/java/a/SmokeTest.java", &smoke),
+                ("libs/deep/build.gradle.kts", "x"),
+                ("libs/deep/src/test/java/a/DeepTest.java", &deep),
+                ("quiet/build.gradle.kts", "x"),
+                ("quiet/src/test/java/a/OtherTest.java", other),
+            ],
+        )
+    };
+    let named = files("include(\"core\", \"quiet\")\ninclude(\":libs:deep\") // include(\"x\")\n");
+    assert_eq!(
+        named.commands,
+        [
+            "./gradlew :test --tests RootTest :core:integrationTest --tests SlowTest :core:test --tests CoreTest :libs:deep:test --tests DeepTest"
+        ]
+    );
+    assert_eq!(named.by_hand, ["a.SmokeTest::opens"]);
+
+    // A project can be somewhere else than its name says, and can be named by a program.
+    let apart = [
+        "./gradlew :test --tests RootTest",
+        "./gradlew -p core integrationTest --tests SlowTest test --tests CoreTest",
+        "./gradlew -p libs/deep test --tests DeepTest",
+    ];
+    let moved = "include(\"core\")\nproject(\":core\").projectDir = file(\"x\")\n";
+    assert_eq!(files(moved).commands, apart);
+    assert_eq!(files("includeAll(rootDir)\n").commands, apart);
+}
+
+/// Surefire runs what it is told to, a class that waits for the finished jar as well.
+#[test]
+fn an_integration_test_is_run_by_failsafe_or_not_at_all() {
+    let test = |name: &str| format!("package a;\n{}", opens(name));
+    let names = ["GateIT", "ITGate", "GateITCase", "GateTest", "GateSpecs"];
+    let sources = names.map(|name| (format!("src/test/java/a/{name}.java"), test(name)));
+    let other = "package a;\nclass OtherTest {\n    @Test void other() { }\n}\n";
+    let files = |poms: &[(&str, &str)]| {
+        let mut files: Vec<(&str, &str)> = poms.to_vec();
+        let of_tests = sources.iter().map(|(file, text)| (&**file, &**text));
+        files.extend(of_tests);
+        files.push(("src/test/java/a/OtherTest.java", other));
+        to_run("src/main/java/a/Gate.java", &files)
+    };
+    let goals = "<executions><execution><goals><goal>integration-test</goal><goal>verify</goal></goals></execution></executions>";
+    let failsafe = |with: &str| {
+        format!("<plugin><artifactId>maven-failsafe-plugin</artifactId>{with}</plugin>")
+    };
+    let plugins = |all: &str| format!("<project><build><plugins>{all}</plugins></build></project>");
+    let units =
+        "mvn test \"-Dsurefire.failIfNoSpecifiedTests=false\" \"-Dtest=GateSpecs,GateTest\"";
+    let later = "mvn verify \"-Dsurefire.failIfNoSpecifiedTests=false\" \"-Dtest=NoUnitTest\" \"-Dfailsafe.failIfNoSpecifiedTests=false\" \"-Dit.failIfNoSpecifiedTests=false\" \"-Dit.test=GateIT,GateITCase,ITGate\"";
+
+    let has_it = files(&[("pom.xml", &plugins(&failsafe(goals)))]);
+    assert_eq!(has_it.commands, [units, later]);
+    assert_eq!(has_it.by_hand, [""; 0]);
+
+    // What only looks as if it ran them would be a green run without them.
+    let has_none = [
+        "x".to_string(),
+        plugins(&failsafe("")),
+        format!("<!-- {} -->", plugins(&failsafe(goals))),
+        format!("<profiles>{}</profiles>", plugins(&failsafe(goals))),
+        format!(
+            "<pluginManagement>{}</pluginManagement>",
+            plugins(&failsafe(goals))
+        ),
+        format!(
+            "<properties><skipITs>true</skipITs></properties>{}",
+            plugins(&failsafe(goals))
+        ),
+    ];
+    for pom in &has_none {
+        let found = files(&[("pom.xml", pom)]);
+        assert_eq!(found.commands, [units], "{pom}");
+        assert_eq!(
+            found.by_hand,
+            ["a.GateIT::opens", "a.GateITCase::opens", "a.ITGate::opens"],
+            "{pom}"
+        );
+        let answer = found.answer();
+        let why = answer["without_a_command_because"].to_string();
+        assert!(why.contains("Failsafe"), "{answer}");
+    }
+
+    // What a parent brings counts, also one that is not in the tree.
+    let parent = "<parent><artifactId>top</artifactId></parent>";
+    let managed = format!(
+        "<project><artifactId>top</artifactId><modules><module>gate</module></modules><pluginManagement>{}</pluginManagement></project>",
+        plugins(&failsafe(goals))
+    );
+    let outside = format!(
+        "<parent><artifactId>boot</artifactId><relativePath/></parent>{}",
+        plugins(&failsafe(""))
+    );
+    assert_eq!(files(&[("pom.xml", &outside)]).commands, [units, later]);
+    let it = test("GateIT");
+    let of_two = |parent_pom: &str, pom: &str| {
+        to_run(
+            "gate/src/main/java/a/Gate.java",
+            &[
+                ("pom.xml", parent_pom),
+                ("gate/pom.xml", pom),
+                ("gate/src/test/java/a/GateIT.java", &it),
+                ("gate/src/test/java/a/OtherTest.java", other),
+            ],
+        )
+    };
+    let only = later.replace("GateIT,GateITCase,ITGate", "GateIT");
+    let pom = format!("{parent}{}", plugins(&failsafe("")));
+    assert_eq!(of_two(&managed, &pom).commands, [&*only]);
+    let bound = managed.replace("pluginManagement", "of");
+    assert_eq!(of_two(&bound, parent).commands, [&*only]);
+    // The one above is not the parent, whatever it has.
+    let of_another = "<parent><artifactId>boot</artifactId></parent>";
+    assert_eq!(of_two(&bound, of_another).commands, [""; 0]);
+
+    // A build that gives them to Surefire itself.
+    let own = plugins(
+        "<plugin><artifactId>maven-surefire-plugin</artifactId><configuration><includes><include>**/*</include></includes></configuration></plugin>",
+    );
+    let all = "\"-Dtest=GateIT,GateITCase,GateSpecs,GateTest,ITGate\"";
+    let run = format!("mvn test \"-Dsurefire.failIfNoSpecifiedTests=false\" {all}");
+    assert_eq!(files(&[("pom.xml", &own)]).commands, [run]);
+}
+
+/// The plain command of a build is `mvn test`, and that starts no integration test.
+#[test]
+fn a_whole_build_has_its_integration_tests_too() {
+    let it = format!("package a;\n{}", opens("GateIT"));
+    let goals = "<executions><execution><goals><goal>integration-test</goal></goals></execution></executions>";
+    let pom = format!("<plugin><artifactId>maven-failsafe-plugin</artifactId>{goals}</plugin>");
+    let files = [("pom.xml", &*pom), ("src/test/java/a/GateIT.java", &*it)];
+    let found = to_run("src/main/java/a/Gate.java", &files);
+    assert_eq!(found.commands, ["mvn verify"]);
+    let slow = [
+        ("build.gradle", "sourceSets { slow { } }"),
+        ("src/slow/java/a/GateIT.java", &it),
+    ];
+    let found = to_run("src/main/java/a/Gate.java", &slow);
+    assert_eq!(found.commands, ["./gradlew test slow"]);
 }
 
 /// An answer that was cut says so, or an agent runs the commands it sees and is done.
