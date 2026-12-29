@@ -4,7 +4,7 @@
 //! hash of every file it read, so that it can say which have changed since, and
 //! a scan of those trees is what brings it up to date.
 
-use crate::sources::{SourceFile, files_named, source_files};
+use crate::sources::{SourceFile, files_named, source_files, source_in};
 use crate::{AstIndex, write_in_key_order};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -308,7 +308,7 @@ impl Source {
             .par_iter()
             .filter(|file| before.get(file.key.as_str()) != Some(file))
             .filter(|file| {
-                let text = std::fs::read_to_string(&file.path).ok();
+                let text = source_in(&file.path);
                 self.files.get(&file.key) != Some(&digest(text.as_deref()))
             })
             .map(|file| file.key.clone())

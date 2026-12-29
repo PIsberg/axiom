@@ -50,6 +50,7 @@ pub use change::FileChange;
 pub use drift::Drift;
 use drift::{PARSERS, Source, Sources, Stamp, digest, portable_root, real_path, root_in, stamp};
 pub use edit::Edited;
+pub use sources::decoded;
 use sources::{Listing, SourceFile, files_named, inside, source_files};
 pub use trigram::ZoektIndex;
 
@@ -2027,7 +2028,7 @@ impl AstIndex {
             .par_iter()
             .map(|file| match was.and_then(|was| was.get(&file.key)) {
                 Some(text) => text.clone(),
-                None => std::fs::read_to_string(&file.path).ok(),
+                None => sources::source_in(&file.path),
             })
             .collect();
         let source = Source {
@@ -2857,7 +2858,7 @@ impl AstIndex {
             files
                 .into_par_iter()
                 .filter_map(|file| {
-                    let text = std::fs::read_to_string(&file.path).ok()?;
+                    let text = sources::source_in(&file.path)?;
                     Some((file, text))
                 })
                 .collect()

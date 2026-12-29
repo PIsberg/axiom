@@ -35,6 +35,38 @@ pub(crate) fn inside(root: &Path, key: &str) -> Option<PathBuf> {
     (stays_below_root(key) && resolves_inside(root, &path)).then_some(path)
 }
 
+/// The text that these bytes are, or nothing when they are none: UTF-8, or UTF-16 that says so
+/// at its start.
+pub fn decoded(bytes: Vec<u8>) -> Option<String> {
+    let of_unit: fn([u8; 2]) -> u16 = match bytes.get(..2) {
+        Some([0xff, 0xfe]) => u16::from_le_bytes,
+        Some([0xfe, 0xff]) => u16::from_be_bytes,
+        _ => return String::from_utf8(bytes).ok(),
+    };
+    let (units, rest) = bytes[2..].as_chunks::<2>();
+    let text = char::decode_utf16(units.iter().map(|unit| of_unit(*unit)));
+    text.collect::<Result<String, _>>()
+        .ok()
+        .filter(|_| rest.is_empty())
+}
+
+/// The text of a file, or nothing when it cannot be read or has none.
+pub(crate) fn text_in(path: &Path) -> Option<String> {
+    decoded(std::fs::read(path).ok()?)
+}
+
+/// The text of a file that a scan reads. What has no parser is only searched, so there a byte
+/// that is no text does no harm to the rest.
+pub(crate) fn source_in(path: &Path) -> Option<String> {
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if AstIndex::indexed_extensions().any(|known| known == ext) {
+        return text_in(path);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let lossy = String::from_utf8_lossy(&bytes).into_owned();
+    Some(decoded(bytes).unwrap_or(lossy))
+}
+
 /// The directory that a file or a directory is in, which for one at the root is `""`.
 pub(crate) fn above(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(above, _)| above)

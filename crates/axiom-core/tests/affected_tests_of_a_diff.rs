@@ -455,6 +455,21 @@ fn a_test_that_reads_the_tree_is_always_run() {
     assert_eq!(door.tests().len(), 8);
 }
 
+/// What PowerShell writes to a file is UTF-16. One fixture like that was a file that could not
+/// be read, and that was a reason to run all 2,108 tests of a project for any change in it.
+#[test]
+fn a_fixture_in_another_encoding_is_no_reason_to_run_everything() {
+    let gate = python();
+    let units = "\u{feff}{ \"level\": 1 }\n".encode_utf16();
+    let bytes: Vec<u8> = units.flat_map(u16::to_le_bytes).collect();
+    let fixture = gate.0.join("tests/level.json");
+    std::fs::create_dir_all(gate.0.join("tests")).expect("create the directory");
+    std::fs::write(&fixture, bytes).expect("write the fixture");
+    gate.commit();
+    gate.edit("lock.py", "return 1", "return 2");
+    assert_eq!(gate.tests(), [OPEN]);
+}
+
 /// In Rust an import can change what a call means in a file that nobody touched.
 #[test]
 fn a_name_that_means_something_else_now_is_a_change() {

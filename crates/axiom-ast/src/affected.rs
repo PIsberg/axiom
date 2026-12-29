@@ -284,7 +284,7 @@ impl AstIndex {
     /// The text of a file of the tree that was scanned last.
     fn text_of(&self, file: &str) -> Option<String> {
         let root = self.scan_root.read().unwrap().clone()?;
-        std::fs::read_to_string(crate::sources::inside(&root, file)?).ok()
+        crate::sources::source_in(&crate::sources::inside(&root, file)?)
     }
 
     /// What a manifest in the tree says, for whoever has to know how it is built. A link that

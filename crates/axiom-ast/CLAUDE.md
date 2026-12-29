@@ -36,7 +36,10 @@ tree's `.gitignore` names: reading past it made a repository of 709 source files
 343 MB of generated JSON in the trigram index. It never reads the user's global excludes, because the
 index has to be the same on every machine. A root that is not a directory is an error, since zero
 files from a mistyped path reads as an empty project, and a file that cannot be read is named in the
-summary and keeps what was known about it. `build`, `dist`, `target` and `vendor` are left out by their names,
+summary and keeps what was known about it. `source_in` is how each of them reads one: UTF-8, or UTF-16 with
+its mark, which is what PowerShell writes. What has no parser is only searched, and there a byte that is no
+text is replaced. One JSON fixture in UTF-16 was a file that could not be read, and that was a reason to run
+all 2,108 tests of a project after every change. `build`, `dist`, `target` and `vendor` are left out by their names,
 and that hid `src/build/elf.rs` of the `object` crate and would hide a Java package `com.dist`. In `src` or
 `tests` one is source unless a manifest is beside it. `tests/scan_skips_vendor_dirs.rs` pins all of it.
 
