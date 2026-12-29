@@ -364,3 +364,73 @@ fn what_is_provided_for_a_service() {
         ["p.DoorTest::level", "p.OtherTest::other"]
     );
 }
+
+/// A package that offers what its modules have, by a function that puts it all into a table and
+/// one that wraps it. Both run while it is loaded, and what they are given does not.
+#[test]
+fn a_function_that_is_only_kept_does_not_run_on_load() {
+    let offers = |table: &str, wrap: &str| {
+        let package = format!(
+            "from . import tool
+
+def _offer():
+{table}
+
+def _wrap(f):
+    def inner(*args):
+        _offer()
+        return f(*args)
+{wrap}
+
+_offer()
+work = _wrap(tool.work)
+"
+        );
+        let index = indexed(&[
+            ("shop/__init__.py", package.as_str()),
+            ("shop/tool.py", "def work():\n    return 1\n"),
+            (
+                "tests/test_work.py",
+                "import shop\n\ndef test_work():\n    shop.work()\n",
+            ),
+            (
+                "tests/test_name.py",
+                "import shop\n\ndef test_name():\n    assert shop.__name__\n",
+            ),
+        ]);
+        reaching(&index, "shop/tool.py::work")
+    };
+    let work = "tests/test_work.py::test_work";
+    let all = ["tests/test_name.py::test_name", work];
+    let kept = "    table = {'work': tool.work}\n    globals().update(table)";
+    assert_eq!(offers(kept, "    return inner"), [work]);
+    // It runs when the table is gone through, when it is given away and when it is called.
+    let runs = [
+        "    table = {'work': tool.work}\n    for one in table.values():\n        one()",
+        "    table = {'work': tool.work}\n    tool.start(table)",
+        "    table = [tool.work]\n    table[0]()",
+        "    tool.work()",
+        "    print(f'{tool.work()}')",
+    ];
+    for table in runs {
+        assert_eq!(offers(table, "    return inner"), all, "{table}");
+    }
+    assert_eq!(offers(kept, "    f()\n    return inner"), all);
+    assert_eq!(offers(kept, "    inner()\n    return inner"), all);
+}
+
+/// Python asks a module for what it does not have, and so does each tool that looks at it.
+#[test]
+fn a_module_that_answers_for_any_name() {
+    let text = "def __getattr__(name):\n    raise AttributeError(name)\n";
+    let index = indexed(&[
+        ("shop/__init__.py", text),
+        (
+            "tests/test_a.py",
+            "import shop\n\ndef test_a():\n    assert shop\n",
+        ),
+        ("tests/test_b.py", "def test_b():\n    pass\n"),
+    ]);
+    let symbol = "shop/__init__.py::__getattr__";
+    assert_eq!(reaching(&index, symbol), ["tests/test_a.py::test_a"]);
+}

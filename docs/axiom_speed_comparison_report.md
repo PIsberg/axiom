@@ -55,13 +55,13 @@ Tree A unless noted.
 Blast-radius selection across many symbols, from
 `.github/scripts/blast_radius_stats.py` at depth 1, on 2026-12-29:
 
-| | Tree A (sample of 60) | Tree B (all 2,155) |
+| | Tree A (sample of 60) | Tree B (all 2,238) |
 |---|---|---|
-| Source files | 3,398 | 166 |
-| Suite | 11,427 tests | 709 tests |
-| Reach at least one test | 54 of 60 asked | 551 of 2,155 |
-| Tests selected | mean 69.7, median 7, max 1,037 | mean 6.1, median 3, max 117 |
-| Pruned | mean 99.4%, median 99.9% | mean 99.1%, median 99.6% |
+| Source files | 3,398 | 170 |
+| Suite | 11,427 tests | 731 tests |
+| Reach at least one test | 54 of 60 asked | 559 of 2,238 |
+| Tests selected | mean 69.7, median 7, max 1,037 | mean 6.2, median 3, max 118 |
+| Pruned | mean 99.4%, median 99.9% | mean 99.2%, median 99.6% |
 | Mean pairwise Jaccard | 0.01 | below 0.01 |
 
 On 2026-12-24 the means were 309.6 of 10,312 and 37.5 of 484. A call was then followed to

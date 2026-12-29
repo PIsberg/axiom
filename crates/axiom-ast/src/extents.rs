@@ -9,7 +9,7 @@
 use crate::AstIndex;
 use crate::go;
 use crate::jvm_names;
-use crate::python::{READ, settle};
+use crate::python::{READ, names, settle};
 use crate::rust;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -242,7 +242,14 @@ impl AstIndex {
             // A symbol does not depend on itself. A test can have the name of
             // what it tests for its title, and does.
             let titled = nodes.get(symbol).is_some_and(Self::is_titled);
-            if titled || Self::simple_name_of(symbol) != name {
+            // In Python what is meant was looked up, so its own name is that of another one:
+            // `def stop(): manager.stop()`.
+            let is_python = || {
+                let file = symbol.split_once("::").map_or(symbol, |(file, _)| file);
+                Self::extension_of(file) == "py"
+            };
+            let is_other = Self::simple_name_of(symbol) != name || is_python();
+            if titled || is_other && symbol != name {
                 let names = match added.get_mut(symbol) {
                     Some(names) => names,
                     None => added.entry(symbol.to_string()).or_default(),
@@ -254,13 +261,30 @@ impl AstIndex {
         };
 
         let properties = modules.values().flat_map(|module| &module.properties);
-        let properties: HashSet<&str> = properties.map(String::as_str).collect();
+        let mut properties: HashSet<&str> = properties.map(String::as_str).collect();
+        // A method that is not called where it is named is handed on, for something else to call.
+        for (key, _) in nodes.iter().filter(|(_, node)| node.kind == "method") {
+            if let Some((file, name)) = key.split_once("::")
+                && Self::extension_of(file) == "py"
+                && let Some((_, name)) = name.rsplit_once("::")
+            {
+                properties.insert(name);
+            }
+        }
         let mut added = Added::new();
         for (symbol, name) in &settled {
             put(&mut added, symbol, name);
         }
 
+        // What another scan read counts as well, since a tree can be scanned in parts.
+        let files = file_syms.keys().chain(modules.keys());
+        let files = files.filter(|file| Self::extension_of(file) == "py");
+        let files: BTreeSet<String> = files.cloned().collect();
+        let files: Vec<String> = files.into_iter().collect();
+        let python = names::Tree::of(&modules, &nodes, &files);
+
         let of_file = |(file, mut refs): (String, Vec<(usize, String)>)| {
+            refs.extend(python.uses_of(&file));
             let mut added = Added::new();
             let mut add = |symbol: &str, name: &str| put(&mut added, symbol, name);
             let symbols = file_syms.get(&file).map_or(&[][..], |s| s.as_slice());
@@ -300,7 +324,8 @@ impl AstIndex {
                     name.drain(..READ.len());
                     return properties.contains(name.as_str());
                 }
-                known.contains(name.as_str())
+                // One with a `::` in it is a key, by who looked it up.
+                known.contains(name.as_str()) || name.contains("::")
             });
             refs.sort();
             refs.dedup();
@@ -436,6 +461,8 @@ impl AstIndex {
                 || last.starts_with('~')
                 || (last.starts_with("__") && last.ends_with("__")))
         {
+            // By its key as well, where that is what is known about whoever uses it.
+            names.extend(of.contains("::").then_some(of));
             names.push(Self::simple_name_of(of));
         }
         names

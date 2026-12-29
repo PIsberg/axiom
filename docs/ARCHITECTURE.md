@@ -167,8 +167,12 @@ value whose type is not written is any that could be called there: one that take
 `self`, is visible, and is in a package this one needs. Checked against rust-analyzer on
 this repository, 5,476 of 5,509 real uses are edges, and 482 edges are none.
 
-Python, TypeScript, JavaScript, C and C++ go through `record_references`
-and `resolve_reference_edges`. References are collected per line while parsing,
+**Python follows its imports** (`python/names.rs`). A name that a file imports or declares is
+the symbol it stands for there, through packages, stars and new names, and one that nothing
+explains, as a method of a parameter, is everything called so.
+
+TypeScript, JavaScript, C and C++ go through `record_references`
+and, as Python does, `resolve_reference_edges`. References are collected per line while parsing,
 then, once the whole tree has been read, each is charged to the symbol whose code
 it is in and kept only if some indexed symbol answers to that name. Whose code a
 line is comes from the parser where it records that (`extents.rs`), and is the last
@@ -197,7 +201,7 @@ than be silently over- or under-served.
 **What it prunes is measured, not asserted.** Run
 `.github/scripts/blast_radius_stats.py` against a scanned tree; the README quotes
 its output for two trees. The short version: on an 11,427-test Java suite a symbol
-selects a median of 7 tests, and on this 709-test repository it selects a median
+selects a median of 7 tests, and on this 731-test repository it selects a median
 of 3 (2026-12-29, depth 1). The saving scales with the suite, and no fixed percentage holds across
 repositories.
 
@@ -406,7 +410,7 @@ never measured against anything.
 | Zero-syscall memory cycling via `MADV_DONTNEED` | Not built. There is no guest RAM to cycle. |
 | `<0.1ms` and `<15ms` sandbox latencies | A snippet is compiled and run. Rust median 220 ms on the development machine, or 125 ms when the compiled artifact is reused; `rustc` dominates. Measure with `axiom bench`. |
 | Global CAS reuse of pre-compiled bytecode for `0ms` compilation | Built differently. The compiled artifact of a snippet is kept on disk and reused for the same source under the same toolchain (`crates/axiom-vmm/src/artifact_cache.rs`). It still runs, and nothing takes 0 ms. |
-| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 7 of 11,427 on a Java tree, 3 of 709 here. Some symbols reach no test at all. |
+| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 7 of 11,427 on a Java tree, 3 of 731 here. Some symbols reach no test at all. |
 | Optimistic staging pipeline re-evaluating merged CRDT deltas | Not built. The CRDT converges; nothing type-checks the merged result. |
 | Synthetic dependency edges for `@Inject` and `@Provides` | Built for Java's annotations, read from the source like everything else (`crates/axiom-ast/tests/synthetic_di_blast_radius.rs`). |
 | SLSA Level 4+ attestation | A provenance record tying a prompt, a symbol and a check together. Not SLSA at any level. |

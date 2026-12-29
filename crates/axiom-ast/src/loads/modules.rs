@@ -10,7 +10,7 @@
 //! whoever loads it. For these the names decide, as they do for a file that no test is known to
 //! load.
 
-use super::{Language, Loads, Reader, Unit, directory, is_script_config, last};
+use super::{Below, Language, Loads, Reader, Unit, directory, is_script_config, last};
 use crate::AstIndex;
 use crate::tokens::Kind;
 use rayon::prelude::*;
@@ -298,23 +298,18 @@ fn aliased(config: &str) -> Vec<&str> {
 #[derive(Default)]
 pub(crate) struct Loaders {
     units: HashSet<Unit>,
-    below: HashSet<String>,
+    below: HashSet<Below>,
 }
 
 impl Loaders {
-    fn has(&self, unit: Unit, file: &str) -> bool {
+    pub(super) fn has(&self, unit: Unit, file: &str) -> bool {
         self.units.contains(&unit) || !self.below.is_empty() && self.is_below(file)
     }
 
     fn is_below(&self, file: &str) -> bool {
-        let mut here = directory(file);
-        while !here.is_empty() {
-            if self.below.contains(here) {
-                return true;
-            }
-            here = directory(here);
-        }
-        self.below.contains("")
+        let language = Language::of(file);
+        let mut below = self.below.iter();
+        below.any(|(directory, of)| Some(*of) == language && super::is_below(file, directory))
     }
 }
 
@@ -339,7 +334,7 @@ pub(super) struct Reach {
     /// The files that it names in a string.
     pub(super) named: BTreeSet<String>,
     /// It can load anything.
-    is_open: bool,
+    pub(super) is_open: bool,
     /// It starts a program that somebody tells it, and it tells one that runs scripts.
     starts: bool,
     tells: bool,
@@ -370,7 +365,7 @@ impl Loads {
     }
 
     /// Everything that loads one of these files, or a file that does.
-    fn who_loads(&self, files: impl IntoIterator<Item = Unit>) -> Loaders {
+    pub(super) fn who_loads(&self, files: impl IntoIterator<Item = Unit>) -> Loaders {
         let mut found = Loaders::default();
         let mut waiting: Vec<Unit> = files.into_iter().collect();
         while let Some(unit) = waiting.pop() {
@@ -379,8 +374,10 @@ impl Loads {
             }
             let below = self.for_all.get(&unit);
             let below = below.filter(|_| !self.modules.for_browsers.contains(&unit));
-            if let Some((directory, Language::Script)) = below {
-                found.below.insert(directory.clone());
+            if let Some(below) = below
+                && matches!(below.1, Language::Script | Language::Python)
+            {
+                found.below.insert(below.clone());
             }
             waiting.extend(&self.loaders[unit as usize]);
             waiting.extend(&self.starters[unit as usize]);

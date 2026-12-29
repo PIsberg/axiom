@@ -282,7 +282,8 @@ fn a_call_is_read_where_the_language_runs_it() {
         dir.write(name, source);
         let index = scan(&dir);
         let caller = index.get_symbol("caller").expect("caller is indexed");
-        caller.dependencies.iter().any(|d| d == "helper")
+        let is_it = |d: &String| d.rsplit("::").next() == Some("helper");
+        caller.dependencies.iter().any(is_it)
     };
     let python =
         |line: &str| format!("def helper():\n    return 2\n\ndef caller(x):\n    {line}\n");

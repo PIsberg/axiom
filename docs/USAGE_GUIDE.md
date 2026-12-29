@@ -246,10 +246,10 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 test, its class.
 
 Measured on this repository on 2026-12-29 with
-`.github/scripts/blast_radius_stats.py`, 2155 non-test symbols against 709 tests at
-depth 1: 551 symbols reach at least one test, and those select a mean of 6.1 and
-a median of 3, pruning a mean of 99.1% and a median of 99.6%. Mean pairwise
-Jaccard overlap between two symbols' answers is below 0.01. The 1,604 symbols that reach
+`.github/scripts/blast_radius_stats.py`, 2238 non-test symbols against 731 tests at
+depth 1: 559 symbols reach at least one test, and those select a mean of 6.2 and
+a median of 3, pruning a mean of 99.2% and a median of 99.6%. Mean pairwise
+Jaccard overlap between two symbols' answers is below 0.01. The 1,679 symbols that reach
 no test are the honest answer for what nothing exercises directly, not a claim that
 changing one is safe.
 
@@ -728,6 +728,14 @@ Some code runs and is called by nobody, so it counts for the tests that make it 
 * what `META-INF/services` or a `module-info.java` provides, for whoever uses the service. A
   service file in `src/test/resources` counts for the tests of that module, and for those of
   the modules whose Maven or Gradle build takes its test resources in.
+
+In Python a name is followed by the imports of its file. Where those do not say what it is,
+as for a method of a parameter, it stands for everything that is called so. A helper in a file for
+tests counts for the tests that can load that file: those that import it, those below a
+`conftest.py`, and those that load something without saying what, as `import_module(name)` does.
+`__file__` does not make a test one that is always run when it only says where modules are
+(`sys.path.insert`), runs its own file (`pytest.main([__file__])`) or goes to a file that is named
+there and is no source.
 
 In JavaScript and TypeScript a test is only listed when it can load a changed file, by its
 imports, a set-up file, a mock or a path in a string. That needs the `package.json` that

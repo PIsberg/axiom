@@ -2435,12 +2435,12 @@ impl AstIndex {
     ///
     /// Java is excluded: `parse_jvm_content` already collects referenced type
     /// names and attaches them to its nodes, and doing it twice would double
-    /// the edges the Java tests pin. Go and Rust say themselves which one a name means.
+    /// the edges the Java tests pin. Go, Rust and Python say themselves which one a name means.
     ///
     /// Comments and string literals are stripped first. Matching raw text made
     /// every doc comment that named a function into a call of it.
     fn record_references(&self, file_path: &str, ext: &str, content: &str) {
-        if matches!(ext, "java" | "kt" | "scala" | "go" | "rs") {
+        if matches!(ext, "java" | "kt" | "scala" | "go" | "rs" | "py") {
             return;
         }
 
