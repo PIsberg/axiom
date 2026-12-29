@@ -10,9 +10,13 @@
 //! It is worked out from the texts when somebody asks and is not saved. Where a file cannot be
 //! told apart from another one by what an import says, it is both.
 
+mod modules;
+
 use crate::AstIndex;
 use crate::tokens::{Kind, Strings, Text};
 use axiom_proto::AstNode;
+pub(crate) use modules::Loaders;
+use modules::{Modules, Packages, Reach, is_for_browsers};
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -74,6 +78,7 @@ struct Said {
     renamed: Vec<Renamed>,
     /// The functions that a decorator hands to an object, by their own names.
     handed: BTreeSet<String>,
+    reach: Reach,
 }
 
 /// A file, a directory of Go, or everything that one import can mean.
@@ -110,6 +115,7 @@ pub(crate) struct Loads {
     containers: Vec<(String, BTreeSet<String>)>,
     /// The services that a type provides, by its key.
     provides: HashMap<String, Vec<Service>>,
+    modules: Modules,
 }
 
 /// What was found to run for some symbol.
@@ -288,6 +294,11 @@ const FEW: usize = 8;
 
 /// The files of a tree by what an import can call them.
 struct Files<'a> {
+    paths: &'a [String],
+    /// Whether the types are checked when a file is loaded, and not only taken out.
+    checks_types: bool,
+    /// The directories at the top.
+    tops: HashSet<&'a str>,
     units: HashMap<&'a str, Unit>,
     /// By the last part of the path of a module, that path and the file.
     python: HashMap<&'a str, Vec<(&'a str, Unit)>>,
@@ -330,6 +341,12 @@ fn joined(directory: &str, path: &str) -> Option<String> {
 impl<'a> Files<'a> {
     fn of(paths: &'a [String]) -> Self {
         let mut found = Self {
+            paths,
+            checks_types: false,
+            tops: paths
+                .iter()
+                .filter_map(|path| Some(path.split_once('/')?.0))
+                .collect(),
             units: HashMap::new(),
             python: HashMap::new(),
             script: HashMap::new(),
@@ -834,7 +851,9 @@ impl Reader<'_> {
             if !is_import && is_script_config(self.file) {
                 continue;
             }
-            if module.contains("${") || !(is_import || module.starts_with('.')) {
+            // `split('.')` names no module, though a directory can be one.
+            let is_path = || module.starts_with('.') && module.contains(|c| c != '.' && c != '/');
+            if module.contains("${") || !(is_import || is_path()) {
                 continue;
             }
             let is_here = !self.files.script(&module, self.file).is_empty();
@@ -852,7 +871,8 @@ impl Reader<'_> {
                     }
                 }
             }
-            if is_here {
+            // An import of types is gone when it runs.
+            if is_here && !(by_word.is_some() && self.is_type(i)) {
                 if !is_import {
                     self.said.starts.push(module.clone());
                 }
@@ -1393,7 +1413,10 @@ impl AstIndex {
         let texts = self.zoekt_index.read().unwrap();
         let mut paths = self.files();
         paths.sort();
-        let files = Files::of(&paths);
+        let packages = Packages::of(self, &paths);
+        let mut files = Files::of(&paths);
+        files.checks_types = packages.check_types();
+        let files = files;
         let mut loads = Loads::default();
         for path in &paths {
             loads.add(path.clone());
@@ -1408,7 +1431,10 @@ impl AstIndex {
                 }
                 Language::Script => {
                     let text = text_of(file, content, Strings::Script);
-                    Some(Reader::new(&text, file, &files, &SCRIPT_HAS).script())
+                    let reader = Reader::new(&text, file, &files, &SCRIPT_HAS);
+                    let reach = reader.reach(content, &packages);
+                    let said = reader.script();
+                    Some(Said { reach, ..said })
                 }
                 _ => None,
             }
@@ -1512,6 +1538,15 @@ impl AstIndex {
             }
         }
         self.read_runners(&mut loads, &files, &paths);
+        let file_of = self.symbol_to_file.read().unwrap();
+        let tests = nodes.iter().filter(|(_, node)| node.kind == "test");
+        let tests = tests.filter_map(|(key, _)| file_of.get(key));
+        let tests = tests.filter(|file| Language::of(file) == Some(Language::Script));
+        let tests = tests.filter_map(|file| files.units.get(file.as_str()).copied());
+        let reach = (0..)
+            .zip(said)
+            .filter_map(|(unit, said)| Some((unit, said?.reach)));
+        loads.read_modules(&paths, reach.collect(), tests.collect());
         self.read_go(&mut loads, &paths, &texts);
         self.read_jvm(&mut loads, &paths, &texts);
         loads
@@ -1542,8 +1577,7 @@ impl AstIndex {
                     script.insert(here);
                 }
                 name if is_script_config(path) || name.starts_with("setupTests.") => {
-                    let below = (here.to_string(), Language::Script);
-                    loads.for_all.insert(unit, below);
+                    loads.loaded_below(unit, here, is_for_browsers(path));
                     script.insert(here);
                 }
                 _ => {}
@@ -1580,10 +1614,10 @@ impl AstIndex {
                 let Some(text) = self.manifest(&config) else {
                     continue;
                 };
+                let of_browser = is_for_browsers(&config);
                 for module in set_up_files(&text) {
                     for unit in files.script(&module, &config) {
-                        let below = (here.to_string(), Language::Script);
-                        loads.for_all.insert(unit, below);
+                        loads.loaded_below(unit, here, of_browser);
                     }
                 }
             }

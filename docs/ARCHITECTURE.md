@@ -197,7 +197,7 @@ than be silently over- or under-served.
 **What it prunes is measured, not asserted.** Run
 `.github/scripts/blast_radius_stats.py` against a scanned tree; the README quotes
 its output for two trees. The short version: on an 11,427-test Java suite a symbol
-selects a median of 7 tests, and on this 690-test repository it selects a median
+selects a median of 7 tests, and on this 708-test repository it selects a median
 of 3 (2026-12-29, depth 1). The saving scales with the suite, and no fixed percentage holds across
 repositories.
 
@@ -219,6 +219,12 @@ follows what was removed in the graph from before the change, and a change it ca
 follow makes it answer "run everything" with the reason. The graph from before is built
 from the files as they are with the old texts of the changed ones, so nothing is
 checked out.
+
+**In JavaScript and TypeScript the imports have a say.** A name such as `describe` or `run`
+connects nearly everything there. A test runs nothing that it does not load, so one that
+loads none of the changed files is left out, and only when all that it loads is known.
+In one project with 5,113 tests that took the median share for a changed symbol from 100% to
+41.3% (2026-12-29).
 
 **A recorded run is a second witness.** In Java a class name is as far as an edge goes
 without a compiler, and a type that most of the code uses leads to most of the tests.
@@ -400,7 +406,7 @@ never measured against anything.
 | Zero-syscall memory cycling via `MADV_DONTNEED` | Not built. There is no guest RAM to cycle. |
 | `<0.1ms` and `<15ms` sandbox latencies | A snippet is compiled and run. Rust median 220 ms on the development machine, or 125 ms when the compiled artifact is reused; `rustc` dominates. Measure with `axiom bench`. |
 | Global CAS reuse of pre-compiled bytecode for `0ms` compilation | Built differently. The compiled artifact of a snippet is kept on disk and reused for the same source under the same toolchain (`crates/axiom-vmm/src/artifact_cache.rs`). It still runs, and nothing takes 0 ms. |
-| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 7 of 11,427 on a Java tree, 3 of 690 here. Some symbols reach no test at all. |
+| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 7 of 11,427 on a Java tree, 3 of 708 here. Some symbols reach no test at all. |
 | Optimistic staging pipeline re-evaluating merged CRDT deltas | Not built. The CRDT converges; nothing type-checks the merged result. |
 | Synthetic dependency edges for `@Inject` and `@Provides` | Built for Java's annotations, read from the source like everything else (`crates/axiom-ast/tests/synthetic_di_blast_radius.rs`). |
 | SLSA Level 4+ attestation | A provenance record tying a prompt, a symbol and a check together. Not SLSA at any level. |
