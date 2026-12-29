@@ -512,22 +512,102 @@ fn go(module: &str, build: &Build) -> Vec<String> {
     packages.into_iter().map(run).collect()
 }
 
-/// By file, which is what all of these runners take.
+/// A runner of JavaScript: the package that a manifest names, what a test imports from it, and
+/// how it is started.
+struct Runner {
+    package: &'static str,
+    module: &'static str,
+    start: &'static str,
+}
+
+/// The first of those that a manifest names has the tests that do not say whose they are. One
+/// that starts a browser comes after those that do not.
+const RUNNERS: [Runner; 6] = {
+    const fn of(package: &'static str, module: &'static str, start: &'static str) -> Runner {
+        Runner {
+            package,
+            module,
+            start,
+        }
+    }
+    [
+        of("vitest", "vitest", "npx vitest run"),
+        of("jest", "@jest/globals", "npx jest"),
+        of("mocha", "mocha", "npx mocha"),
+        of("jasmine", "jasmine", "npx jasmine"),
+        of("node:test", "node:test", "node --test"),
+        of(PLAYWRIGHT, PLAYWRIGHT, "npx playwright test"),
+    ]
+};
+const PLAYWRIGHT: &str = "@playwright/test";
+
+/// By file, which is what all of these runners take. One project can have two of them, and
+/// neither can run what is written for the other.
 fn script(manifests: &Manifests, dir: &str, build: &Build) -> Vec<String> {
     let manifest = manifests.text(dir, "package.json").unwrap_or_default();
-    const RUNNERS: [(&str, &str); 5] = [
-        ("\"vitest\"", "npx vitest run"),
-        ("\"jest\"", "npx jest"),
-        ("\"mocha\"", "npx mocha"),
-        ("\"@playwright/test\"", "npx playwright test"),
-        ("\"jasmine\"", "npx jasmine"),
-    ];
-    let known = RUNNERS.iter().find(|(name, _)| manifest.contains(name));
-    let runner = known.map_or("node --test", |(_, runner)| runner);
+    let named = |runner: &Runner| manifest.contains(&format!("\"{}\"", runner.package));
+    let of_manifest = RUNNERS.iter().position(named);
+    let of_node = RUNNERS.iter().position(|one| one.package == "node:test");
+    let of_browser = RUNNERS.iter().position(|one| one.package == PLAYWRIGHT);
+    let in_browser = browser_tests(manifests, dir);
+    let mut by_runner: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for of in &build.files {
+        let text = manifests.index.manifest(of.file).unwrap_or_default();
+        let own = RUNNERS.iter().position(|one| imports(&text, one.module));
+        let is_there = |tests: &String| of.file.starts_with(tests.as_str());
+        let runner = own
+            .or(of_browser.filter(|_| in_browser.iter().any(is_there)))
+            .or(of_manifest)
+            .or(of_node);
+        let files = by_runner.entry(runner.unwrap_or_default()).or_default();
+        files.push(quoted(below(dir, of.file)));
+    }
     let at = match dir {
         "" => String::new(),
         dir => format!("cd {} && ", quoted(dir)),
     };
-    let files = build.files.iter().map(|of| quoted(below(dir, of.file)));
-    in_parts((&format!("{at}{runner} "), ""), " ", files)
+    let commands = by_runner.into_iter().flat_map(|(runner, files)| {
+        let start = format!("{at}{} ", RUNNERS[runner].start);
+        in_parts((&start, ""), " ", files.into_iter())
+    });
+    commands.collect()
+}
+
+/// Whether a script says that it imports this module.
+fn imports(text: &str, module: &str) -> bool {
+    ['\'', '"'].iter().any(|quote| {
+        let written = format!("{quote}{module}{quote}");
+        text.match_indices(&written).any(|(at, _)| {
+            let before = text[..at].trim_end();
+            let before = before.strip_suffix('(').unwrap_or(before);
+            ["from", "import", "require"]
+                .iter()
+                .any(|word| before.ends_with(word))
+        })
+    })
+}
+
+/// The directories that the configuration of Playwright in `dir` says its tests are in, each
+/// with a slash at its end.
+fn browser_tests(manifests: &Manifests, dir: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for ext in ["ts", "js", "mts", "mjs", "cts", "cjs"] {
+        let Some(config) = manifests.text(dir, &format!("playwright.config.{ext}")) else {
+            continue;
+        };
+        for part in config.split("testDir").skip(1) {
+            // `testDir: './e2e'`, and `testDir: path.join(__dirname, 'e2e')`.
+            let part = part.split(['\n', '}']).next().unwrap_or("");
+            let Some(tests) = part.split(['\'', '"', '`']).nth(1) else {
+                continue;
+            };
+            let tests = tests.trim_start_matches("./").trim_end_matches('/');
+            // The whole package says nothing about one file in it.
+            if !matches!(tests, "" | ".") {
+                let tests = format!("{dir}/{tests}/");
+                found.push(tests.trim_start_matches('/').to_string());
+            }
+        }
+    }
+    found
 }

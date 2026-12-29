@@ -747,7 +747,9 @@ Rust, Go and C leave less room for that, so there it is only a reason when a pro
 they are worth running first.
 
 * `commands`: run them as they are, with `axiom_run_tests`. They cover cargo, pytest,
-  go, Maven, Gradle, vitest, jest, mocha, Playwright, jasmine and `node --test`. Each
+  go, Maven, Gradle, vitest, jest, mocha, Playwright, jasmine and `node --test`. In a
+  project with more than one runner for scripts, each test file goes to the one it imports,
+  and to Playwright when it is in the `testDir` of its configuration. Each
   starts the build that the test is a part of, which in a repository with several is not
   always the one at the top: a `pom.xml` that no other names as a module, a Gradle build
   with its own settings, a crate that the workspace leaves out. The builds with a changed
