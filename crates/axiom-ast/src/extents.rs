@@ -283,8 +283,11 @@ impl AstIndex {
         let files: Vec<String> = files.into_iter().collect();
         let python = names::Tree::of(&modules, &nodes, &files);
 
-        let of_file = |(file, mut refs): (String, Vec<(usize, String)>)| {
-            refs.extend(python.uses_of(&file));
+        let of_file = |(file, refs): (String, Vec<(usize, String)>)| {
+            let uses = python.uses_of(&file);
+            let refs = refs.iter().map(|(line, name)| (*line, name.as_str()));
+            let uses = uses.iter().map(|(line, name)| (*line, &**name));
+            let mut refs: Vec<(usize, &str)> = refs.chain(uses).collect();
             let mut added = Added::new();
             let mut add = |symbol: &str, name: &str| put(&mut added, symbol, name);
             let symbols = file_syms.get(&file).map_or(&[][..], |s| s.as_slice());
@@ -320,22 +323,22 @@ impl AstIndex {
             declared.sort();
 
             refs.retain_mut(|(_, name)| {
-                if name.starts_with(READ) {
-                    name.drain(..READ.len());
-                    return properties.contains(name.as_str());
+                if let Some(read) = name.strip_prefix(READ) {
+                    *name = read;
+                    return properties.contains(read);
                 }
                 // One with a `::` in it is a key, by who looked it up.
-                known.contains(name.as_str()) || name.contains("::")
+                known.contains(*name) || name.contains("::")
             });
             refs.sort();
             refs.dedup();
             let mut open = Open::of(extents);
             // What set-up code mentions, by which tests it runs for.
-            let mut set_up: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+            let mut set_up: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
             for (line, name) in refs {
                 if let Some(charged) = open.at(line) {
                     for symbol in charged.symbols {
-                        add(symbol, &name);
+                        add(symbol, name);
                     }
                     if let Some(tests) = charged.tests {
                         set_up.entry(tests).or_default().insert(name);
@@ -344,11 +347,11 @@ impl AstIndex {
                 }
                 // Above the first declaration is the file's preamble.
                 if let Some(above) = declared.partition_point(|(l, _)| *l <= line).checked_sub(1) {
-                    add(declared[above].1, &name);
+                    add(declared[above].1, name);
                 }
             }
             for (tests, names) in set_up {
-                let names: Vec<String> = names.into_iter().collect();
+                let names: Vec<String> = names.into_iter().map(str::to_string).collect();
                 share(MOST_SHARED, &tests_under(tests), &names, &mut add);
             }
             added

@@ -895,6 +895,20 @@ fn two_long_lists_do_not_multiply() {
                 list("  def test_t#(self): pass", "\n")
             ),
         ),
+        // What a name in Python stands for.
+        (
+            "py",
+            format!("from {} import {}\n", list("a", "."), list("b#", ", ")),
+        ),
+        (
+            "py",
+            format!(
+                "def {long}():\n def {long}():\n  def x(): pass\n{}",
+                count(MANY * 10, "  x()", "\n"),
+                long = "a".repeat(490)
+            ),
+        ),
+        ("py", count(MANY * 10, "def f#(x): x()", "\n")),
         (
             "py",
             format!(
@@ -964,4 +978,72 @@ fn packages_that_all_need_each_other_come_to_an_end() {
         node.dependencies
             .contains(&"p0/src/lib.rs::S::a0".to_string())
     );
+}
+
+/// Which of a thousand modules of one name an import means is not known, so each of a thousand
+/// files that import it would have an edge to each of them.
+#[test]
+fn modules_of_one_name_do_not_multiply() {
+    const FILES: usize = 1_000;
+    let mut files = Vec::new();
+    for i in 0..FILES {
+        files.push((format!("p{i}/tools.py"), "def run(): pass\n".to_string()));
+        let text = "import tools\nfrom tools import run as go\nfrom tools import *\ndef f():\n  go()\n  tools.run()\n  run()\n";
+        files.push((format!("q{i}/main{i}.py"), text.to_string()));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let index = in_a_minute(|| indexed(&files)).expect("it takes less than a minute");
+    let node = index.get_symbol("q7/main7.py::f").expect("it is there");
+    assert!(node.dependencies.contains(&"run".to_string()));
+    assert!(node.dependencies.len() < 20, "{}", node.dependencies.len());
+}
+
+/// Every name that a file does not say anything about can be in each of the modules that it has
+/// everything of.
+#[test]
+fn imports_of_everything_do_not_multiply() {
+    let list = |one: &str| -> String {
+        (0..MANY)
+            .map(|i| one.replace('#', &i.to_string()))
+            .collect()
+    };
+    let stars = list("from m# import *\n");
+    let calls = list("  f#()\n");
+    let mut files = vec![("all.py".to_string(), format!("{stars}def f():\n{calls}"))];
+    for i in 0..MANY {
+        files.push((format!("m{i}.py"), "def f0(): pass\n".to_string()));
+    }
+    files.push(("other.py".to_string(), "def f7(): pass\n".to_string()));
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let index = in_a_minute(|| indexed(&files)).expect("it takes less than a minute");
+    let node = index.get_symbol("all.py::f").expect("it is there");
+    // Neither has a key for each of the modules, and what was not looked at can be the one.
+    for name in ["f0", "other.py::f7"] {
+        assert!(node.dependencies.contains(&name.to_string()), "{name}");
+    }
+    assert!(node.dependencies.len() < 20, "{}", node.dependencies.len());
+}
+
+/// Each of these test files has a helper of its own by one name, and each of them led through all
+/// of the program again.
+#[test]
+fn helpers_of_one_name_do_not_multiply() {
+    let steps: String = (0..MANY)
+        .map(|i| format!("def step{}(job): return step{i}(job)\n", i + 1))
+        .collect();
+    let program = format!("def low(): pass\ndef step0(job): return job.run()\n{steps}");
+    let mut files = vec![("shop.py".to_string(), program)];
+    for i in 0..MANY {
+        let text = format!(
+            "from shop import low, step{MANY}\ndef run(): return low()\ndef test_t{i}(): run()\ndef test_far{i}(): step{MANY}(1)\n"
+        );
+        files.push((format!("tests/test_a{i}.py"), text));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let index = indexed(&files);
+    let started = Instant::now();
+    let found = index.tests_reaching(["shop.py::low"]).len();
+    let took = started.elapsed();
+    assert_eq!(found, 2 * MANY);
+    assert!(took < Duration::from_secs(20), "{took:?}");
 }

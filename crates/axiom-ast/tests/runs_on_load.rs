@@ -434,3 +434,34 @@ fn a_module_that_answers_for_any_name() {
     let symbol = "shop/__init__.py::__getattr__";
     assert_eq!(reaching(&index, symbol), ["tests/test_a.py::test_a"]);
 }
+
+/// A function on one line does what stands behind its header.
+#[test]
+fn a_function_on_one_line_runs_on_load_as_well() {
+    let index = indexed(&[
+        (
+            "shop/__init__.py",
+            "from . import tool
+
+def _call(f, *more): return f()
+
+def _offer(): tool.other()
+
+_call(tool.work)
+_offer()
+",
+        ),
+        (
+            "shop/tool.py",
+            "def work():\n    return 1\n\ndef other():\n    return 1\n",
+        ),
+        (
+            "tests/test_a.py",
+            "import shop\n\ndef test_a():\n    assert shop\n",
+        ),
+    ]);
+    for symbol in ["work", "other"] {
+        let tests = reaching(&index, &format!("shop/tool.py::{symbol}"));
+        assert_eq!(tests, ["tests/test_a.py::test_a"], "{symbol}");
+    }
+}

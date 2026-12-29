@@ -368,3 +368,54 @@ def test_gate(): Gate()
     let shut = reaching(&files, "shop/gate.py::Gate::shut");
     assert_eq!(shut, ["test_gate", "test_open"]);
 }
+
+/// Where a module does not say what it has, it is all that are called so there, and not all that
+/// have the name it is given here.
+#[test]
+fn a_new_name_for_something_that_is_not_known() {
+    let files = [
+        ("shop/made.py", "globals()['thing'] = 1\n"),
+        ("shop/__init__.py", "from shop.made import thing as other\n"),
+        ("shop/real.py", "def thing(): pass\n"),
+        ("native/lib.rs", "pub fn quick() {}\n"),
+        (
+            "test_shop.py",
+            "import shop
+from shop.made import thing as t
+from native import quick as q
+def test_here(): t()
+def test_package(): shop.other()
+def test_native(): q()
+",
+        ),
+    ];
+    let both = ["test_here", "test_package"];
+    assert_eq!(reaching(&files, "shop/real.py::thing"), both);
+    assert_eq!(reaching(&files, "native/lib.rs::quick"), ["test_native"]);
+}
+
+/// The name of a module that is too long to keep, and what comes with everything of a module that
+/// has names nobody sees, can each be all that are called so.
+#[test]
+fn what_nobody_can_say_is_every_one_of_that_name() {
+    let long = ["part"; 200].join(".");
+    let test = format!(
+        "from {long} import thing as t
+def test_long(): t()
+"
+    );
+    let files = [
+        ("shop/made.py", "globals()['Gate'] = 1\n"),
+        (
+            "shop/real.py",
+            "def thing(): pass\nclass Gate:\n    def open(self): pass\n",
+        ),
+        ("test_long.py", &test),
+        (
+            "test_star.py",
+            "from shop.made import *\ndef test_star(): run_later(Gate.open)\n",
+        ),
+    ];
+    assert_eq!(reaching(&files, "shop/real.py::thing"), ["test_long"]);
+    assert_eq!(reaching(&files, "shop/real.py::Gate::open"), ["test_star"]);
+}

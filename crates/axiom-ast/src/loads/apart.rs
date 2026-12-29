@@ -113,6 +113,10 @@ impl Reader<'_> {
         while end < text.tokens.len() && self.column(end) > 0 {
             end = self.next_line(end);
         }
+        // What stands behind the header, on its line, is not looked at.
+        if end == first {
+            return None;
+        }
         let mut own: HashSet<String> = (at + 1..first).filter_map(|i| text.name(i)).collect();
         // The lines that run with it. Those of a function in it do when that is called.
         let mut lines: Vec<usize> = Vec::new();

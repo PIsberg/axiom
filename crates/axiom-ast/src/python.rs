@@ -14,6 +14,7 @@ use axiom_proto::AstNode;
 use names::{Names, Use};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
+use std::sync::Arc;
 
 /// What a file says about its tests that other files have a part in.
 #[derive(Default)]
@@ -654,17 +655,22 @@ impl Reader<'_> {
         let mut base = String::new();
         if is_from {
             while i < end && !self.text.is_word(i, "import") {
-                match self.text.word(i) {
-                    Some(word) => base.push_str(&word),
-                    None if self.text.is(i, '.') => base.push('.'),
-                    None => {}
+                // One that is longer is known to be, and by nothing else.
+                if base.len() <= AstIndex::LONGEST_NAME {
+                    match self.text.word(i) {
+                        Some(word) => base.push_str(&word),
+                        None if self.text.is(i, '.') => base.push('.'),
+                        None => {}
+                    }
                 }
                 i += 1;
             }
             i += 1;
-            if self.text.is(i, '*') {
-                self.module.names.imports_from(&base, "*", None);
-            }
+        }
+        // Each of the names has it, and there can be many.
+        let base = (base.len() <= AstIndex::LONGEST_NAME).then(|| Arc::<str>::from(base));
+        if is_from && self.text.is(i, '*') {
+            self.module.names.imports_from(base.as_ref(), "*", None);
         }
         let this = self.imports.len();
         self.imports.push(Import {
@@ -688,7 +694,7 @@ impl Reader<'_> {
             match is_from {
                 true => {
                     let renamed = renamed.as_deref();
-                    self.module.names.imports_from(&base, last, renamed);
+                    self.module.names.imports_from(base.as_ref(), last, renamed);
                 }
                 false => self.module.names.imports(&names, renamed.as_deref()),
             }
@@ -862,6 +868,7 @@ impl Reader<'_> {
         let mut within = Within::of(&self.declared);
         let (code, raw) = (&self.text.code, &self.text.raw);
         let (mut uses, mut mentions) = (Vec::new(), Vec::new());
+        let mut keys: HashSet<Arc<str>> = HashSet::new();
         let (mut at, mut line) = (0, 0);
         // What is before the next dot, when that is a name of this file with members of it.
         let mut path: Option<Vec<String>> = None;
@@ -933,7 +940,14 @@ impl Reader<'_> {
                 continue;
             }
             if !is_bound && let Some((name, is_of_class)) = within.declares(&word, start, line) {
-                uses.push((line, Use::Key(self.key(&name))));
+                // What has no key in the index leads nowhere, and another has it on many lines.
+                let key = self.key(&name);
+                if AstIndex::fits(&key) {
+                    let known = keys.get(key.as_str()).cloned();
+                    let key = known.unwrap_or_else(|| Arc::from(key));
+                    keys.insert(key.clone());
+                    uses.push((line, Use::Key(key)));
+                }
                 // In the body of a class it can be the one outside, up to where it is declared.
                 if !is_of_class {
                     continue;
