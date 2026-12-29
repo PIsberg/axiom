@@ -32,11 +32,15 @@ impl AxiomMcpServer {
                 "reason": "this index was written by an older axiom and does not say which files it was made from, so whether they have changed since is not known. Run 'axiom scan' in the workspace.",
             })));
         };
+        let nothing = || {
+            let why = self.nothing_to_go_by();
+            why.map(|why| json!({ "reason": why }))
+        };
         if drift.is_empty() {
-            return Ok(None);
+            return Ok(nothing());
         }
 
-        let refresh = std::env::var("AXIOM_AUTO_REFRESH").map_or(true, |v| v != "off");
+        let refresh = may_read_the_tree();
         let (can, cannot): (Vec<_>, Vec<_>) = drift
             .into_iter()
             .partition(|tree| refresh && !tree.scip && tree.unreadable.is_none());
@@ -55,7 +59,7 @@ impl AxiomMcpServer {
             self.noting_what_goes(|| self.without_staged(scan));
         }
         if left.is_empty() {
-            return Ok(None);
+            return Ok(nothing());
         }
         let reasons: Vec<&str> = left.iter().map(|(why, _)| why.as_str()).collect();
         let reasons = reasons.join("; and ");
@@ -77,6 +81,7 @@ impl AxiomMcpServer {
         // Held to the end, since two of these at once would undo each other.
         let mut replayed = self.replayed.lock().unwrap();
         self.reload_index()?;
+        self.read_unscanned()?;
         let log = std::fs::metadata(self.op_log_path()).ok();
         let now = log.map(|m| (m.len(), m.modified().ok()));
         if now != *replayed {
@@ -104,6 +109,47 @@ impl AxiomMcpServer {
                 path.display()
             )),
         }
+    }
+
+    /// Read the repository this server was started in, when there is no index of it.
+    ///
+    /// Where nobody had run `axiom scan` every answer was from nothing, and no tool scans.
+    /// It is kept in memory, as after an edit: the first mutation or a scan makes the file.
+    fn read_unscanned(&self) -> Result<(), String> {
+        let Some(root) = &self.unscanned else {
+            return Ok(());
+        };
+        if !self.ast_index.is_of_no_tree() || !may_read_the_tree() {
+            return Ok(());
+        }
+        let read = self.ast_index.scan_directory(root);
+        read.map(drop).map_err(|e| {
+            format!(
+                "{} has no index and could not be read to make one: {e}",
+                root.display()
+            )
+        })
+    }
+
+    /// Why there is nothing here to answer from, when there is not. That something is not
+    /// there may only be said of code that was read.
+    pub(crate) fn nothing_to_go_by(&self) -> Option<String> {
+        if !self.ast_index.is_empty() {
+            return None;
+        }
+        let index = self.index_path();
+        let index = index.display();
+        Some(match &self.unscanned {
+            _ if !self.ast_index.is_of_no_tree() => {
+                "Nothing is indexed: no file here is in a language that axiom reads, so nothing was searched. Use another tool for this tree.".to_string()
+            }
+            Some(_) => format!(
+                "Nothing is indexed: there is no {index}, and AXIOM_AUTO_REFRESH=off keeps the repository from being read for it. Run 'axiom scan' there."
+            ),
+            None => format!(
+                "Nothing is indexed: there is no {index}, and the server was started in no git repository, which it would have read. A home directory that is one does not count. Run 'axiom scan' in the project."
+            ),
+        })
     }
 
     /// Run something that brings the index up to date, and remember when each
@@ -147,6 +193,11 @@ impl AxiomMcpServer {
             self.ast_index.set_content(symbol, &mutation.content);
         }
     }
+}
+
+/// Whether a question is a reason to scan, which can be turned off.
+fn may_read_the_tree() -> bool {
+    std::env::var("AXIOM_AUTO_REFRESH").map_or(true, |v| v != "off")
 }
 
 fn why_not(tree: &Drift) -> String {

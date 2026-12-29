@@ -274,27 +274,7 @@ public class ConcurrencyRunner {
 async fn test_mcp_mutation_search_and_attestation_loop() {
     let server = Workspace::new("loop");
 
-    // 1. Search text via axiom_search_regex
-    let req_search = JsonRpcRequest {
-        jsonrpc: "2.0".into(),
-        id: Some(json!(9)),
-        method: "tools/call".into(),
-        params: Some(json!({
-            "name": "axiom_search_regex",
-            "arguments": {
-                "query": "validate_token",
-                "mode": "literal"
-            }
-        })),
-    };
-    let resp_search = server.handle_request(req_search).await;
-    let res_s = extract_tool_result(&resp_search);
-    assert_eq!(
-        res_s.get("mode_applied").and_then(|v| v.as_str()),
-        Some("literal")
-    );
-
-    // 2. Apply mutation via axiom_apply_mutation
+    // 1. Apply mutation via axiom_apply_mutation
     let req_mutate = JsonRpcRequest {
         jsonrpc: "2.0".into(),
         id: Some(json!(10)),
@@ -314,6 +294,27 @@ async fn test_mcp_mutation_search_and_attestation_loop() {
         res_m.get("status").and_then(|v| v.as_str()),
         Some("APPLIED")
     );
+
+    // 2. Search for it via axiom_search_regex
+    let req_search = JsonRpcRequest {
+        jsonrpc: "2.0".into(),
+        id: Some(json!(9)),
+        method: "tools/call".into(),
+        params: Some(json!({
+            "name": "axiom_search_regex",
+            "arguments": {
+                "query": "validate_token",
+                "mode": "literal"
+            }
+        })),
+    };
+    let resp_search = server.handle_request(req_search).await;
+    let res_s = extract_tool_result(&resp_search);
+    assert_eq!(
+        res_s.get("mode_applied").and_then(|v| v.as_str()),
+        Some("literal")
+    );
+    assert_eq!(res_s["matches_count"], 1, "{res_s}");
 
     // 3. Record verification via axiom_record_verification
     let req_rec = JsonRpcRequest {

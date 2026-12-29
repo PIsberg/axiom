@@ -4,7 +4,7 @@ use serde_json::json;
 
 #[tokio::test]
 async fn test_query_symbol_returns_cas_ref_and_uri() {
-    let server = AxiomMcpServer::new().unwrap();
+    let server = AxiomMcpServer::with_index(None).unwrap();
     server.seed_demo_workspace();
 
     let req = JsonRpcRequest {
@@ -37,7 +37,7 @@ async fn test_query_symbol_returns_cas_ref_and_uri() {
 
 #[tokio::test]
 async fn test_query_symbol_resolves_valid_cas_ref_pointer() {
-    let server = AxiomMcpServer::new().unwrap();
+    let server = AxiomMcpServer::with_index(None).unwrap();
     server.seed_demo_workspace();
 
     let node = server
@@ -69,7 +69,7 @@ async fn test_query_symbol_resolves_valid_cas_ref_pointer() {
 
 #[tokio::test]
 async fn test_query_symbol_detects_stale_cas_pointer_drift() {
-    let server = AxiomMcpServer::new().unwrap();
+    let server = AxiomMcpServer::with_index(None).unwrap();
     server.seed_demo_workspace();
 
     let stale_pointer = "auth::service::validate_token@0000000000000000000000000000000000000000000000000000000000000000";
@@ -101,7 +101,7 @@ async fn test_query_symbol_detects_stale_cas_pointer_drift() {
 
 #[tokio::test]
 async fn test_resource_read_verifies_cas_hash_integrity() {
-    let server = AxiomMcpServer::new().unwrap();
+    let server = AxiomMcpServer::with_index(None).unwrap();
     server.seed_demo_workspace();
 
     let node = server

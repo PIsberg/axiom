@@ -197,7 +197,7 @@ than be silently over- or under-served.
 **What it prunes is measured, not asserted.** Run
 `.github/scripts/blast_radius_stats.py` against a scanned tree; the README quotes
 its output for two trees. The short version: on an 11,427-test Java suite a symbol
-selects a median of 7 tests, and on this 684-test repository it selects a median
+selects a median of 7 tests, and on this 690-test repository it selects a median
 of 3 (2026-12-29, depth 1). The saving scales with the suite, and no fixed percentage holds across
 repositories.
 
@@ -369,6 +369,13 @@ read came from. `axiom scan` and `axiom watch` are the deliberate exception: the
 anchor to the local `.axiom/index.json` and nothing above it, because a scan
 states what one tree contains and must not fold an ancestor index into it.
 
+When it finds none, the server goes by the git repository around its working
+directory and reads that when the first request comes, in memory. It used to answer
+from nothing: a search for text that is in the repository returned 0 matches. It reads
+nothing outside of a repository, because a client can start its servers in the home
+directory or at the root of a disk. An index of nothing at all is never answered from,
+and says why there is nothing.
+
 The index records a hash of every file it was made from, and the server compares
 them with the tree before each request. When something changed it scans again, in
 memory: only `axiom scan` and mutations write `index.json`. When it cannot, as
@@ -393,7 +400,7 @@ never measured against anything.
 | Zero-syscall memory cycling via `MADV_DONTNEED` | Not built. There is no guest RAM to cycle. |
 | `<0.1ms` and `<15ms` sandbox latencies | A snippet is compiled and run. Rust median 220 ms on the development machine, or 125 ms when the compiled artifact is reused; `rustc` dominates. Measure with `axiom bench`. |
 | Global CAS reuse of pre-compiled bytecode for `0ms` compilation | Built differently. The compiled artifact of a snippet is kept on disk and reused for the same source under the same toolchain (`crates/axiom-vmm/src/artifact_cache.rs`). It still runs, and nothing takes 0 ms. |
-| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 7 of 11,427 on a Java tree, 3 of 684 here. Some symbols reach no test at all. |
+| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 7 of 11,427 on a Java tree, 3 of 690 here. Some symbols reach no test at all. |
 | Optimistic staging pipeline re-evaluating merged CRDT deltas | Not built. The CRDT converges; nothing type-checks the merged result. |
 | Synthetic dependency edges for `@Inject` and `@Provides` | Built for Java's annotations, read from the source like everything else (`crates/axiom-ast/tests/synthetic_di_blast_radius.rs`). |
 | SLSA Level 4+ attestation | A provenance record tying a prompt, a symbol and a check together. Not SLSA at any level. |

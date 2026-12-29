@@ -130,7 +130,7 @@ fn extract_tool_result(resp: &JsonRpcResponse) -> Value {
 #[tokio::test]
 async fn test_e2e_agent_full_loop_over_mcp() -> Result<()> {
     // 1. Initialize MCP Server instance
-    let server = Arc::new(AxiomMcpServer::new()?);
+    let server = Arc::new(AxiomMcpServer::with_index(None)?);
 
     // 2. Initialize handshake
     let init_req = JsonRpcRequest {
@@ -484,7 +484,7 @@ async fn test_e2e_disk_persistence_cross_instance() -> Result<()> {
     )?;
 
     // Instance 1: Scan and save to disk
-    let server_1 = AxiomMcpServer::new()?;
+    let server_1 = AxiomMcpServer::with_index(None)?;
     server_1.ast_index.scan_directory(&temp_dir)?;
     let index_file = temp_dir.join(".axiom").join("index.json");
     let saved_path = server_1.ast_index.save_to_disk(&index_file)?;
@@ -509,7 +509,7 @@ async fn test_e2e_disk_persistence_cross_instance() -> Result<()> {
 
 #[tokio::test]
 async fn test_e2e_truth_preserving_assertions() -> Result<()> {
-    let server = AxiomMcpServer::new()?;
+    let server = AxiomMcpServer::with_index(None)?;
 
     // 1. assert_eq!(2 + 2, 5) -> MUST BE FAILED
     let req_fail1 = JsonRpcRequest {
@@ -780,7 +780,7 @@ public class ConcurrencyRunnerTest {
     );
 
     // Verify Honest Assertion Counts in execute_eval
-    let server = AxiomMcpServer::new()?;
+    let server = AxiomMcpServer::with_index(None)?;
 
     // 1. No assertions (let x = 5;) -> passed_checks_count MUST BE 0
     let req_no_assert = JsonRpcRequest {
@@ -1572,7 +1572,7 @@ async fn test_e2e_rescan_forgets_deleted_and_renamed_symbols() -> Result<()> {
 /// including a symbol that does not exist and a prompt nobody ever issued.
 #[tokio::test]
 async fn test_e2e_attestation_requires_a_sandbox_run_that_passed() -> Result<()> {
-    let server = AxiomMcpServer::new()?;
+    let server = AxiomMcpServer::with_index(None)?;
 
     let attest = |task: &str| JsonRpcRequest {
         jsonrpc: "2.0".into(),

@@ -84,10 +84,19 @@ from before the change, and carries a field that says so:
 ```
 
 Treat anything such an answer says about a file it names as unknown. The other
-reasons are `AXIOM_AUTO_REFRESH=off`, a tree that cannot be read, an index that
+reasons are that nothing is indexed, `AXIOM_AUTO_REFRESH=off`, a tree that cannot be read, an index that
 was scanned from a directory outside its workspace, which is not read again, and
 an index written by an axiom from before this was recorded, which one
 `axiom scan` settles.
+
+**You need not scan first.** Started in a git repository that has no index, the
+server reads the repository when the first question comes and keeps the result in
+memory. The first change that you record writes `.axiom/index.json` at the top of
+the repository, with all of it in there. Some servers have nothing to read: one that was
+started outside of a repository, or in one that has the home directory in it, or in a tree with no
+language that axiom parses, or with `AXIOM_AUTO_REFRESH=off`. Their `axiom_search_regex`
+returns an `error` that says so, and never `matches_count: 0`, and a symbol that is not
+found comes with the same reason.
 
 ---
 
@@ -237,10 +246,10 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 test, its class.
 
 Measured on this repository on 2026-12-29 with
-`.github/scripts/blast_radius_stats.py`, 2085 non-test symbols against 684 tests at
-depth 1: 530 symbols reach at least one test, and those select a mean of 6.1 and
+`.github/scripts/blast_radius_stats.py`, 2104 non-test symbols against 690 tests at
+depth 1: 540 symbols reach at least one test, and those select a mean of 6.1 and
 a median of 3, pruning a mean of 99.1% and a median of 99.6%. Mean pairwise
-Jaccard overlap between two symbols' answers is below 0.01. The 1,555 symbols that reach
+Jaccard overlap between two symbols' answers is below 0.01. The 1,564 symbols that reach
 no test are the honest answer for what nothing exercises directly, not a claim that
 changing one is safe.
 

@@ -1012,6 +1012,21 @@ impl AstIndex {
         nodes.len()
     }
 
+    /// Whether there is nothing here to answer from: no symbol, and no file that was read.
+    /// That is so before a scan, and after one of a tree in languages without a parser.
+    pub fn is_empty(&self) -> bool {
+        // One that does not say what it was made from can have been made from anything.
+        let sources = self.sources.read().unwrap();
+        let has_files = |trees: &BTreeMap<_, Source>| trees.values().any(|t| !t.files.is_empty());
+        !sources.as_ref().is_none_or(has_files) && self.nodes.read().unwrap().is_empty()
+    }
+
+    /// Whether no tree was read yet, by a scan here or by the one that wrote the index.
+    pub fn is_of_no_tree(&self) -> bool {
+        let sources = self.sources.read().unwrap();
+        sources.as_ref().is_some_and(|trees| trees.is_empty())
+    }
+
     /// Total number of test symbols in repository (class kind 'test' or method kind 'test')
     pub fn total_tests_count(&self) -> usize {
         let nodes = self.nodes.read().unwrap();
@@ -2626,6 +2641,10 @@ impl AstIndex {
     /// as this process last saw it, undoing whatever another agent recorded in
     /// the meantime. So the current file is re-read under the lock, the one node
     /// is inserted, and the result is written atomically.
+    ///
+    /// Where there is no index file yet, one of the whole tree is written first. A server
+    /// that read a repository nobody had scanned left an index of one symbol behind
+    /// otherwise, and the next one took that for the whole repository.
     pub fn persist_symbol(&self, file_path: &Path, symbol: &str) -> std::io::Result<PathBuf> {
         let abs_path = if file_path.is_absolute() {
             file_path.to_path_buf()
@@ -2646,6 +2665,9 @@ impl AstIndex {
         let _lock = IndexLock::acquire(&abs_path).map_err(|e| explain_denied(&abs_path, e))?;
 
         let up_to_date = !self.is_behind(&abs_path);
+        if !abs_path.exists() {
+            self.scanned_again()?.save_locked(abs_path.clone())?;
+        }
         let mut payload = Self::payload_to_update(&abs_path)?;
 
         payload.format_version = INDEX_FORMAT_VERSION;
@@ -2666,6 +2688,19 @@ impl AstIndex {
         Ok(abs_path)
     }
 
+    /// A new index of the trees that this one was scanned from. This one can hold changes that
+    /// are only staged, which are nobody else's business yet.
+    fn scanned_again(&self) -> std::io::Result<Self> {
+        let index = Self::new();
+        for (root, tree) in self.sources.read().unwrap().iter().flatten() {
+            // One that a saved index names is not read on its word, and it was not before.
+            if !tree.scip && !tree.outside {
+                index.scan_directory(root)?;
+            }
+        }
+        Ok(index)
+    }
+
     /// Persist the Merkle AST CAS index to disk (.axiom/index.json)
     pub fn save_to_disk(&self, file_path: &Path) -> std::io::Result<PathBuf> {
         let abs_path = if file_path.is_absolute() {
@@ -2679,7 +2714,11 @@ impl AstIndex {
         }
 
         let _lock = IndexLock::acquire(&abs_path).map_err(|e| explain_denied(&abs_path, e))?;
+        self.save_locked(abs_path)
+    }
 
+    /// Write this index to `abs_path`, for who holds the lock of that file.
+    fn save_locked(&self, abs_path: PathBuf) -> std::io::Result<PathBuf> {
         let up_to_date = !self.is_behind(&abs_path);
 
         // Merge over whatever is on disk now rather than replacing it. Another
