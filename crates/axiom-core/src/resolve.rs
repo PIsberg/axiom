@@ -12,7 +12,11 @@ use serde_json::{Value, json};
 #[derive(Debug)]
 pub enum Unresolved {
     /// Nothing in the index answers to it.
-    Unknown { name: String },
+    Unknown {
+        name: String,
+        /// Why there is nothing in the index at all, when there is not.
+        nothing: Option<String>,
+    },
     /// Several symbols do.
     Ambiguous {
         name: String,
@@ -30,9 +34,13 @@ pub enum Unresolved {
 impl std::fmt::Display for Unresolved {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Unresolved::Unknown { name } => write!(
+            Unresolved::Unknown {
+                name,
+                nothing: Some(why),
+            } => write!(f, "Symbol '{name}' not found in AST index. {why}"),
+            Unresolved::Unknown { name, .. } => write!(
                 f,
-                "Symbol '{name}' not found in AST index. Use 'axiom scan' to index your workspace first."
+                "Symbol '{name}' not found in AST index. axiom_search_regex finds a part of a name."
             ),
             Unresolved::Ambiguous { name, candidates } => write!(
                 f,
@@ -93,6 +101,7 @@ impl AxiomMcpServer {
         }
         let unknown = || Unresolved::Unknown {
             name: name.to_string(),
+            nothing: self.nothing_to_go_by(),
         };
         let (symbol, expected) = CasSymbolRef::split(name).ok_or_else(unknown)?;
         match self.named(symbol) {
@@ -114,7 +123,8 @@ impl AxiomMcpServer {
         let name = name.to_string();
         let candidates = self.ast_index.candidates_for(&name);
         if candidates.is_empty() {
-            return Err(Unresolved::Unknown { name });
+            let nothing = None;
+            return Err(Unresolved::Unknown { name, nothing });
         }
         Err(Unresolved::Ambiguous { name, candidates })
     }

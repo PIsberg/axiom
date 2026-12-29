@@ -605,6 +605,9 @@ pub struct AxiomMcpServer {
     pub(crate) replayed: std::sync::Mutex<crate::fresh::Replayed>,
     /// The symbols that have left the index while this was running, and when.
     pub(crate) gone: RwLock<HashMap<String, std::time::SystemTime>>,
+    /// The repository this was started in, when nobody has scanned it. It is read
+    /// when the first question comes. See `fresh.rs`.
+    pub(crate) unscanned: Option<PathBuf>,
 }
 
 impl AxiomMcpServer {
@@ -745,7 +748,7 @@ impl AxiomMcpServer {
     fn subject(&self, name: &str) -> Result<String, Unresolved> {
         match self.resolve_symbol(name) {
             Ok(node) => Ok(node.symbol_path),
-            Err(Unresolved::Unknown { name }) => Ok(name),
+            Err(Unresolved::Unknown { name, .. }) => Ok(name),
             Err(refused) => Err(refused),
         }
     }
@@ -904,10 +907,32 @@ fn find_index_file() -> Option<std::path::PathBuf> {
     None
 }
 
+/// The top of the repository that `dir` is in, which is what to read when nobody has scanned
+/// anything above it.
+///
+/// Nothing is read outside of a repository. A client can start its servers in the home
+/// directory or at the root of a disk, and there is no telling how much is below that. The
+/// same goes for a home directory that is itself in git, for the settings in it.
+fn repository_around(dir: &std::path::Path) -> Option<PathBuf> {
+    let top = dir.ancestors().find(|dir| dir.join(".git").exists())?;
+    (std::env::home_dir().as_deref() != Some(top)).then(|| top.to_path_buf())
+}
+
 impl AxiomMcpServer {
-    /// Build a server over whichever index is above the working directory.
+    /// Build a server over whichever index is above the working directory, or over the
+    /// repository around it when there is none.
     pub fn new() -> Result<Self> {
-        Self::with_index(find_index_file().as_deref())
+        if let Some(index) = find_index_file() {
+            return Self::with_index(Some(&index));
+        }
+        let here = std::env::current_dir().unwrap_or_default();
+        let Some(repository) = repository_around(&here) else {
+            return Self::with_index(None);
+        };
+        // At its top, so that what is written is found from every directory in it.
+        let mut server = Self::with_index(Some(&repository.join(".axiom/index.json")))?;
+        server.unscanned = Some(repository);
+        Ok(server)
     }
 
     /// Build a server over an explicit index, or over an empty one when given
@@ -950,6 +975,7 @@ impl AxiomMcpServer {
             axiom_dir,
             replayed: Default::default(),
             gone: Default::default(),
+            unscanned: None,
         };
         if index_path.is_none() {
             // One that is there was not asked for. One written later is.
@@ -1541,7 +1567,7 @@ impl AxiomMcpServer {
     fn symbol_for_prompt(&self, name: &str) -> Result<String, String> {
         match self.resolve_symbol(name) {
             Ok(node) => Ok(node.symbol_path),
-            Err(Unresolved::Unknown { name }) => Ok(name),
+            Err(Unresolved::Unknown { name, .. }) => Ok(name),
             Err(refused) => Err(refused.to_string()),
         }
     }
@@ -2238,6 +2264,11 @@ impl AxiomMcpServer {
                     Ok(m) => m,
                     Err(e) => return Ok(json!({ "error": e, "query": query })),
                 };
+
+                // Nothing was found where nothing was read reads as "there is no such text".
+                if let Some(why) = self.nothing_to_go_by() {
+                    return Ok(json!({ "error": why, "query": query }));
+                }
 
                 // A pattern that does not compile is reported as such. Retrying it
                 // as a literal would answer a question the caller did not ask.

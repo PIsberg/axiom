@@ -1,6 +1,6 @@
 # axiom-core
 
-The MCP server. `src/mcp.rs` (2,441 lines) declares and dispatches every surface the agent sees:
+The MCP server. `src/mcp.rs` (2,472 lines) declares and dispatches every surface the agent sees:
 9 tools, 3 prompts, 3 resources. The CLI is not a separate code path; every subcommand constructs
 an `AxiomMcpServer` and calls these same functions, so a bug reproduced through
 `axiom blast-radius` is the bug an agent sees through `axiom_get_blast_radius`.
@@ -38,7 +38,20 @@ ambiguous name and a missing one alike. `tests/scip_symbols_are_reachable.rs` pi
 `find_index_file` climbs parent directories looking for `.axiom/index.json`. The MCP server
 inherits its client's working directory, which is the agent's project, not this repo. A server
 that appears to know nothing about the codebase is usually one started somewhere with no index
-above it.
+above it, which is why `new` goes by the git repository around that directory when there is no index.
+`read_unscanned` in `src/fresh.rs` reads it when the first request comes, and not at the start: a client waits
+for `initialize`, and most sessions ask nothing. On 2026-12-29 two of 34 repositories on one machine had an index,
+and 1,173 transcripts had no call of an axiom tool outside of this repository.
+
+- **Only a repository is read**, and no home directory that is one. A client can start its servers at the root of a
+  disk.
+- **Nothing is written for a question**, as in `catch_up`. The first mutation writes the index, and `persist_symbol`
+  scans for it again: with its one symbol alone the next server took that for the whole repository, and what is in
+  memory can have changes that are only staged.
+- **An index of nothing is not answered from.** `nothing_to_go_by` has the reason, for a search, for a name that is not
+  found and in `index_stale`. `matches_count: 0` is an answer about code that was read.
+
+`axiom-cli/tests/a_repository_nobody_scanned.rs` pins these on the real process.
 
 ## Writes go to the same `.axiom` the read came from
 
@@ -175,7 +188,7 @@ line stands for its file, and it selected 10,733 of 10,896 tests, so the recorde
 
 `AxiomMcpServer::new` once inserted two fixture symbols whenever the index was empty, which made a
 workspace nobody had scanned answer confidently about a symbol in no real codebase. That is now
-`seed_demo_workspace`, called only by `axiom demo`, so a server with no index above it answers
+`seed_demo_workspace`, called only by `axiom demo`, so a server that has nothing to read answers
 nothing rather than answering a fixture.
 
 `axiom_query_symbol` returns `total_symbols_in_index` only on its not-found branch, beside the

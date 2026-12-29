@@ -151,15 +151,15 @@ which 10,312 are tests.
 
 The latencies above are from 2026-12-24. The blast-radius figures were taken again on
 2026-12-29, after the parsers had been rewritten, on newer commits of both trees: 3,398
-files and 11,427 tests in Tree A, 163 files and 684 tests in Tree B. They come from
+files and 11,427 tests in Tree A, 164 files and 690 tests in Tree B. They come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
 which asks a running server about each non-test symbol in turn. Its output on
 this repository, at depth 1:
 
 ```text
-suite             684 tests
-non-test symbols  2085
-reach >= 1 test   530 of 2085 asked
+suite             690 tests
+non-test symbols  2104
+reach >= 1 test   540 of 2104 asked
 tests selected    mean 6.1, median 3, max 117
 pruned            mean 99.1%, median 99.6%
 mean Jaccard      0.00
@@ -176,7 +176,7 @@ tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
 The two trees together show how the value scales: a median of 99.6% pruned on a
-684-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
+690-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -239,10 +239,16 @@ cp target/release/axiom /usr/local/bin/
 Axiom implements the **Model Context Protocol (MCP)**. Any MCP-compatible agent
 (Claude Code, Claude Desktop, Cursor, Windsurf) can connect to it.
 
-### 1. Index your target repository
+### 1. Index your target repository (optional)
 
-Navigate to your target project folder (Java, Kotlin, Scala, Rust, Python,
-TypeScript, JavaScript, Go, C++) and scan it:
+A server that is started in a git repository without an index reads the repository
+itself when the first question comes, and keeps the result in memory. Nothing is
+written to the repository by that. Outside of a repository it reads nothing, and the
+tools say that nothing is indexed.
+
+Scan it yourself to keep the index on disk, so that no session has to start with a
+scan, or to read a folder that is not in git. Navigate to your target project folder
+(Java, Kotlin, Scala, Rust, Python, TypeScript, JavaScript, Go, C++) and scan it:
 
 ```bash
 axiom scan --path .
@@ -269,7 +275,8 @@ every answer do that instead of reading the tree again.
 **The server finds that index by walking up from its own working directory.** It
 inherits the working directory of the agent that started it, which is your
 project. Start the server anywhere at or below the directory you scanned and it
-finds the index on its own.
+finds the index on its own. Where there is none, it goes by the top of the git
+repository that it was started in.
 
 #### Precise indexing with SCIP, recommended where a build exists
 
@@ -402,9 +409,9 @@ for the other.
 
 ## Running Tests
 
-The suite is 684 test functions across 99 integration test files. 43 of those
+The suite is 690 test functions across 100 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 679 of the 684: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+Windows runs 685 of the 690: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
 `execve` race that has no Windows equivalent, so its three compile to nothing there, and
 two tests about files behind a symbolic link are for Unix alone.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is
