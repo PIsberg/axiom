@@ -90,6 +90,7 @@ impl AstIndex {
         let file_of = self.symbol_to_file.read().unwrap();
         // What was found out already about code that nobody calls.
         let (mut run, mut asked) = (Met::default(), HashSet::<Below>::new());
+        let mut served: HashSet<*const Vec<String>> = HashSet::new();
         let mut tests = BTreeSet::new();
         let is_test = |key: &str| nodes.get(key).is_some_and(|node| node.kind == "test");
         let mut met: HashSet<Arc<str>> = HashSet::new();
@@ -145,10 +146,16 @@ impl AstIndex {
                 waiting.extend(whole.flatten().map(|key| Arc::from(key.as_str())));
                 waiting.extend(found.symbols.into_iter().map(Arc::from));
                 for service in found.services {
-                    match nodes.contains_key(&service) {
-                        true => waiting.push(service.into()),
-                        // Who asks for one from elsewhere is not known.
-                        false => found.below.push((String::new(), Language::Jvm)),
+                    match service.only_in {
+                        _ if nodes.contains_key(&service.name) => {
+                            waiting.push(service.name.into());
+                        }
+                        // Who asks for one from elsewhere is not known, only who can find it.
+                        Some(files) if served.insert(Arc::as_ptr(&files)) => {
+                            found.files.extend(files.iter().cloned());
+                        }
+                        Some(_) => {}
+                        None => found.below.push((String::new(), Language::Jvm)),
                     }
                 }
                 let of_files = found.files.iter().filter_map(|file| files.get(file));
@@ -181,6 +188,8 @@ impl AstIndex {
         let asks = WHERE_IT_IS
             .iter()
             .flat_map(|word| self.symbols_with_text(word));
+        let starts = |text: &&str| self.symbols_with(text, |line| starts_there(line, text));
+        let asks = asks.chain(WHERE_IT_STARTS.iter().flat_map(starts));
         let nodes = self.nodes.read().unwrap();
         let is_of_test = |key: &String| {
             nodes.get(key).is_some_and(|node| node.kind == "test")
@@ -199,6 +208,11 @@ impl AstIndex {
     /// The symbols on whose lines a text is, comments and strings included. A line of no
     /// symbol stands for all in its file.
     pub fn symbols_with_text(&self, text: &str) -> BTreeSet<String> {
+        self.symbols_with(text, |line| line.contains(text))
+    }
+
+    /// The same, for the lines with the text that count.
+    fn symbols_with(&self, text: &str, counts: impl Fn(&str) -> bool) -> BTreeSet<String> {
         let mut lines: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let found = self
             .zoekt_index
@@ -206,7 +220,7 @@ impl AstIndex {
             .unwrap()
             .search(text, None, usize::MAX);
         for hit in found {
-            if let Some(line) = hit.line_number.filter(|_| hit.line_content.contains(text)) {
+            if let Some(line) = hit.line_number.filter(|_| counts(&hit.line_content)) {
                 lines.entry(hit.file_path).or_default().push(line);
             }
         }
@@ -250,6 +264,19 @@ impl AstIndex {
             (!here.is_empty()).then(|| (file.clone(), here))
         };
         files.iter().filter_map(of_file).collect()
+    }
+
+    /// The class that a runner knows a test of Java, Kotlin or Scala by: the outermost of the
+    /// types around it, without its package. That need not be the name of the file.
+    pub fn outer_class<'a>(&self, key: &'a str) -> &'a str {
+        let nodes = self.nodes.read().unwrap();
+        let owner = key.split_once("::").map_or(key, |(owner, _)| owner);
+        let ends = owner.match_indices('.').map(|(at, _)| at);
+        let outer = ends
+            .map(|at| &owner[..at])
+            .find(|outer| nodes.contains_key(*outer))
+            .unwrap_or(owner);
+        outer.rsplit('.').next().unwrap_or(outer)
     }
 
     /// The files that the scan read.
@@ -309,6 +336,34 @@ impl AstIndex {
         Self::is_test_path_or_file(file)
             || parts.any(|part| matches!(part, "testdata" | "fixtures"))
     }
+}
+
+/// The directory that a program is started in, as Java, Kotlin and Scala have it. A test looks
+/// for the root of the project from there.
+const WHERE_IT_STARTS: [&str; 10] = [
+    "Path.of(\"\")",
+    "Path.of(\".\")",
+    "Paths.get(\"\")",
+    "Paths.get(\".\")",
+    "getDefault().getPath(\"\")",
+    "getDefault().getPath(\".\")",
+    "Path(\"\")",
+    "Path(\".\")",
+    "File(\"\")",
+    "File(\".\")",
+];
+
+/// Whether a line has one of those, which `setContextPath("")` is not. Nor does it count in
+/// `accept(new File("."), "a.txt")`: a filter of names is told a directory and opens none, and
+/// one such line ran 1,088 tests of async-test-lib for every change.
+fn starts_there(line: &str, text: &str) -> bool {
+    let of_name = |c: char| c.is_alphanumeric() || c == '_';
+    line.match_indices(text).any(|(at, _)| {
+        let (before, after) = (&line[..at], &line[at + text.len()..]);
+        let call = before.trim_end_matches(|c| of_name(c) || matches!(c, '.' | ' '));
+        let is_name = after.starts_with(',') && call.ends_with(".accept(");
+        !before.ends_with(of_name) && !is_name
+    })
 }
 
 /// How code asks where it is, in the languages that are read.

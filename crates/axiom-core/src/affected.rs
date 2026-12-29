@@ -9,11 +9,13 @@
 use crate::commands;
 use crate::git::{blobs, git};
 use crate::recording::{Body, Recording};
+use crate::services::Services;
 use axiom_ast::{AstIndex, FileChange};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The change between a commit and the files as they are, and what it can reach.
 #[derive(Debug, Default)]
@@ -36,6 +38,8 @@ pub struct Affected {
     pub commands: Vec<String>,
     /// Tests for which there is no telling how they are run.
     pub by_hand: Vec<String>,
+    /// Why some of those have no command, though something runs the tests beside them.
+    pub why_by_hand: BTreeSet<&'static str>,
     /// What a recorded run said to this, if there is one.
     pub recorded: Option<Recorded>,
     /// The tests that a recording has with what changed, whatever the graph says.
@@ -44,6 +48,7 @@ pub struct Affected {
     unled: Vec<String>,
     /// What changed only in its body, which was asked of a recording.
     asked: BTreeSet<String>,
+    services: Arc<Services>,
 }
 
 /// What became of a recording.
@@ -74,32 +79,6 @@ const NAMED: usize = 100;
 /// How many commands an answer has. A repository can have a build in each of its examples.
 const COMMANDS: usize = 40;
 
-/// Tells the index which types a `ServiceLoader` finds. No source has that.
-fn provided(root: &Path, index: &AstIndex) -> Result<(), String> {
-    let listed = git(
-        root,
-        &[
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--",
-            ":(glob)**/META-INF/services/*",
-        ],
-    )?;
-    for path in listed.split('\0').filter(|path| !path.is_empty()) {
-        let service = path.rsplit('/').next().unwrap_or(path);
-        let text = index.manifest(path).unwrap_or_default();
-        let types = text.lines().filter_map(|line| line.split('#').next());
-        index.provides(
-            service,
-            types.map(str::trim).filter(|name| !name.is_empty()),
-        );
-    }
-    Ok(())
-}
-
 impl Affected {
     /// The tests that the change since `rev` can make fail, committed or not. What was
     /// committed there after this branch left it is no part of the change.
@@ -117,13 +96,14 @@ impl Affected {
         let mut found = Self {
             since: base.clone(),
             root: root.clone(),
+            services: Arc::new(Services::of(&root)?),
             ..Self::default()
         };
         let changed = changed_files(&root, &base)?;
         found.files = changed.iter().map(|file| file.path.clone()).collect();
         let now = AstIndex::new();
         let summary = now.scan_directory(&root).map_err(|e| e.to_string())?;
-        provided(&root, &now)?;
+        found.services.provide(&root, &now);
         found.total = now.total_tests_count();
         if changed.is_empty() {
             return Ok(found);
@@ -167,8 +147,9 @@ impl Affected {
         } else {
             &every
         };
-        (found.commands, found.by_hand) =
-            commands::to_run(&now, &root, &found.files, to_run, &every);
+        let to_run = commands::to_run(&now, &root, &found.files, to_run, &every);
+        (found.commands, found.by_hand) = (to_run.commands, to_run.by_hand);
+        found.why_by_hand = to_run.because;
         Ok(found)
     }
 
@@ -180,6 +161,7 @@ impl Affected {
             .map_err(|_| format!("the commit {} that was recorded is not here", ran.at))?;
         let mut possible = Self {
             root: self.root.clone(),
+            services: self.services.clone(),
             ..Self::default()
         };
         let changed = changed_files(&self.root, &ran.at)?;
@@ -319,7 +301,7 @@ impl Affected {
         let old = needs_old.then(|| AstIndex::as_it_was(&self.root, &before));
         let old = old.transpose().map_err(|e| e.to_string())?;
         if let Some(old) = &old {
-            provided(&self.root, old)?;
+            self.services.provide(&self.root, old);
         }
         if let Some(old) = &old {
             let differs = now.differs_from(old).into_iter();
@@ -455,6 +437,9 @@ impl Affected {
                 answer["shown_in_part"][name] = json!(all.len());
             }
             answer[name] = json!(&all[..all.len().min(most)]);
+        }
+        if !self.why_by_hand.is_empty() {
+            answer["without_a_command_because"] = json!(self.why_by_hand);
         }
         match &self.recorded {
             Some(Recorded::Used {

@@ -1556,13 +1556,9 @@ fn run_cache_validate(
         return Ok(());
     }
 
-    // A test's key moves exactly when the mutated symbol is in its closure, so
+    // Its closure says whether a test's key moves with the mutated symbol, so
     // the closures are computed once here rather than re-scanned per mutation.
-    let closures: std::collections::HashMap<String, std::collections::HashSet<String>> = index
-        .test_closures()
-        .into_iter()
-        .map(|(test, closure)| (test, closure.reachable.into_iter().collect()))
-        .collect();
+    let closures = index.test_closures();
 
     // Deterministic sampling, evenly spaced through the sorted symbols, so two
     // runs over one tree mutate the same things and can be compared.
@@ -1820,7 +1816,7 @@ fn mutate_and_run(
     test_command: &str,
     root: &std::path::Path,
     depth: usize,
-    closures: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+    closures: &std::collections::BTreeMap<String, axiom_ast::ForwardClosure>,
     red_already: &[Failed],
 ) -> anyhow::Result<Option<Outcome>> {
     let Some(node) = index.get_symbol(symbol) else {
@@ -1881,10 +1877,11 @@ fn mutate_and_run(
             left_out.push(test.to_string());
             continue;
         }
-        if !matching
-            .iter()
-            .any(|k| closures.get(*k).is_some_and(|c| c.contains(&canonical)))
-        {
+        if !matching.iter().any(|k| {
+            closures
+                .get(*k)
+                .is_some_and(|c| index.key_moves(c, &canonical))
+        }) {
             missed_by_closure.push(test.to_string());
         }
         // A type is listed for the tests in it that no symbol stands for.

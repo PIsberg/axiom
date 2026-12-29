@@ -82,6 +82,15 @@ type Unit = u32;
 /// All tests in some language below a directory. The root is an empty one.
 pub(crate) type Below = (String, Language);
 
+/// A type that is found by the name of a service.
+#[derive(Clone)]
+pub(crate) struct Service {
+    pub(crate) name: String,
+    by: String,
+    /// The files whose tests can find it, or nothing for all.
+    pub(crate) only_in: Option<Arc<Vec<String>>>,
+}
+
 #[derive(Default)]
 pub(crate) struct Loads {
     /// The path of each unit that is a file, and of a directory of Go with its slash.
@@ -100,7 +109,7 @@ pub(crate) struct Loads {
     managed: HashSet<String>,
     containers: Vec<(String, BTreeSet<String>)>,
     /// The services that a type provides, by its key.
-    provides: HashMap<String, Vec<String>>,
+    provides: HashMap<String, Vec<Service>>,
 }
 
 /// What was found to run for some symbol.
@@ -114,7 +123,7 @@ pub(crate) struct Found {
     /// The symbols that do.
     pub(crate) symbols: Vec<String>,
     /// The services that it is found by.
-    pub(crate) services: Vec<String>,
+    pub(crate) services: Vec<Service>,
 }
 
 /// What one walk was told already.
@@ -1341,11 +1350,32 @@ impl AstIndex {
     /// Says that these types are found by the name of a service, as a file below
     /// `META-INF/services` does. A scan reads source, and that is none.
     pub fn provides<'a>(&self, service: &str, by: impl IntoIterator<Item = &'a str>) {
+        self.provides_for(service, by, None);
+    }
+
+    /// The same where only the tests of these files have it on their class path. Who names the
+    /// service in the tree is still followed as well.
+    pub fn provides_in<'a>(
+        &self,
+        service: &str,
+        by: impl IntoIterator<Item = &'a str>,
+        files: &Arc<Vec<String>>,
+    ) {
+        self.provides_for(service, by, Some(files));
+    }
+
+    fn provides_for<'a>(
+        &self,
+        name: &str,
+        by: impl IntoIterator<Item = &'a str>,
+        only_in: Option<&Arc<Vec<String>>>,
+    ) {
         let mut services = self.services.write().unwrap();
-        services.extend(
-            by.into_iter()
-                .map(|by| (service.to_string(), by.to_string())),
-        );
+        services.extend(by.into_iter().map(|by| Service {
+            name: name.to_string(),
+            by: by.to_string(),
+            only_in: only_in.cloned(),
+        }));
         *self.loads.write().unwrap() = None;
     }
 
@@ -1626,13 +1656,19 @@ impl AstIndex {
         let mut services = self.services.read().unwrap().clone();
         for path in paths.iter().filter(|path| last(path) == "module-info.java") {
             let content = texts.text_of(path).unwrap_or("");
-            services.extend(provided(&text_of(path, content, Strings::Plain)));
+            let here = provided(&text_of(path, content, Strings::Plain)).into_iter();
+            services.extend(here.map(|(name, by)| Service {
+                name,
+                by,
+                only_in: None,
+            }));
         }
         // A service file has the names that class files have: `a.Codecs$Plain`.
-        let key_of = |name: String| name.trim_end_matches('$').replace('$', ".");
-        for (service, by) in services {
-            let of_type = loads.provides.entry(key_of(by)).or_default();
-            of_type.push(key_of(service));
+        let key_of = |name: &str| name.trim_end_matches('$').replace('$', ".");
+        for mut service in services {
+            let of_type = loads.provides.entry(key_of(&service.by)).or_default();
+            service.name = key_of(&service.name);
+            of_type.push(service);
         }
 
         // Where a file says so in code. The import of a name starts nothing.

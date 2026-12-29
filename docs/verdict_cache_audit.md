@@ -586,3 +586,29 @@ How to read it:
   symbol: the first comparison, `&&` or `true` in it that can be turned around.
 
 A verdict cache is further away than it looked: the keys of 139 of the 214 did not move.
+
+## In Java the audit looked for the wrong key (2026-12-28)
+
+A Java test mentions a type, and the closure of the test has that type. The hash of a type covers
+everything written in it, so the key moves with each of its methods. The audit and
+`cache-validate` asked whether the method itself was in the closure, which it mostly is not, and
+reported tests as skipped by mistake that a cache would have run (#164). They ask for the types
+around a member now. A function outside a type, which Kotlin and Scala have, is in none.
+
+`cache-audit` on two modules of async-test-lib at `4d90f66b8`, with the same graph before and after:
+
+```
+                              corpus-eval           async-test-agent
+                              before     after      before     after
+ Tests with a usable key      1183       1183       1284       1284
+ Both mechanisms agree        30645      443164     6352       91280
+ Cache would wrongly skip     412519     0          84928      0
+ Cache would run unselected   83794      598075     114493     998023
+ Unknown-extent run           55.6       505.9      17.9       161.1
+```
+
+The last row is what it costs: a cache behind a merge or a pull would run 43% and 13% of these two
+suites, where the wrong count said 5% and 1%. Rust, Go, Python, TypeScript and C are
+keyed by file, a caller there has the function itself, and their figures did not change. That the key moves is not
+concluded from the graph: `a_key_moves_with_the_method_of_a_type_that_the_test_names` edits each
+method and compares the keys.

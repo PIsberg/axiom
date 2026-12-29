@@ -236,11 +236,11 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 `com.example.GateTest::opens when it is deep`, and a ScalaTest or Kotest spec is one
 test, its class.
 
-Measured on this repository on 2026-12-28 with
-`.github/scripts/blast_radius_stats.py`, 1975 non-test symbols against 670 tests at
-depth 1: 522 symbols reach at least one test, and those select a mean of 6.1 and
+Measured on this repository on 2026-12-29 with
+`.github/scripts/blast_radius_stats.py`, 2085 non-test symbols against 684 tests at
+depth 1: 530 symbols reach at least one test, and those select a mean of 6.1 and
 a median of 3, pruning a mean of 99.1% and a median of 99.6%. Mean pairwise
-Jaccard overlap between two symbols' answers is below 0.01. The 1,453 symbols that reach
+Jaccard overlap between two symbols' answers is below 0.01. The 1,555 symbols that reach
 no test are the honest answer for what nothing exercises directly, not a claim that
 changing one is safe.
 
@@ -702,7 +702,8 @@ stands for the whole file. From there it goes as far as the graph does, with no 
 What was removed or renamed is followed in the code from before. An `import` counts
 for the names it brings in, and in Rust and Go a name that means something else since
 the change is a change in each place that uses it. A test that reads files of the
-project by a path it puts together is always run.
+project by a path it puts together is always run, as one that starts at `user.dir`,
+`__file__` or `Path.of("")`.
 
 Some code runs and is called by nobody, so it counts for the tests that make it run:
 
@@ -715,7 +716,9 @@ Some code runs and is called by nobody, so it counts for the tests that make it 
 * what has an annotation in Java, Kotlin or Scala, for every test that starts a container:
   Spring, Quarkus, Micronaut, Arquillian or Weld. A class that has tests in it only counts
   when its annotation makes a bean of it, such as `@TestConfiguration`;
-* what `META-INF/services` or a `module-info.java` provides, for whoever uses the service.
+* what `META-INF/services` or a `module-info.java` provides, for whoever uses the service. A
+  service file in `src/test/resources` counts for the tests of that module, and for those of
+  the modules whose Maven or Gradle build takes its test resources in.
 
 **When it cannot tell, it says so.** `run_everything` is true, `run_everything_because`
 has the reasons, and `commands` runs the whole suite. The reasons are a manifest, a lock
@@ -736,10 +739,19 @@ they are worth running first.
   file in them come first. Another one may use what was installed of your code and not
   what you changed, so install it before you run those. Where a command would name more
   than 50 tests and at least half of a build, it runs all of it.
+
+  Java, Kotlin and Scala tests are named by their outermost class, whatever its file is
+  called. In Gradle each project is told its own, `./gradlew :core:test --tests GateTest`,
+  since a project that is given a name it does not have ends the build. A source set beside
+  `src/test` is run by the task of its name where a build file mentions that name. In Maven
+  a class called `IT*`, `*IT` or `*ITCase` is for Failsafe, and gets a `mvn verify` of its
+  own with `-Dit.test=`, where a `pom.xml` says that Failsafe runs in that module.
 * `tests_without_a_command`: tests that no known runner has, which is all of C and C++,
   Java that neither Maven nor Gradle builds, and those whose name, or that of their file,
   has anything in it but letters, digits, spaces and `_-./:=@+,[]()`, since that may not be
-  safe in every shell.
+  safe in every shell. An integration test of Maven without Failsafe and a Gradle source
+  set that no build file mentions are listed here too, and `without_a_command_because` says
+  so. It is only there then.
 * `shown_in_part`: only there when a list was cut, with how many it really has. The lists
   end at 100, and `commands` at 40; `axiom affected --format commands` prints them all.
 * `changed_and_untested`: changed symbols that no test leads to. A green run says nothing

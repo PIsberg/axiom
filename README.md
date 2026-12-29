@@ -150,17 +150,17 @@ which 10,312 are tests.
 8 to 10 ms.
 
 The latencies above are from 2026-12-24. The blast-radius figures were taken again on
-2026-12-28, after the parsers had been rewritten, on newer commits of both trees: 3,398
-files and 11,427 tests in Tree A, 160 files and 670 tests in Tree B. They come from
+2026-12-29, after the parsers had been rewritten, on newer commits of both trees: 3,398
+files and 11,427 tests in Tree A, 163 files and 684 tests in Tree B. They come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
 which asks a running server about each non-test symbol in turn. Its output on
 this repository, at depth 1:
 
 ```text
-suite             670 tests
-non-test symbols  1975
-reach >= 1 test   522 of 1975 asked
-tests selected    mean 6.1, median 3, max 116
+suite             684 tests
+non-test symbols  2085
+reach >= 1 test   530 of 2085 asked
+tests selected    mean 6.1, median 3, max 117
 pruned            mean 99.1%, median 99.6%
 mean Jaccard      0.00
 ```
@@ -176,7 +176,7 @@ tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
 The two trees together show how the value scales: a median of 99.6% pruned on a
-670-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
+684-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -402,9 +402,9 @@ for the other.
 
 ## Running Tests
 
-The suite is 670 test functions across 99 integration test files. 43 of those
+The suite is 684 test functions across 99 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 665 of the 670: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+Windows runs 679 of the 684: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
 `execve` race that has no Windows equivalent, so its three compile to nothing there, and
 two tests about files behind a symbolic link are for Unix alone.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is

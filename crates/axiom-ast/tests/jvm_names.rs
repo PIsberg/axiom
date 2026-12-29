@@ -296,6 +296,211 @@ fn a_string_can_name_a_type() {
     }
 }
 
+/// What a compiler drops and what only a person reads loads nothing. `@AIKeepInSync(mirrors)` in
+/// async-test-lib named types to tests that do not run them (#168).
+#[test]
+fn a_string_that_an_annotation_has_for_people_names_no_type() {
+    let named = "import se.deversity.vibetags.annotations.AIKeepInSync;\nimport org.junit.jupiter.api.DisplayName;\n";
+    let star = "import se.deversity.vibetags.annotations.*;\n";
+    let kept = "@AIKeepInSync(mirrors = {\"x\", \"a.Gate\"}) @Test void it() {}";
+    let cases = [
+        ("not there at run time", named, kept, false),
+        (
+            "the same by its path",
+            "",
+            "@Test @se.deversity.vibetags.annotations.AIContext(focus = \"a.Gate\") void it() {}",
+            false,
+        ),
+        (
+            "for people",
+            named,
+            "@DisplayName(\"a.Gate opens\") @Test void it() {}",
+            false,
+        ),
+        (
+            "one of another package",
+            "import x.AIKeepInSync;\n",
+            kept,
+            true,
+        ),
+        ("one that can be of any", star, kept, true),
+        (
+            "one that JUnit reads",
+            named,
+            "@DisplayName(\"it\") @MethodSource(\"a.Gate#count\") @Test void it() {}",
+            true,
+        ),
+    ];
+    for (how, imports, body, is_named) in cases {
+        let found = meant(&GATES, imports, body, &["a.Gate"]);
+        assert_eq!(!found.is_empty(), is_named, "{how}");
+    }
+}
+
+/// Whether a test that calls `b.Site.own` leads to `a.Gate`, when that class is this.
+fn is_named_by(path: &str, site: &str) -> bool {
+    let (test, source) = test_file("SiteTest", "", "@Test void it() { b.Site.own(\"x\"); }");
+    let mut files = GATES.to_vec();
+    files.extend([(path, site), (&test, &source)]);
+    let index = indexed(&files);
+    let led = selected(&index, "b.Site::own", 1);
+    assert_eq!(led, ["c.SiteTest::it"], "{site}");
+    !selected(&index, "a.Gate", 8).is_empty()
+}
+
+/// Nothing is loaded by a string that a name is only compared with. `SiteCapture` of
+/// async-test-lib looks through a list of its own classes in each frame of a stack, and 1,447
+/// tests led to them by it (#168).
+#[test]
+fn a_string_that_is_only_compared_names_no_type() {
+    let is_named = |field: &str, body: &str| {
+        let site = format!(
+            "package b;\n\npublic class Site {{\n{field}\n    public static boolean own(String name) {{\n{body}\n    }}\n}}\n"
+        );
+        is_named_by("src/main/java/b/Site.java", &site)
+    };
+    let one = "    private static final String ONE = \"a.Gate\";";
+    let set = "    private static final Set<String> ALL = Set.of(\"a.Gate\", \"x\");";
+    let list = "    private static final String[] ALL = {\n        \"a.Gate\",\n        \"b.Yard.Fence\",\n    };";
+    let none = [
+        ("", "return name.equals(\"a.Gate\");"),
+        ("", "return \"a.Gate\".equals(name);"),
+        ("", "return name.startsWith(\"a/Gate\", 2);"),
+        (
+            one,
+            "return name.startsWith(ONE) && name.length() == Site.ONE.length();",
+        ),
+        (set, "return ALL.contains(name);"),
+        (
+            list,
+            "for (String own : ALL) { if (name.startsWith(own) && (name.length() == own.length() || name.charAt(own.length()) == '$')) return true; } return false;",
+        ),
+        (
+            list,
+            "for (final String own : ALL) if (own.equals(name)) return true; return false;",
+        ),
+    ];
+    for (field, body) in none {
+        assert!(!is_named(field, body), "{field} {body}");
+    }
+
+    let is_one = "return name.equals(ONE);";
+    let open = one.replace("private ", "");
+    let marked = one.replace("private", "@Value private");
+    let not_final = one.replace("final ", "");
+    let longer = one.replace(";", " + \".Key\";");
+    let some = [
+        ("", "return is(name, \"a.Gate\");"),
+        ("", "return name.equals(\"a.Gate\" + name);"),
+        ("", "return name.replace(\"a.Gate\", \"x\").isEmpty();"),
+        // What was compared with it is loaded, or can be.
+        (
+            "",
+            "if (name.equals(\"a.Gate\")) Class.forName(name); return true;",
+        ),
+        (
+            list,
+            "for (String own : ALL) if (own.equals(name)) mine.loadClass(name); return true;",
+        ),
+        (one, "if (name.equals(ONE)) hand(ONE); return true;"),
+        // Others can use it, or give it another value.
+        (&open, is_one),
+        (&marked, is_one),
+        (&not_final, is_one),
+        (&longer, is_one),
+        (list, "for (String own : ALL) { hand(own); } return true;"),
+        (
+            list,
+            "for (String own : ALL) if (own.equals(name)) hand(own); return true;",
+        ),
+        (
+            list,
+            "for (String own : ALL) { is(own.equals(name)); } return hand(ALL[0]);",
+        ),
+        (list, "return hand(ALL);"),
+        (set, "ALL.forEach(Site::hand); return true;"),
+    ];
+    for (field, body) in some {
+        assert!(is_named(field, body), "{field} {body}");
+    }
+    // Where a test compares with it, the type is likely what has just run.
+    let body = "@Test void it() { assertTrue(name.equals(\"a.Gate\")); }";
+    assert_eq!(meant(&GATES, "", body, &["a.Gate"]), ["a.Gate"]);
+}
+
+#[test]
+fn a_kotlin_string_that_is_only_compared_names_no_type() {
+    let is_named = |field: &str, body: &str| {
+        let site = format!(
+            "package b\n\nobject Site {{\n    val first = listOf(1)\n{field}\n    fun own(name: String): Boolean {{\n{body}\n    }}\n}}\n"
+        );
+        is_named_by("src/main/kotlin/b/Site.kt", &site)
+    };
+    let one = "    private const val ONE = \"a.Gate\"";
+    let list = "    private val ALL = listOf(\"a.Gate\", \"x\")";
+    let none = [
+        ("", "return name == \"a.Gate\""),
+        ("", "return \"a.Gate\" != name"),
+        (one, "return name == ONE || name.startsWith(ONE)"),
+        (list, "return ALL.contains(name)"),
+        (
+            list,
+            "for (own in ALL) { if (name.startsWith(own)) return true }\nreturn false",
+        ),
+    ];
+    for (field, body) in none {
+        assert!(!is_named(field, body), "{field} {body}");
+    }
+    let marked = one.replace("private", "@Value(\"x\")\n    private");
+    let longer = format!("{list}\n        .map {{ hand(it) }}");
+    let some = [
+        ("", "return hand(\"a.Gate\")"),
+        ("", "val name = \"a.Gate\"\nreturn hand(name)"),
+        ("", "return name == \"a.Gate\" + name"),
+        (one, "return name == ONE && hand(\"$ONE\")"),
+        (one, "return name == ONE && hand(\"x ${ONE}\")"),
+        (
+            list,
+            "for (own in ALL) { if (name == own) hand(\"$own\") }\nreturn false",
+        ),
+        (list, "return hand(ALL)"),
+        (&marked, "return name == ONE"),
+        (&longer, "return ALL.contains(name)"),
+    ];
+    for (field, body) in some {
+        assert!(is_named(field, body), "{field} {body}");
+    }
+}
+
+/// Many constants, and many loops over one, take no longer than the file is.
+#[test]
+fn many_loops_over_a_list_of_strings_do_not_multiply() {
+    let loops = "for (String own : ALL) { is(own.equals(name)); ".repeat(20_000);
+    let deep = format!("{loops}{}", "}".repeat(20_000));
+    let fields: String = (0..20_000)
+        .map(|i| format!("private static final String F{i} = \"a.Gate\";\nboolean m{i}() {{ return name.equals(F{i}); }}\n"))
+        .collect();
+    let site = format!(
+        "package b;\n\nclass Site {{\nprivate static final String[] ALL = {{ \"a.Gate\" }};\n{fields}void it() {{ {deep} }}\n}}\n"
+    );
+    let started = std::time::Instant::now();
+    indexed(&[("src/main/java/b/Site.java", &site)]);
+    let took = started.elapsed();
+    assert!(took.as_secs() < 60, "{took:?}");
+
+    // As many classes that each have a constant of the same name.
+    let classes: String = (0..200_000)
+        .map(|i| format!("class C{i} {{ private static final String F = \"a.Gate\"; }}\n"))
+        .collect();
+    let started = std::time::Instant::now();
+    indexed(&[(
+        "src/main/java/b/Sites.java",
+        &format!("package b;\n\n{classes}"),
+    )]);
+    let took = started.elapsed();
+    assert!(took.as_secs() < 60, "{took:?}");
+}
+
 /// Nothing is called on a type that only a string names, so what its methods give is not what
 /// the calls beside it give.
 #[test]
@@ -872,4 +1077,201 @@ fn many_names_that_mean_many_types_do_not_multiply() {
         assert!(room < 40_000_000, "{room} bytes");
         assert!(!index.get_supertypes("p.C2999").is_empty());
     }
+}
+
+/// `@ExtendWith` on an annotation is for the tests that carry it. A listener that only asks for
+/// the annotation runs none of that, and one such made each class of a project lead to every
+/// test (#169).
+#[test]
+fn what_an_annotation_brings_is_for_who_carries_it() {
+    let main = [
+        (
+            "src/main/java/a/Ext.java",
+            "package a;\n\npublic class Ext implements Extension {\n    void start() { new Runner(); }\n}\n",
+        ),
+        (
+            "src/main/java/a/Runner.java",
+            "package a;\n\npublic class Runner {}\n",
+        ),
+        (
+            "src/main/java/a/Limits.java",
+            "package a;\n\npublic class Limits {\n    public static final int MOST = 3;\n}\n",
+        ),
+    ];
+    let java = "package a.api;\n\nimport a.Ext;\nimport a.Limits;\nimport org.junit.jupiter.api.extension.ExtendWith;\n\n@Retention(RetentionPolicy.RUNTIME)\n@ExtendWith(Ext.class)\npublic @interface Checked {\n    int times() default Limits.MOST;\n    enum Mode { ALL }\n}\n";
+    let kotlin = "package a.api\n\nimport a.Ext\nimport a.Limits\nimport org.junit.jupiter.api.extension.ExtendWith\n\n@Retention(AnnotationRetention.RUNTIME)\n@ExtendWith(Ext::class)\npublic annotation class Checked(val times: Int = Limits.MOST) {\n    enum class Mode { ALL }\n}\n";
+    let deep = "package b;\n\n@a.api.Checked(times = 2)\npublic @interface Deep {}\n";
+
+    // What carries it, however that is written.
+    let in_java = [
+        ("carried", "@Test @Checked void it() {}"),
+        ("with a path", "@Test @a.api.Checked void it() {}"),
+        ("by another one", "@Test @b.Deep void it() {}"),
+        ("around", "@Nested @Checked class In { @Test void it() {} }"),
+        (
+            "on a field",
+            "@Checked Object o = new Object();\n@Test void it() {}",
+        ),
+        (
+            "on a type",
+            "@Test void it() { List<@Checked String> all; }",
+        ),
+        (
+            "on a class it uses",
+            "@Test void it() { new Used(); }\n@Checked static class Used {}",
+        ),
+        (
+            "its own",
+            "@ExtendWith(a.Ext.class) @interface Own {}\n@Test @Own void it() {}",
+        ),
+        (
+            "read from it",
+            "@Test void it() { start(Checked.class.getAnnotation(ExtendWith.class)); }",
+        ),
+        (
+            "looked for on it",
+            "@Test void it() { start(findAnnotation(Checked.class, ExtendWith.class)); }",
+        ),
+        ("handed on", "@Test void it() { start(Checked.class); }"),
+        (
+            "kept",
+            "@Test void it() { Class<?> c = Checked.class; start(c); }",
+        ),
+        (
+            "read from what has it",
+            "@Test void it() { start(m.getAnnotation(Checked.class).annotationType()); }",
+        ),
+        (
+            "by a string",
+            "@Test void it() { load(\"a.api.Checked\"); }",
+        ),
+    ];
+    let not_in_java = [
+        (
+            "asked for",
+            "@Test void it() { isAnnotated(m, Checked.class); }",
+        ),
+        (
+            "asked for with a path",
+            "@Test void it() { findAnnotatedMethods(of(m, 1), a.api.Checked.class, TOP_DOWN); }",
+        ),
+        (
+            "read",
+            "@Test void it() { Checked one = m.getAnnotation(Checked.class); one.times(); }",
+        ),
+        ("a part of it", "@Test void it() { use(Checked.Mode.ALL); }"),
+        (
+            "its own",
+            "@ExtendWith(a.Ext.class) @interface Own {}\n@Test void it() { isAnnotated(m, Own.class); }",
+        ),
+        (
+            "another one asked for",
+            "@Test void it() { isAnnotated(m, b.Deep.class); }",
+        ),
+    ];
+    let in_kotlin = [
+        ("carried", "@Test @Checked fun it() {}"),
+        ("with a path", "@Test @a.api.Checked fun it() {}"),
+        ("in a list", "@[Test Checked] fun it() {}"),
+        (
+            "for a field",
+            "@field:Checked val o = Any()\n@Test fun it() {}",
+        ),
+        (
+            "read from it",
+            "@Test fun it() { start(Checked::class.java.getAnnotation(ExtendWith::class.java)) }",
+        ),
+    ];
+    let not_in_kotlin = [
+        (
+            "asked for",
+            "@Test fun it() { isAnnotated(m, Checked::class.java) }",
+        ),
+        (
+            "asked for as it is",
+            "@Test fun it() { isAnnotated(m, Checked::class) }",
+        ),
+    ];
+    let checks = |checked: (&str, &str), test: (&str, &str), how: &str, has_it: bool| {
+        let mut files = main.to_vec();
+        files.extend([checked, ("src/main/java/b/Deep.java", deep), test]);
+        let index = indexed(&files);
+        let is_selected = |of: &str, depth: usize| !selected(&index, of, depth).is_empty();
+        let how = format!("{how} in {}", test.0);
+        assert_eq!(is_selected("a.Ext", 1), has_it, "{how}");
+        for of in ["a.Ext", "a.Runner", "a.Ext::start"] {
+            assert_eq!(!index.tests_reaching([of]).is_empty(), has_it, "{of} {how}");
+        }
+        // What is in the annotation itself is for whoever has to do with it.
+        if !how.starts_with("its own") {
+            let count = index.tests_reaching(["a.Limits"]).len();
+            assert_eq!(count, 1, "{how}");
+        }
+    };
+    let checked_java = ("src/main/java/a/api/Checked.java", java);
+    let checked_kotlin = ("src/main/kotlin/a/api/Checked.kt", kotlin);
+    for checked in [checked_java, checked_kotlin] {
+        let all = in_java.map(|it| (it, true)).into_iter();
+        for ((how, body), has_it) in all.chain(not_in_java.map(|it| (it, false))) {
+            let test = format!(
+                "package c;\n\nimport a.api.Checked;\nimport org.junit.jupiter.api.extension.ExtendWith;\n\nclass ItTest {{\n{body}\n}}\n"
+            );
+            checks(checked, ("src/test/java/c/ItTest.java", &test), how, has_it);
+        }
+        let all = in_kotlin.map(|it| (it, true)).into_iter();
+        for ((how, body), has_it) in all.chain(not_in_kotlin.map(|it| (it, false))) {
+            let test = format!(
+                "package c\n\nimport a.api.Checked\nimport org.junit.jupiter.api.extension.ExtendWith\n\nclass ItTest {{\n{body}\n}}\n"
+            );
+            checks(checked, ("src/test/kotlin/c/ItTest.kt", &test), how, has_it);
+        }
+    }
+}
+
+/// One annotation can bring many classes, and many methods can carry many annotations. What is
+/// too much to give to each is still on the way there.
+#[test]
+fn many_annotations_that_bring_much_do_not_multiply() {
+    let brings = |name: &str, parts: std::ops::Range<usize>| {
+        let parts: Vec<String> = parts.map(|i| format!("P{i}.class")).collect();
+        format!(
+            "@Import({{{}}})\n@interface {name} {{}}\n",
+            parts.join(", ")
+        )
+    };
+    let parts: String = (0..9_000).map(|i| format!("class P{i} {{}}\n")).collect();
+    let small: String = (0..100)
+        .map(|i| brings(&format!("S{i:03}"), i * 90..(i + 1) * 90))
+        .collect();
+    let carried: String = (0..100).map(|i| format!("@S{i:03} ")).collect();
+    let methods: String = (0..1_000)
+        .map(|i| format!("    @Test {carried}void t{i}() {{}}\n"))
+        .collect();
+    let index = indexed(&[
+        ("a/P.java", &format!("package a;\n{parts}")),
+        ("a/Small.java", &format!("package a;\n{small}")),
+        (
+            "a/Large.java",
+            &format!("package a;\n{}", brings("Large", 0..150)),
+        ),
+        (
+            "a/ManyTest.java",
+            &format!("package a;\nclass ManyTest {{\n{methods}}}\n"),
+        ),
+        (
+            "a/LargeTest.java",
+            "package a;\nclass LargeTest {\n    @Test @Large void it() {}\n}\n",
+        ),
+    ]);
+    let nodes = index.list_symbols();
+    // All of it would be 9 million.
+    let names: usize = nodes.iter().map(|node| node.dependencies.len()).sum();
+    assert!(names < 3_500_000, "{names}");
+    let large = nodes
+        .iter()
+        .find(|node| node.symbol_path == "a.LargeTest::it");
+    assert!(large.unwrap().dependencies.len() < 100);
+    assert_eq!(index.tests_reaching(["a.P149"]).len(), 1_001);
+    assert_eq!(index.tests_reaching(["a.P0"]).len(), 1_001);
+    assert_eq!(index.tests_reaching(["a.P8999"]).len(), 1_000);
 }

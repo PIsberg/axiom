@@ -54,6 +54,10 @@ passes alone without it. And a change made a test run without end, which the too
 A symbol takes 5 to 7 minutes on an idle machine and up to 30 on a busy one, so do it in a clone and not in the tree
 somebody works in.
 
+Whether a key moves is asked of `AstIndex::key_moves`, here and in the audit. In Java, Kotlin and Scala the closure of
+a test has the type, whose hash covers its methods, and looking for the method itself blamed the graph for every call
+(#164).
+
 ## Behind the selector, the cache's saving and its unsafety are one number
 
 A test runs when the blast radius picks it and its key moved, so the work a cache removes is

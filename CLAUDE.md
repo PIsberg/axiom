@@ -16,7 +16,7 @@ answer rather than about coverage.
 
 ```bash
 cargo build --release --bin axiom     # Windows needs the MSVC env loaded first, see below
-cargo test --release --all-targets    # 670 tests over 105 binaries; 665 run on Windows, see README
+cargo test --release --all-targets    # 684 tests over 105 binaries; 679 run on Windows, see README
 cargo test --test e2e_test            # one test file
 cargo test test_e2e_same_package      # one test by name substring
 ```
@@ -83,12 +83,12 @@ axiom-core  ──► cli            the MCP server: tool schemas and dispatch
 axiom-cli                      clap subcommands, all of which drive AxiomMcpServer
 ```
 
-Source is 36,815 lines over 51 files as of 2026-12-28. The largest are `axiom-ast/src/lib.rs` (3,760),
+Source is 38,876 lines over 54 files as of 2026-12-29. The largest are `axiom-ast/src/lib.rs` (3,791),
 `axiom-core/src/mcp.rs` (2,441), `axiom-ast/src/rust.rs` (2,283), `axiom-vmm/src/native.rs` (2,073) and
-`axiom-cli/src/main.rs` (1,917). Every other file has one subject. In axiom-ast there is one for each family of
+`axiom-cli/src/main.rs` (1,914). Every other file has one subject. In axiom-ast there is one for each family of
 languages (`rust.rs`, `go.rs`, `script.rs`, `python.rs`, `jvm.rs`, `c_family.rs`), `affected.rs` and `change.rs` for
-what a diff reaches, and `loads.rs` for what runs without a call. In axiom-core `affected.rs`, `commands.rs` and
-`recording.rs` make the answer of `axiom affected`.
+what a diff reaches, and `loads.rs` for what runs without a call. In axiom-core `affected.rs`, `commands.rs` with
+`commands/jvm.rs` for Maven and Gradle, `services.rs` and `recording.rs` make the answer of `axiom affected`.
 
 The CLI is not a separate code path. Every subcommand constructs an `AxiomMcpServer` and calls the
 same crates the MCP tools use, so a bug reproduced through `axiom blast-radius` is the same bug an

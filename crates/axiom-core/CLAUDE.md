@@ -106,7 +106,15 @@ comes up, the default is a reason, never silence.
 - **"No test" is an answer only where that is certain.** A changed symbol from which nothing leads to a test is a
   reason to run everything, unless `untested` says that nothing out of sight can run it, or the recording was asked
   about it. A view of Django and a program that a test starts used to come back with no tests and no reason.
-  `provided` reads `META-INF/services` for the index, since a scan reads only source.
+  `Services` reads `META-INF/services` for the index, since a scan reads only source.
+- **A service file in test resources counts for the tests that can have it** (`services.rs`, #173), and it ran for every
+  test of the tree. Those are the tests of its module and of each module whose build takes its test resources in, which
+  the directory does not show: 52 `pom.xml` of async-test-lib name the one of another module. A mention is *firm* where
+  it can only mean the tests: a path that leads out of a module, a `test-jar` or a classifier, the output of a source set.
+  A plain dependency is *loose*. It brings the jar, and no test resource is in that, so it counts only behind a module that
+  puts them into its own. 502 manifests there have the main module as a dependency, and with that as a reason the rule
+  gained nothing. What cannot be told counts: a property nobody gives a value, a manifest that cannot be read, a build
+  that is included from outside the tree, a build tool that is not Maven or Gradle.
 - **What is gone is followed where it was.** `AstIndex::as_it_was` scans the tree with the old texts of the
   changed files in place of the new ones. It was a checkout in a temporary directory, which took 43 of
   the 52 s that a commit of 34 files needed on a tree of 3,300; now that commit takes 21 s.
@@ -121,6 +129,14 @@ comes up, the default is a reason, never silence.
   modules of the root. Maven that is started there with `-Dtest=` and a class of one of the others finds no
   test and exits 0, which is a green run of nothing. `Manifests::build_of` goes up only as far as a manifest
   names the one below it, the same for a Cargo workspace and what it leaves out.
+- **A command that finds no test can be green.** `commands/jvm.rs` holds what was tried on real builds with Surefire and
+  Failsafe 3.6.1 and Gradle 9.9.1 (2026-12-28). A test was named by its file, and Maven ran nothing for `Cases.java` with a
+  `class ApartTest` in it and was content; Kotlin and Scala have files like that all the time. `outer_class` is what a runner
+  knows a test by, and it finds the nested ones from there. `./gradlew test --tests CoreTest` goes through all projects and
+  ended in the first one without a `CoreTest`, so each project is told its own. Surefire runs a `GateIT` when it is told to,
+  before there is a jar, so that goes to Failsafe (#161). It does only where a `pom.xml` binds it: `runs_later` follows
+  `<parent>`, and does not go by `pluginManagement`, a profile, a comment or `skipITs`. Where nothing says that it runs
+  the test is listed as one without a command, because `mvn verify` would be green without it.
 - **Half of a build is all of it.** Past 50 tests and half of what a build has the command is the plain one.
   Eight Maven commands of 6,000 characters each ran 98.5% of a suite.
 - **A class can be in several files.** `by_file` has them all. The graph keeps one file for a key, and
@@ -129,8 +145,8 @@ comes up, the default is a reason, never silence.
 
 ### A recording may leave a test out for a changed body and for nothing else
 
-`recording.rs` reads what `axiom record` kept. On async-test-lib the median symbol of the main module leads to every
-test by the graph alone (2026-12-28), as a listener that a service file starts for each of them does. Each rule here is one way in which a test was, or would
+`recording.rs` reads what `axiom record` kept. On async-test-lib the median symbol of the main module leads to 79% of
+the tests by the graph alone (2026-12-28), and it was all of them. Each rule here is one way in which a test was, or would
 have been, left out that should run:
 
 - **Two answers are intersected, and each is about its own past.** The graph speaks of the diff that was asked

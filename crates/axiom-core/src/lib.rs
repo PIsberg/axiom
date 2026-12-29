@@ -5,6 +5,7 @@ mod git;
 pub mod mcp;
 mod recording;
 pub mod resolve;
+mod services;
 mod source_write;
 
 pub use affected::{Affected, Recorded, differences};

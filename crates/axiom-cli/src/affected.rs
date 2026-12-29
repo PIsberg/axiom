@@ -88,6 +88,10 @@ fn explain(found: &Affected) {
             "To run as well, by a command that is not known here:",
             found.by_hand.iter(),
         );
+        found
+            .why_by_hand
+            .iter()
+            .for_each(|why| println!("  ({why})"));
     }
 }
 

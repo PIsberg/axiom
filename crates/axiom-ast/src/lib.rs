@@ -31,6 +31,7 @@ mod extents;
 mod go;
 mod jvm;
 mod jvm_names;
+mod jvm_strings;
 mod jvm_uses;
 mod loads;
 mod locals;
@@ -486,7 +487,7 @@ pub struct AstIndex {
     /// What runs without a call, once somebody asked. Until the next scan.
     loads: RwLock<Option<Arc<loads::Loads>>>,
     /// Services with the types that provide them, which no source says.
-    services: RwLock<Vec<(String, String)>>,
+    services: RwLock<Vec<loads::Service>>,
 }
 
 impl Default for AstIndex {
@@ -3255,6 +3256,35 @@ impl AstIndex {
             .collect()
     }
 
+    /// Whether a key made from this closure moves when that symbol changes.
+    ///
+    /// Not only when it is in the closure itself. In Java, Kotlin and Scala a test
+    /// mentions a type, and the hash of a type covers all that is written in it.
+    pub fn key_moves(&self, closure: &ForwardClosure, symbol: &str) -> bool {
+        self.covering(symbol).any(|key| {
+            let same = closure
+                .reachable
+                .binary_search_by(|one| one.as_str().cmp(key));
+            same.is_ok()
+        })
+    }
+
+    /// The keys whose hash moves when this symbol changes: its own, and in Java, Kotlin
+    /// and Scala those of the types around it. A `function` there is in no type, though
+    /// its key begins with the name of its file.
+    fn covering<'a>(&self, symbol: &'a str) -> impl Iterator<Item = &'a str> + use<'a> {
+        let owner = symbol.split_once("::").map_or(symbol, |(owner, _)| owner);
+        let nodes = self.nodes.read().unwrap();
+        let in_a_type = !Self::is_file_keyed(owner)
+            && nodes
+                .get(symbol)
+                .is_some_and(|node| node.kind != "function");
+        let around = std::iter::successors(in_a_type.then_some(owner), |of| {
+            Some(of.rsplit_once('.')?.0)
+        });
+        std::iter::once(symbol).chain(around)
+    }
+
     fn closure_of<'a>(
         start: String,
         max_depth: usize,
@@ -3527,9 +3557,10 @@ impl AstIndex {
             audit.symbols_audited += 1;
 
             let selected: HashSet<&String> = radius.impacted_tests.iter().collect();
+            let covering: Vec<&str> = self.covering(symbol).collect();
 
             for (test, reachable) in &closures {
-                let key_moves = reachable.contains(symbol);
+                let key_moves = covering.iter().any(|key| reachable.contains(*key));
                 if key_moves {
                     audit.tests_whose_key_moves += 1;
                 }
