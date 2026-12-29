@@ -198,6 +198,8 @@ fn the_home_directory_is_not_read_though_it_is_a_repository() {
     #[cfg(windows)]
     let same = PathBuf::from(home.0.to_string_lossy().to_uppercase());
     refused(&same, &home.0.join("src"));
+    // Where it is cannot be found out, so this can be it.
+    refused(&home.0.join("nowhere"), &home.0.join("src"));
 }
 
 /// Reading the tree for a question can be turned off, and that goes for the first one too.

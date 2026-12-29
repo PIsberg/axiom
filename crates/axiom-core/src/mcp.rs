@@ -917,9 +917,9 @@ fn find_index_file() -> Option<std::path::PathBuf> {
 fn repository_around(dir: &std::path::Path) -> Option<PathBuf> {
     let top = dir.ancestors().find(|dir| dir.join(".git").exists())?;
     // Either can be named through a link, or in capitals on Windows.
-    let real = |path: &std::path::Path| path.canonicalize().unwrap_or(path.to_path_buf());
-    let home = real(&std::env::home_dir()?);
-    (!home.starts_with(real(top))).then(|| top.to_path_buf())
+    let home = std::env::home_dir()?.canonicalize().ok()?;
+    let is_apart = !home.starts_with(top.canonicalize().ok()?);
+    is_apart.then(|| top.to_path_buf())
 }
 
 impl AxiomMcpServer {
