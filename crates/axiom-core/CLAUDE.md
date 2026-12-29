@@ -142,6 +142,9 @@ comes up, the default is a reason, never silence.
   modules of the root. Maven that is started there with `-Dtest=` and a class of one of the others finds no
   test and exits 0, which is a green run of nothing. `Manifests::build_of` goes up only as far as a manifest
   names the one below it, the same for a Cargo workspace and what it leaves out.
+- **One `package.json` can have two runners.** vitest that is given a file of Playwright fails in it, and the other way
+  round nothing is found. `script` goes by what a test file imports (`RUNNERS`), then by the `testDir` of Playwright, and
+  only then by the first runner that the manifest names.
 - **A command that finds no test can be green.** `commands/jvm.rs` holds what was tried on real builds with Surefire and
   Failsafe 3.6.1 and Gradle 9.9.1 (2026-12-28). A test was named by its file, and Maven ran nothing for `Cases.java` with a
   `class ApartTest` in it and was content; Kotlin and Scala have files like that all the time. `outer_class` is what a runner

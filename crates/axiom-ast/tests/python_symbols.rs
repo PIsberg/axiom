@@ -332,7 +332,7 @@ fn a_property_is_reached_by_its_name() {
         GATE,
         (
             "tests/test_gate.py",
-            "import pkg\n\ndef test_level(house):\n    assert house.gate().level\n    house.other = 1\n\ndef test_other(house):\n    assert house.depth and pkg.a.b.other\n",
+            "import gate\n\ndef test_level(house):\n    assert house.gate().level\n    house.other = 1\n\ndef test_other(house):\n    assert house.depth and gate.other\n",
         ),
     ]);
     assert_eq!(

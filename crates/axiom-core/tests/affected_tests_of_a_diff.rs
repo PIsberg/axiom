@@ -455,6 +455,21 @@ fn a_test_that_reads_the_tree_is_always_run() {
     assert_eq!(door.tests().len(), 8);
 }
 
+/// What PowerShell writes to a file is UTF-16. One fixture like that was a file that could not
+/// be read, and that was a reason to run all 2,108 tests of a project for any change in it.
+#[test]
+fn a_fixture_in_another_encoding_is_no_reason_to_run_everything() {
+    let gate = python();
+    let units = "\u{feff}{ \"level\": 1 }\n".encode_utf16();
+    let bytes: Vec<u8> = units.flat_map(u16::to_le_bytes).collect();
+    let fixture = gate.0.join("tests/level.json");
+    std::fs::create_dir_all(gate.0.join("tests")).expect("create the directory");
+    std::fs::write(&fixture, bytes).expect("write the fixture");
+    gate.commit();
+    gate.edit("lock.py", "return 1", "return 2");
+    assert_eq!(gate.tests(), [OPEN]);
+}
+
 /// In Rust an import can change what a call means in a file that nobody touched.
 #[test]
 fn a_name_that_means_something_else_now_is_a_change() {
@@ -583,6 +598,97 @@ fn each_runner_is_told_in_its_own_way() {
         (commands.len(), by_hand),
         (0, vec!["gate_test.cc::Gate.Opens".to_string()])
     );
+}
+
+/// A project with two runners has files for each, and one that is given a file of the other
+/// fails or finds nothing in it.
+#[test]
+fn a_test_in_a_script_is_run_by_the_runner_it_is_written_for() {
+    let runners = |names: &[&str]| {
+        let names = names.iter().map(|name| format!("\"{name}\": \"1\""));
+        let names: Vec<String> = names.collect();
+        format!("{{ \"devDependencies\": {{ {} }} }}", names.join(", "))
+    };
+    let test = |from: &str| {
+        format!(
+            "{from}import {{ open }} from '../src/gate';\ntest('opens', () => {{ open(); }});\n"
+        )
+    };
+    let commands = |manifest: String, files: &[(&str, String)]| {
+        let mut all = vec![
+            ("package.json", manifest),
+            (
+                "src/gate.ts",
+                "export function open() { return 1; }\n".to_string(),
+            ),
+        ];
+        all.extend(files.iter().cloned());
+        let all: Vec<(&str, &str)> = all.iter().map(|(name, text)| (*name, &text[..])).collect();
+        let repository = Repository::of(&all);
+        repository.edit("src/gate.ts", "return 1", "return 2");
+        let found = repository.affected();
+        assert_eq!(found.reasons, [""; 0]);
+        found.commands
+    };
+    let of_browser = "import { test } from '@playwright/test';\n";
+    let both = runners(&["@playwright/test", "vitest"]);
+    let found = commands(
+        both.clone(),
+        &[
+            ("e2e/gate.spec.ts", test(of_browser)),
+            (
+                "unit/gate.test.ts",
+                test("import { test } from \"vitest\";\n"),
+            ),
+            ("unit/plain.test.ts", test("")),
+        ],
+    );
+    let expected = [
+        "npx vitest run unit/gate.test.ts unit/plain.test.ts",
+        "npx playwright test e2e/gate.spec.ts",
+    ];
+    assert_eq!(found, expected);
+
+    // One that has its `test` from a file of fixtures is where the configuration says.
+    let of_fixtures = test("import { test } from './fixtures';\n");
+    let fixtures = "export { test } from '@playwright/test';\n".to_string();
+    let config = "export default defineConfig({\n  testDir: './e2e',\n});\n".to_string();
+    let found = commands(
+        both,
+        &[
+            ("playwright.config.ts", config),
+            ("e2e/fixtures.ts", fixtures),
+            ("e2e/gate.spec.ts", of_fixtures),
+            ("e2e-unit/plain.test.ts", test("")),
+        ],
+    );
+    let expected = [
+        "npx vitest run e2e-unit/plain.test.ts",
+        "npx playwright test e2e/gate.spec.ts",
+    ];
+    assert_eq!(found, expected);
+
+    // In a workspace the package itself may not name what runs its tests.
+    let found = commands(
+        runners(&["react"]),
+        &[
+            ("unit/a.test.ts", test("import { test } from 'vitest';\n")),
+            (
+                "unit/b.test.ts",
+                test("import { test } from 'node:test';\n"),
+            ),
+            (
+                "unit/c.test.ts",
+                test("const { test } = require('@jest/globals');\n"),
+            ),
+        ],
+    );
+    let expected = [
+        "npx vitest run unit/a.test.ts",
+        "npx jest unit/c.test.ts",
+        "node --test unit/b.test.ts",
+    ];
+    assert_eq!(found, expected);
 }
 
 /// An agent runs the commands it gets, and a repository can call a file what it wants.

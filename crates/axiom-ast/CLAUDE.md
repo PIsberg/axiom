@@ -36,7 +36,10 @@ tree's `.gitignore` names: reading past it made a repository of 709 source files
 343 MB of generated JSON in the trigram index. It never reads the user's global excludes, because the
 index has to be the same on every machine. A root that is not a directory is an error, since zero
 files from a mistyped path reads as an empty project, and a file that cannot be read is named in the
-summary and keeps what was known about it. `build`, `dist`, `target` and `vendor` are left out by their names,
+summary and keeps what was known about it. `source_in` is how each of them reads one: UTF-8, or UTF-16 with
+its mark, which is what PowerShell writes. What has no parser is only searched, and there a byte that is no
+text is replaced. One JSON fixture in UTF-16 was a file that could not be read, and that was a reason to run
+all 2,108 tests of a project after every change. `build`, `dist`, `target` and `vendor` are left out by their names,
 and that hid `src/build/elf.rs` of the `object` crate and would hide a Java package `com.dist`. In `src` or
 `tests` one is source unless a manifest is beside it. `tests/scan_skips_vendor_dirs.rs` pins all of it.
 
@@ -205,6 +208,17 @@ A file is read statement by statement, with its indentation, and what depends on
   made every method called `get` select all 3,611 tests.
 - **A property is reached by its name**, as a method is, and what has two underscores on both sides by the name of
   its type.
+
+**A name in Python means what the file says it means** (`src/python/names.rs`). By the last name alone each `main()` of
+a project led to whoever loads the package that has a module called `main`, and `job.run()` to every `run`. Now
+`names::Tree` follows an import to its module, through `__init__.py`, stars and new names, and gives keys. Easy to lose:
+
+- **What nothing explains is all that are called so**: a parameter, a variable, a module that makes its own names
+  (`globals()`, `exec`). More than `FEW` of them are one edge, the plain name.
+- **`import a` gets the package `a/__init__.py` and not `a.py` beside it**, as Python does.
+- **A function can call another one of its name**, `def stop(): gate.stop()`, and in Python that is an edge. It is no
+  reason to think that the method is used, or `super().draw()` would hide that nobody else names `draw`.
+- **A method that is read and not called is handed on**, and counts when there is a method of that name.
 
 Judged against what ran: the calls that 3,611 tests of networkx make themselves were recorded with `sys.setprofile`.
 Of the 6,283 to something the test names, 4,935 were in the graph and 6,260 are. Of all functions that a test runs,
@@ -520,6 +534,7 @@ to 189,994 on guava and from 2,780,430 to 2,033,681 on JDK 21.
 
 ### Everything else is resolved by name
 
+What a name in Python means is looked up first, see above; this is for what that leaves open.
 Python, TypeScript, JavaScript and C/C++ had none of that: their parsers recorded each
 file's import lines verbatim as every node's dependencies, so `reverse_deps` was keyed by strings
 naming crates outside the tree and nothing ever resolved to an indexed symbol. `record_references`
@@ -585,6 +600,28 @@ everybody. Rules that are easy to lose:
   is no proof, and `axiom-core` makes it a reason to run everything.
 
 `tests/runs_on_load.rs` pins each, with what must not be selected beside it.
+
+**What is in a file for tests of Python counts for the tests that can load it** (`src/loads/apart.rs`). A helper called
+`_run` has the name of a method the program calls, so a change led into it and on to the tests that use it, file after
+file: in a project of 2,108 tests, every one of them for the median function. The walk puts such a file aside and goes on
+from there for the tests that can load it, and at the next such file for those of them that can load that one, too.
+Rules that are easy to lose:
+
+- **A test that loads something and does not say what can load anything** (`loads_unknown`), and so can whoever loads it.
+  `import_module("shop.gate")` says it, and `pytest.main([__file__])` runs its own file.
+- **`conftest.py` is loaded by all tests below it.** Tests in other languages are looked for without this limit.
+- **Only files for tests are such a limit.** A test can come to a module of the program without an import that leads there.
+- **A function that runs on load and only keeps what it is given leads nowhere.** `globals().update(table)` in an
+  `__init__.py` ran every function in the table for whoever loads the package. `Reader::runs` says what one runs, and
+  gives up when it calls a value, gives a table away or has a `lambda`.
+- **`__file__` after `sys.path`, in `pytest.main` or in front of the name of a file reads no tree** (`goes_on_from`), and
+  a changed file that is no source is looked for by its name. It made 2,108 of 2,108 tests always run, and now 113.
+
+Checked on 2026-12-29 against the functions that each test really ran, recorded with `sys.setprofile`. Of the project
+with 2,108 tests 300 functions and classes were drawn: a change selects a median of 993 tests where it was all of
+them, and 1 of 9,132 pairs is missing, a class that a program only defines. For 337 of networkx the mean went from 1,801 to
+1,347 of 4,258 tests, and for all 398 of glom from 153 to 131 of 182, with 0 of 23,393 and 0 of 3,714 missing. Over 60
+symbols of sympy and pandas together, 71,996 symbols, an answer takes 0.5 seconds where it took 1.0.
 
 **In JavaScript and TypeScript a test is left out when it does not load the changed file** (`src/loads/modules.rs`,
 #162). The graph goes by names, and `describe` is a call in every test of vitest and was a function in a script of

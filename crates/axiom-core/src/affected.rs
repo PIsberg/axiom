@@ -208,7 +208,10 @@ impl Affected {
             .filter_map(|file| file.was.as_deref())
             .collect();
         let mut blobs = blobs(&self.root, &ids)?.into_iter();
-        let text = |bytes: Option<Vec<u8>>| bytes.map(String::from_utf8).transpose();
+        let text = |bytes: Option<Vec<u8>>| match bytes {
+            Some(bytes) => axiom_ast::decoded(bytes).map(Some).ok_or(()),
+            None => Ok(None),
+        };
         let was = changed.iter().map(|file| {
             // A text that is none is in no graph, before or after.
             let bytes = file.was.as_ref().and_then(|_| blobs.next());

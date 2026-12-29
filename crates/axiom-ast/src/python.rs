@@ -5,10 +5,13 @@
 //! inherits, and on every `conftest.py` above. That is worked out in `settle`, when
 //! all of them are read.
 
+pub(crate) mod names;
+
 use crate::AstIndex;
 use crate::extents::{Extent, MOST_SHARED, Owner, share};
 use crate::tokens::{DEEPEST, Kind, Strings, Text, in_name};
 use axiom_proto::AstNode;
+use names::{Names, Use};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 
@@ -28,6 +31,7 @@ pub(crate) struct Module {
     all_ask: Vec<String>,
     /// What is a method and read as if it were a field.
     pub(crate) properties: HashSet<String>,
+    names: Names,
 }
 
 #[derive(Default)]
@@ -295,9 +299,21 @@ impl Reader<'_> {
                 }
             }
             "import" | "from" if self.text.is_word(at, &word) => self.import(at, end),
+            // Where modules are looked for says nothing about what any of them does.
+            "sys" if self.text.is(at + 1, '.') && self.text.is_word(at + 2, "path") => {
+                self.extents.push(Extent {
+                    first: self.text.line(at),
+                    last: self.text.last_line(end - 1),
+                    owner: Owner::Nobody,
+                });
+            }
             _ if self.blocks.is_empty() => self.module_level(at, end, &word),
-            _ => {}
+            _ => {
+                let targets = self.assigned(at, end);
+                self.module.names.locals.extend(targets);
+            }
         }
+        self.bind_locals(at, end);
     }
 
     fn name(&self, i: usize) -> Option<String> {
@@ -635,11 +651,20 @@ impl Reader<'_> {
     fn import(&mut self, at: usize, end: usize) {
         let is_from = self.text.is_word(at, "from");
         let mut i = at + 1;
+        let mut base = String::new();
         if is_from {
             while i < end && !self.text.is_word(i, "import") {
+                match self.text.word(i) {
+                    Some(word) => base.push_str(&word),
+                    None if self.text.is(i, '.') => base.push('.'),
+                    None => {}
+                }
                 i += 1;
             }
             i += 1;
+            if self.text.is(i, '*') {
+                self.module.names.imports_from(&base, "*", None);
+            }
         }
         let this = self.imports.len();
         self.imports.push(Import {
@@ -659,7 +684,15 @@ impl Reader<'_> {
             };
             let renamed = self.text.is_word(after, "as").then(|| self.name(after + 1));
             i = after;
-            let name = match renamed.flatten() {
+            let renamed = renamed.flatten();
+            match is_from {
+                true => {
+                    let renamed = renamed.as_deref();
+                    self.module.names.imports_from(&base, last, renamed);
+                }
+                false => self.module.names.imports(&names, renamed.as_deref()),
+            }
+            let name = match renamed {
                 Some(name) => {
                     i = after + 2;
                     name
@@ -693,22 +726,10 @@ impl Reader<'_> {
         let is_type = word == "type"
             && self.name(at + 1).is_some()
             && (self.text.is(at + 2, '=') || self.text.is(at + 2, '['));
-        let from = at + usize::from(is_type);
-        let mut targets = Vec::new();
-        if self.text.is(from + 1, ':') || is_type {
-            targets.extend(self.name(from));
-        } else {
-            let (mut i, mut start) = (from, from);
-            while i < end {
-                let is_assignment = self.text.is(i, '=') && !self.text.is(i + 1, '=');
-                let follows = |mark| i > 0 && self.text.is(i - 1, mark);
-                if is_assignment && !"=!<>+-*/%&|^@:~".chars().any(follows) {
-                    self.targets(start, i, &mut targets);
-                    start = i + 1;
-                }
-                i = self.next(i);
-            }
-        }
+        let mut targets = match is_type {
+            true => self.name(at + 1).into_iter().collect(),
+            false => self.assigned(at, end),
+        };
         targets.retain(|name| !name.starts_with("__"));
         // What is done to a variable, `app.add(page)`, is a part of what it is.
         if targets.is_empty() && self.variables.contains(word) {
@@ -717,6 +738,61 @@ impl Reader<'_> {
         for name in &targets {
             self.variable(at, end, name, true);
         }
+    }
+
+    /// The names that the statement from token `at` up to `end` gives a value, `a` and `b` in
+    /// `a = b = c` and `a` in `a: int`.
+    fn assigned(&self, at: usize, end: usize) -> Vec<String> {
+        let mut targets = Vec::new();
+        if self.text.is(at + 1, ':') {
+            targets.extend(self.name(at));
+            return targets;
+        }
+        let (mut i, mut start) = (at, at);
+        while i < end {
+            let is_assignment = self.text.is(i, '=') && !self.text.is(i + 1, '=');
+            let follows = |mark| i > 0 && self.text.is(i - 1, mark);
+            if is_assignment && !"=!<>+-*/%&|^@:~".chars().any(follows) {
+                self.targets(start, i, &mut targets);
+                start = i + 1;
+            }
+            i = self.next(i);
+        }
+        targets
+    }
+
+    /// Note the names that a statement binds without assigning to them: in a loop or a
+    /// comprehension, behind `as`, before `:=`, and as the parameters of a `lambda`.
+    fn bind_locals(&mut self, at: usize, end: usize) {
+        if self.text.is_word(at, "import") || self.text.is_word(at, "from") {
+            return;
+        }
+        let mut found = Vec::new();
+        for i in at..end {
+            let Some(word) = self.text.word(i) else {
+                let is_walrus = self.text.is(i, ':') && self.text.is(i + 1, '=');
+                found.extend(self.name(i.wrapping_sub(1)).filter(|_| is_walrus && i > at));
+                continue;
+            };
+            let until = |is_end: &dyn Fn(usize) -> bool| {
+                (i + 1..end.min(i + 200))
+                    .find(|to| is_end(*to))
+                    .unwrap_or(i + 1)
+            };
+            match word.as_str() {
+                "for" => {
+                    let to = until(&|to| self.text.is_word(to, "in"));
+                    self.targets(i + 1, to, &mut found);
+                }
+                "lambda" => {
+                    let to = until(&|to| self.text.is(to, ':'));
+                    found.extend((i + 1..to).filter_map(|i| self.name(i)));
+                }
+                "as" => found.extend(self.name(i + 1)),
+                _ => {}
+            }
+        }
+        self.module.names.locals.extend(found);
     }
 
     /// The names that are bound in `a, (b, *c)`, from token `from` up to `to`.
@@ -772,24 +848,23 @@ impl Reader<'_> {
         self.variables.insert(name.to_string());
     }
 
-    /// Every use of a bare name that means something this file declares or imports, by
-    /// what it means and with its line, and where in the text an import is mentioned. Calls and capitalised names are
-    /// found by `record_references`. This adds what is handed on without being called,
-    /// what goes by another name here, and what is read from a module.
-    fn uses(&mut self) -> (Placed<String>, Placed<usize>) {
+    /// Everything that the file mentions, with its line, and where in the text an import is.
+    /// What a name stands for is found out when all files are read.
+    fn uses(&mut self) -> (Placed<Use>, Placed<usize>) {
         for one in self.declared.iter().filter(|d| d.name.len() == 1) {
             let name = &one.name[0];
             self.means.insert(name.clone(), name.clone());
+            self.module.names.declares(name);
         }
         for bodies in self.parameters.values_mut() {
             bodies.sort_unstable();
         }
         let mut within = Within::of(&self.declared);
-        let code = &self.text.code;
+        let (code, raw) = (&self.text.code, &self.text.raw);
         let (mut uses, mut mentions) = (Vec::new(), Vec::new());
         let (mut at, mut line) = (0, 0);
-        // The word before a dot, when it is imported.
-        let mut of_import = false;
+        // What is before the next dot, when that is a name of this file with members of it.
+        let mut path: Option<Vec<String>> = None;
         let mut word = String::new();
         while at < code.len() {
             if !in_name(code[at]) {
@@ -801,45 +876,88 @@ impl Reader<'_> {
             while at < code.len() && in_name(code[at]) {
                 at += 1;
             }
+            // The name in a `def` or a `class` is not a use of it.
+            let is_declared = matches!(word.as_str(), "def" | "class");
             word.clear();
             word.extend(&code[start..at]);
+            if !AstIndex::is_valid_identifier(&word) {
+                path = None;
+                continue;
+            }
             let is_member = start > 0 && code[start - 1] == '.';
             let mut after = code[at..].iter().take_while(|c| **c != '\n');
             let next = after.find(|c| **c != ' ');
             // `limit=3` in a call or a header, and `limit = 3`, name another one.
             let is_bound =
                 (next == Some(&'=') && after.next() != Some(&'=')) || self.headers.contains(&start);
+            // A type is used in more ways than by a call.
+            let is_called = next == Some(&'(') || word.starts_with(char::is_uppercase);
+            let goes_on = next == Some(&'.');
             if is_member {
-                if of_import {
-                    uses.push((line, word.clone()));
-                } else if next != Some(&'(') && !is_bound {
-                    uses.push((line, format!("{READ}{word}")));
+                let name = word.clone();
+                if let Some(of) = path.take() {
+                    if goes_on && of.len() < DEEPEST_NAME {
+                        path = Some(of.iter().chain([&name]).cloned().collect());
+                    }
+                    uses.push((
+                        line,
+                        Use::Member {
+                            of,
+                            name,
+                            is_called,
+                        },
+                    ));
+                    continue;
+                }
+                // A method of a string is one of the language.
+                let is_of_text =
+                    start > 1 && code[start - 2] == ' ' && matches!(raw[start - 2], '"' | '\'');
+                if is_of_text {
+                    continue;
+                }
+                if is_called {
+                    uses.push((line, Use::Any(name)));
+                } else if !is_bound {
+                    uses.push((line, Use::Read(name)));
                     // `self.step` hands on a method, for something else to call.
                     let before = code[..start - 1].iter().rev();
                     let before: String = before.take_while(|c| in_name(**c)).take(5).collect();
                     if matches!(before.as_str(), "fles" | "slc") && within.last.contains(&*word) {
-                        uses.push((line, word.clone()));
+                        uses.push((line, Use::Any(word.clone())));
                     }
                 }
-                of_import &= next == Some(&'.');
                 continue;
             }
-            of_import = false;
-            if !is_bound && within.declares(&word, start, line) {
-                uses.push((line, word.clone()));
+            path = None;
+            if is_declared {
                 continue;
             }
-            let Some(real) = self.means.get(&word) else {
-                continue;
-            };
+            if !is_bound && let Some((name, is_of_class)) = within.declares(&word, start, line) {
+                uses.push((line, Use::Key(self.key(&name))));
+                // In the body of a class it can be the one outside, up to where it is declared.
+                if !is_of_class {
+                    continue;
+                }
+            }
             let ranges = self.parameters.get(&word).map_or(&[][..], Vec::as_slice);
             let before = ranges.partition_point(|(from, _)| *from <= start);
-            if is_bound || (before > 0 && start < ranges[before - 1].1) {
+            if is_bound {
                 continue;
             }
-            uses.push((line, real.clone()));
-            if let Some(imports) = self.bound.get(&word) {
-                of_import = next == Some(&'.');
+            if before > 0 && start < ranges[before - 1].1 {
+                if is_called {
+                    uses.push((line, Use::Local(word.clone())));
+                }
+                continue;
+            }
+            let name = word.clone();
+            uses.push((line, Use::Bare { name, is_called }));
+            path = goes_on.then(|| vec![word.clone()]);
+            if let Some(imports) = self
+                .bound
+                .get(&word)
+                .filter(|_| self.means.contains_key(&word))
+            {
                 let others = imports
                     .iter()
                     .filter(|one| self.imports[**one].line != line);
@@ -849,6 +967,9 @@ impl Reader<'_> {
         (uses, mentions)
     }
 }
+
+/// How many names can stand before a dot for it to be known what they are.
+const DEEPEST_NAME: usize = 8;
 
 /// The names that only mean something in a class or a function, where they are declared.
 struct Within<'a> {
@@ -873,11 +994,11 @@ impl<'a> Within<'a> {
         }
     }
 
-    /// Whether `word` names something that is declared in what this place is in. Places
-    /// have to be asked for in order.
-    fn declares(&mut self, word: &str, at: usize, line: usize) -> bool {
+    /// What `word` names when that is declared in what this place is in, and whether that is a
+    /// class. Places have to be asked for in order.
+    fn declares(&mut self, word: &str, at: usize, line: usize) -> Option<(Vec<String>, bool)> {
         if !self.last.contains(word) {
-            return false;
+            return None;
         }
         while let Some(next) = self.waiting.next_if(|one| one.from <= at) {
             while self.around.last().is_some_and(|one| one.to <= next.from) {
@@ -893,10 +1014,11 @@ impl<'a> Within<'a> {
         let around = self.around.iter().rev().filter(is_in).enumerate();
         // A function in a class does not see the names of that.
         let mut seen = around.filter(|(n, one)| *n == 0 || one.kind != "class");
-        seen.any(|(_, one)| {
+        seen.find_map(|(_, one)| {
             let mut name = one.name.clone();
             name.push(word.to_string());
-            self.names.contains(&name[..])
+            let is_there = self.names.contains(&name[..]);
+            is_there.then(|| (name, one.kind == "class"))
         })
     }
 }
@@ -1334,7 +1456,7 @@ impl AstIndex {
             *nodes_count += 1;
         }
         self.record_extents(file_path, reader.extents);
-        self.mention(file_path, uses);
+        reader.module.names.mentions(uses);
         let mut modules = self.modules.write().unwrap();
         modules.insert(file_path.to_string(), reader.module);
     }

@@ -5,7 +5,7 @@
 //! and goes on where `loads` knows that something runs without one.
 
 use crate::AstIndex;
-use crate::loads::{Below, Language, Loaders, Loads, Met, is_below};
+use crate::loads::{Below, Group, Language, Loaders, Loads, Met, Unit, is_below};
 use axiom_proto::AstNode;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -19,6 +19,53 @@ pub struct Untested<'a> {
     /// that a test starts can run what nothing in the code leads to.
     pub is_certain: bool,
 }
+
+/// How a walk goes from a symbol to those that use it.
+#[derive(Clone, Copy)]
+struct Way<'a> {
+    loads: &'a Loads,
+    /// Whether it goes on where something runs without being called.
+    runs: bool,
+    /// Who loads the files it starts from, where that is a limit.
+    loaders: Option<&'a Loaders>,
+    /// Whether one test is enough.
+    any: bool,
+}
+
+/// The tests that a walk looks for.
+#[derive(Clone, Copy)]
+enum Whose<'a> {
+    /// All. What it meets in a file for tests of Python is put aside, for a walk of its own.
+    Everybody,
+    /// Those that are not in Python.
+    Others,
+    /// Those in these files.
+    Of {
+        files: &'a Group,
+        /// How many tests they have.
+        tests: usize,
+        /// Whether it puts aside what only some of them can load.
+        splits: bool,
+    },
+}
+
+/// What was put aside, by the files with a test that can load it.
+type Aside = BTreeMap<Arc<Group>, BTreeSet<Arc<str>>>;
+
+/// What walks went through, each with the files it was for unless that was everybody.
+type Done = Vec<(Option<Arc<Group>>, HashSet<Arc<str>>)>;
+
+/// What a walk came to.
+struct Walked {
+    tests: BTreeSet<String>,
+    /// The names it went on from.
+    met: HashSet<Arc<str>>,
+    aside: Aside,
+}
+
+/// From how many groups of files on a walk goes through what only some of them can load. That
+/// can find a test too many and none too few.
+const MOST_GROUPS: usize = 200;
 
 impl AstIndex {
     /// Every test that something leads to from one of these symbols, however far away.
@@ -39,20 +86,24 @@ impl AstIndex {
             }
         }
         let loaders = loads.loaders_of(&files);
-        let mut tests = self.tests_from(known, Some((&loads, Some(&loaders))));
-        tests.extend(self.tests_from(other, Some((&loads, None))));
+        let way = Way {
+            loads: &loads,
+            runs: true,
+            loaders: None,
+            any: false,
+        };
+        let known_way = Way {
+            loaders: Some(&loaders),
+            ..way
+        };
+        let mut tests = self.tests_from(&known, known_way);
+        tests.extend(self.tests_from(&other, way));
         tests
     }
 
-    /// The same, and only by what the code names without `loads`. What is known about who
-    /// loads the symbols is a limit.
-    fn tests_from<'a>(
-        &self,
-        symbols: impl IntoIterator<Item = &'a str>,
-        loads: Option<(&Loads, Option<&Loaders>)>,
-    ) -> BTreeSet<String> {
+    fn tests_from(&self, symbols: &[&str], way: Way) -> BTreeSet<String> {
         let nodes = self.nodes.read().unwrap();
-        let mut tests = self.walk(&nodes, symbols, loads, false, &mut false);
+        let mut tests = self.walk_all(&nodes, symbols, way, &mut false);
         // A class that is a test stands for each test in it.
         let methods = nodes.iter().filter(|(key, node)| {
             let class = key.split_once("::").map(|(class, _)| class);
@@ -89,8 +140,13 @@ impl AstIndex {
                 || Self::C_FAMILY.contains(&Self::extension_of(&file));
             let untested = |(at, symbol): (usize, &'a str)| {
                 let mut is_program = false;
-                let limit = Some((&*loads, loaders.as_ref()));
-                let found = self.walk(&nodes, [symbol], limit, true, &mut is_program);
+                let way = Way {
+                    loads: &loads,
+                    runs: true,
+                    loaders: loaders.as_ref(),
+                    any: true,
+                };
+                let found = self.walk_all(&nodes, &[symbol], way, &mut is_program);
                 let is_certain = is_resolved && !is_program;
                 found
                     .is_empty()
@@ -104,16 +160,80 @@ impl AstIndex {
         found.into_iter().map(|(_, untested)| untested).collect()
     }
 
-    /// The tests that are met in going from these symbols to all that use them. With
-    /// `any` the first one is enough. It also notes whether the way led to a program.
-    fn walk<'a>(
+    /// The tests that are met in going from these symbols to all that use them. It also notes
+    /// whether the way led to a program.
+    ///
+    /// What is in a file for tests of Python is run by the tests that can load it. So the way on
+    /// from there is a walk of its own that looks for those, and from the next such file on for
+    /// those of them that can load that one, too.
+    fn walk_all(
         &self,
         nodes: &HashMap<String, AstNode>,
-        symbols: impl IntoIterator<Item = &'a str>,
-        loads: Option<(&Loads, Option<&Loaders>)>,
-        any: bool,
+        symbols: &[&str],
+        way: Way,
         is_program: &mut bool,
     ) -> BTreeSet<String> {
+        let first = self.walk(nodes, symbols, way, Whose::Everybody, &[], is_program);
+        let (mut tests, mut waiting) = (first.tests, first.aside);
+        if waiting.is_empty() || way.any && !tests.is_empty() {
+            return tests;
+        }
+        if way.loads.has_others() {
+            let names: Vec<&str> = waiting.values().flatten().map(|name| &**name).collect();
+            let others = Whose::Others;
+            let found = self.walk(nodes, &names, way, others, &[&first.met], is_program);
+            tests.extend(found.tests);
+        }
+        // What was gone through already, and for whom.
+        let mut done: Done = vec![(None, first.met)];
+        while !waiting.is_empty() && !(way.any && !tests.is_empty()) {
+            let splits = done.len() < MOST_GROUPS;
+            let walk = |(files, names): (Arc<Group>, BTreeSet<Arc<str>>)| {
+                let here = files.iter().flat_map(|unit| way.loads.tests_in(*unit));
+                let (mut all, mut missing) = (0, 0);
+                for test in here {
+                    all += 1;
+                    missing += usize::from(!tests.contains(test));
+                }
+                if missing == 0 {
+                    return None;
+                }
+                let is_wider =
+                    |of: &Option<Arc<Group>>| of.as_ref().is_none_or(|of| of.is_superset(&files));
+                let known = done.iter().filter(|(of, _)| is_wider(of));
+                let known: Vec<_> = known.map(|(_, met)| met).collect();
+                let names: Vec<&str> = names.iter().map(|name| &**name).collect();
+                let whose = Whose::Of {
+                    files: &files,
+                    tests: all,
+                    splits,
+                };
+                let found = self.walk(nodes, &names, way, whose, &known, &mut false);
+                Some((files, found))
+            };
+            let now = std::mem::take(&mut waiting).into_par_iter();
+            let found: Vec<_> = now.filter_map(walk).collect();
+            for (files, found) in found {
+                tests.extend(found.tests);
+                for (files, names) in found.aside {
+                    waiting.entry(files).or_default().extend(names);
+                }
+                done.push((Some(files), found.met));
+            }
+        }
+        tests
+    }
+
+    /// One walk, which leaves out what is `done`.
+    fn walk(
+        &self,
+        nodes: &HashMap<String, AstNode>,
+        symbols: &[&str],
+        way: Way,
+        whose: Whose,
+        done: &[&HashSet<Arc<str>>],
+        is_program: &mut bool,
+    ) -> Walked {
         let rev = self.reverse_deps.read().unwrap();
         let files = self.file_to_symbols.read().unwrap();
         let file_of = self.symbol_to_file.read().unwrap();
@@ -123,17 +243,56 @@ impl AstIndex {
         let mut tests = BTreeSet::new();
         let is_test = |key: &str| nodes.get(key).is_some_and(|node| node.kind == "test");
         // The names go on through a test that cannot run it, and it is only not an answer.
-        let (loads, limit) = loads.unzip();
-        let limit = loads.zip(limit.flatten());
+        let loads = way.loads;
         let can_run = |key: &str| {
-            limit.is_none_or(|(loads, loaders)| {
-                let file = file_of.get(key);
-                file.is_none_or(|file| loads.can_run(loaders, file))
-            })
+            let Some(file) = file_of.get(key) else {
+                return !matches!(whose, Whose::Of { .. });
+            };
+            let is_one = match whose {
+                Whose::Everybody => true,
+                Whose::Others => Language::of(file) != Some(Language::Python),
+                Whose::Of { files, .. } => {
+                    loads.unit(file).is_some_and(|unit| files.contains(&unit))
+                }
+            };
+            is_one
+                && way
+                    .loaders
+                    .is_none_or(|loaders| loads.can_run(loaders, file))
         };
+        // For a file that is there for tests, which of the tests that this walk looks for can load
+        // it, unless they all can.
+        let group_of = |unit: Unit| {
+            let can_load = loads.who_can_load(unit);
+            match whose {
+                Whose::Everybody => (!loads.is_everybody(&can_load)).then_some(can_load),
+                Whose::Others => None,
+                Whose::Of { files, splits, .. } => {
+                    let both: Group = files.intersection(&can_load).copied().collect();
+                    let is_apart = both.is_empty() || splits && both.len() < files.len();
+                    is_apart.then(|| Arc::new(both))
+                }
+            }
+        };
+        let mut groups: HashMap<Unit, Option<Arc<Group>>> = HashMap::new();
+        let mut aside: BTreeMap<Unit, BTreeSet<Arc<str>>> = BTreeMap::new();
+        // Those that run while a file is loaded and only keep what led to them, and those of
+        // them that were gone through as that.
+        let (mut ran, mut kept) = (HashSet::<Arc<str>>::new(), HashSet::<Arc<str>>::new());
         let mut met: HashSet<Arc<str>> = HashSet::new();
         let mut waiting: Vec<Arc<str>> = Vec::new();
         for symbol in symbols {
+            let unit = file_of.get(*symbol).and_then(|file| loads.apart(file));
+            if let (Whose::Everybody, Some(unit)) = (whose, unit)
+                && groups
+                    .entry(unit)
+                    .or_insert_with(|| group_of(unit))
+                    .is_some()
+            {
+                // Its bare name leads into the program at once.
+                aside.entry(unit).or_default().insert(Arc::from(*symbol));
+                continue;
+            }
             let owner = symbol.split_once("::").map(|(owner, _)| owner);
             let owner = owner.filter(|owner| nodes.contains_key(*owner));
             let names = Self::names_of(symbol).into_iter().chain(owner);
@@ -143,7 +302,16 @@ impl AstIndex {
         // class, and what uses that is only to be gone through once.
         let mut used: HashMap<String, bool> = HashMap::new();
         while let Some(name) = waiting.pop() {
-            if met.contains(&name) {
+            if met.contains(&name) || done.iter().any(|done| done.contains(&name)) {
+                continue;
+            }
+            if let Some(unit) = file_of.get(&*name).and_then(|file| loads.apart(file))
+                && let Some(group) = groups.entry(unit).or_insert_with(|| group_of(unit))
+            {
+                // No test of Python can load it, and one in another language can start it.
+                if !group.is_empty() || matches!(whose, Whose::Everybody) {
+                    aside.entry(unit).or_default().insert(name);
+                }
                 continue;
             }
             let mut leads_on = false;
@@ -158,8 +326,33 @@ impl AstIndex {
                     continue;
                 }
                 let users = self.users_of(&key, &rev);
-                leads_on |= !users.is_empty();
-                used.insert(key, !users.is_empty());
+                // `super().draw()` in another `draw` calls it only when that one is called.
+                let is_used = |user: &Arc<str>| {
+                    is_test(user) || Self::simple_name_of(user) != Self::simple_name_of(&key)
+                };
+                let is_used = users.iter().any(is_used);
+                leads_on |= is_used;
+                for user in &users {
+                    let Some(runs) = loads.runs_of(user) else {
+                        continue;
+                    };
+                    let is_whole = nodes
+                        .get(&key)
+                        .is_some_and(|node| matches!(node.kind.as_str(), "function" | "class"));
+                    let is_kept = is_whole
+                        && key
+                            .split_once("::")
+                            .is_some_and(|(_, name)| !name.contains("::") && !runs.contains(name))
+                        || name
+                            .strip_prefix(&**user)
+                            .is_some_and(|inner| inner.starts_with("::"));
+                    if is_kept {
+                        kept.insert(user.clone());
+                    } else if ran.insert(user.clone()) && kept.contains(user) {
+                        met.remove(user);
+                    }
+                }
+                used.insert(key, is_used);
                 waiting.extend(users);
             }
             // A member that nobody names is called from outside, by a base class or by its
@@ -175,8 +368,9 @@ impl AstIndex {
             if is_test(&name) && can_run(&name) {
                 tests.insert(name.to_string());
             }
-            if let (Some(loads), Some(node), Some(file)) =
-                (loads, nodes.get(&*name), file_of.get(&*name))
+            let is_kept = kept.contains(&name) && !ran.contains(&name);
+            if let (true, Some(node), Some(file)) =
+                (way.runs && !is_kept, nodes.get(&*name), file_of.get(&*name))
             {
                 *is_program |= node.kind == "function" && name.ends_with("::main");
                 let mut found = loads.run(&name, node, file, &mut run);
@@ -210,12 +404,27 @@ impl AstIndex {
                 let here = here.into_iter().filter(|key| is_test(key) && can_run(key));
                 tests.extend(here.cloned());
             }
-            if any && !tests.is_empty() {
+            let is_all = match whose {
+                Whose::Of { tests: all, .. } => tests.len() == all,
+                _ => false,
+            };
+            if is_all || way.any && !tests.is_empty() {
                 break;
             }
             met.insert(name);
         }
-        tests
+        met.retain(|name| !kept.contains(name) || ran.contains(name));
+        let mut by_group = Aside::new();
+        for (unit, names) in aside {
+            if let Some(Some(files)) = groups.get(&unit) {
+                by_group.entry(files.clone()).or_default().extend(names);
+            }
+        }
+        Walked {
+            tests,
+            met,
+            aside: by_group,
+        }
     }
 
     /// The symbols, tests mostly, in which a test's own code asks where the project is. They
@@ -226,7 +435,7 @@ impl AstIndex {
     fn tests_that_read_the_tree(&self) -> BTreeSet<String> {
         let asks = WHERE_IT_IS
             .iter()
-            .flat_map(|word| self.symbols_with_text(word));
+            .flat_map(|word| self.symbols_with(word, |line| goes_on_from(line, word)));
         let starts = |text: &&str| self.symbols_with(text, |line| starts_there(line, text));
         let asks = asks.chain(WHERE_IT_STARTS.iter().flat_map(starts));
         let nodes = self.nodes.read().unwrap();
@@ -244,7 +453,14 @@ impl AstIndex {
         let loads = self.loads();
         let files: BTreeSet<String> = all.iter().filter_map(|key| self.file_of_key(key)).collect();
         let loaders = loads.loaders_of(&files);
-        let mut tests = self.tests_from(all.iter().map(String::as_str), None);
+        let way = Way {
+            loads: &loads,
+            runs: false,
+            loaders: None,
+            any: false,
+        };
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        let mut tests = self.tests_from(&all, way);
         // By the names alone this was every test of a project in TypeScript.
         tests.retain(|key| {
             let file = self.file_of_key(key);
@@ -284,7 +500,7 @@ impl AstIndex {
     /// The text of a file of the tree that was scanned last.
     fn text_of(&self, file: &str) -> Option<String> {
         let root = self.scan_root.read().unwrap().clone()?;
-        std::fs::read_to_string(crate::sources::inside(&root, file)?).ok()
+        crate::sources::source_in(&crate::sources::inside(&root, file)?)
     }
 
     /// What a manifest in the tree says, for whoever has to know how it is built. A link that
@@ -412,6 +628,33 @@ fn starts_there(line: &str, text: &str) -> bool {
         let is_name = after.starts_with(',') && call.ends_with(".accept(");
         !before.ends_with(of_name) && !is_name
     })
+}
+
+/// Whether a line that asks for this can go to any file from there. In Python it often says where
+/// modules are looked for, `sys.path.insert(0, str(Path(__file__).parent))`, or runs its own
+/// file. And one that ends in the name of a file goes to that: a change of what is no source is
+/// looked for by its name.
+fn goes_on_from(line: &str, word: &str) -> bool {
+    let Some((before, after)) = line.split_once(word).filter(|_| word == "__file__") else {
+        return true;
+    };
+    let is_own = ["pytest.main(", "unittest.main("].iter();
+    if before.trim_start().starts_with("sys.path") || is_own.clone().any(|run| before.contains(run))
+    {
+        return false;
+    }
+    let mut strings = after.split(['"', '\'']).skip(1).step_by(2);
+    let names_a_file = strings.any(|text| {
+        let name = text.rsplit('/').next().unwrap_or(text);
+        let is_plain = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+        name.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && name.chars().all(is_plain)
+                && (1..=8).contains(&ext.len())
+                && !AstIndex::indexed_extensions().any(|known| known == ext)
+        })
+    });
+    !names_a_file
 }
 
 /// How code asks where it is, in the languages that are read.

@@ -10,10 +10,13 @@
 //! It is worked out from the texts when somebody asks and is not saved. Where a file cannot be
 //! told apart from another one by what an import says, it is both.
 
+mod apart;
 mod modules;
 
 use crate::AstIndex;
 use crate::tokens::{Kind, Strings, Text};
+pub(crate) use apart::Group;
+use apart::Python;
 use axiom_proto::AstNode;
 pub(crate) use modules::Loaders;
 use modules::{Modules, Packages, Reach, is_for_browsers};
@@ -78,11 +81,13 @@ struct Said {
     renamed: Vec<Renamed>,
     /// The functions that a decorator hands to an object, by their own names.
     handed: BTreeSet<String>,
+    /// What a function runs, for those that only keep the rest.
+    runs: Vec<(String, HashSet<String>)>,
     reach: Reach,
 }
 
 /// A file, a directory of Go, or everything that one import can mean.
-type Unit = u32;
+pub(crate) type Unit = u32;
 
 /// All tests in some language below a directory. The root is an empty one.
 pub(crate) type Below = (String, Language);
@@ -116,6 +121,7 @@ pub(crate) struct Loads {
     /// The services that a type provides, by its key.
     provides: HashMap<String, Vec<Service>>,
     modules: Modules,
+    python: Python,
 }
 
 /// What was found to run for some symbol.
@@ -293,7 +299,7 @@ const SET_UP_KEYS: [&str; 9] = [
 const FEW: usize = 8;
 
 /// The files of a tree by what an import can call them.
-struct Files<'a> {
+pub(crate) struct Files<'a> {
     paths: &'a [String],
     /// Whether the types are checked when a file is loaded, and not only taken out.
     checks_types: bool,
@@ -339,7 +345,32 @@ fn joined(directory: &str, path: &str) -> Option<String> {
 }
 
 impl<'a> Files<'a> {
-    fn of(paths: &'a [String]) -> Self {
+    pub(crate) fn path(&self, unit: Unit) -> &'a str {
+        &self.paths[unit as usize]
+    }
+
+    /// The files of Python that are the module at this path.
+    pub(crate) fn python_at(&self, path: &str) -> Vec<Unit> {
+        self.imported(Self::exactly(self.python.get(last(path)), path))
+    }
+
+    /// The files that an import of `a.b` or `..b` in a Python file gets.
+    pub(crate) fn python_import(&self, module: &str, from: &str) -> Vec<Unit> {
+        self.imported(self.python(module, from))
+    }
+
+    /// Those without the ones that no import gets: `a.py` beside a package `a`.
+    fn imported(&self, mut units: Vec<Unit>) -> Vec<Unit> {
+        let packages = units.iter().filter_map(|unit| {
+            let path = self.path(*unit).strip_suffix("/__init__.py")?;
+            Some(format!("{path}.py"))
+        });
+        let hidden: Vec<String> = packages.collect();
+        units.retain(|unit| !hidden.iter().any(|path| path == self.path(*unit)));
+        units
+    }
+
+    pub(crate) fn of(paths: &'a [String]) -> Self {
         let mut found = Self {
             paths,
             checks_types: false,
@@ -418,7 +449,7 @@ impl<'a> Files<'a> {
     }
 
     /// The files that `a.b` or `..b` means in a Python file.
-    fn python(&self, module: &str, from: &str) -> Vec<Unit> {
+    pub(crate) fn python(&self, module: &str, from: &str) -> Vec<Unit> {
         let name = module.trim_start_matches('.');
         let up = module.len() - name.len();
         let path = name.replace('.', "/");
@@ -493,6 +524,8 @@ struct Reader<'a> {
     ours: HashSet<String>,
     /// Those that stand for a module, whose functions decorate and take nothing over.
     modules: HashSet<String>,
+    /// The functions here that call nothing of what they are given.
+    keepers: HashSet<String>,
     said: Said,
 }
 
@@ -532,6 +565,7 @@ impl<'a> Reader<'a> {
             outside: has.iter().map(|name| name.to_string()).collect(),
             ours: HashSet::new(),
             modules: HashSet::new(),
+            keepers: HashSet::new(),
             said: Said::default(),
         }
     }
@@ -580,17 +614,23 @@ impl<'a> Reader<'a> {
     /// The names in the calls from token `from` up to `to`.
     fn names(&self, from: usize, to: usize) -> Vec<Name> {
         let mut names = Vec::new();
-        let mut calls: Vec<usize> = Vec::new();
+        // Where each call ends, and whether it only keeps what it is given.
+        let mut calls: Vec<(usize, bool)> = Vec::new();
+        let mut can_run = 0;
         for at in from..to {
-            while calls.last().is_some_and(|close| at > *close) {
-                calls.pop();
+            while let Some((_, keeps)) = calls.pop_if(|(close, _)| at > *close) {
+                can_run -= usize::from(!keeps);
             }
             if self.is_call(at) {
-                calls.extend(self.text.closes[at]);
+                if let Some(close) = self.text.closes[at] {
+                    let keeps = self.keeps(at - 1);
+                    calls.push((close, keeps));
+                    can_run += usize::from(!keeps);
+                }
                 continue;
             }
             let is_named = self.text.is(at + 1, '=') && !self.text.is(at + 2, '=');
-            let is_used = self.text.is(at + 1, '(') || !calls.is_empty();
+            let is_used = self.text.is(at + 1, '(') || can_run > 0;
             if is_used
                 && !is_named
                 && self.is_ours(at)
@@ -693,15 +733,31 @@ impl Reader<'_> {
     fn python(mut self) -> Said {
         let all = self.text.tokens.len();
         // What an import binds is asked for above it as well, by a function.
+        let (mut functions, mut declared) = (Vec::new(), HashSet::new());
         let mut at = 0;
         while at < all {
             let next = self.next_line(at);
             if self.text.is_word(at, "import") || self.text.is_word(at, "from") {
                 self.python_import(at, next);
             }
+            let def = at + usize::from(self.text.is_word(at, "async"));
+            let is_def = self.text.is_word(def, "def");
+            if self.column(at) == 0 && (is_def || self.text.is_word(at, "class")) {
+                declared.extend(self.text.name(def + 1));
+            }
+            if is_def && self.column(at) == 0 {
+                functions.push(def + 1);
+                let keeper = self.keeper(def + 1);
+                self.keepers.extend(keeper);
+            }
             at = next;
         }
+        for at in functions {
+            let runs = self.text.name(at).zip(self.runs(at, &declared));
+            self.said.runs.extend(runs);
+        }
         self.python_strings();
+        self.said.reach.is_open = AstIndex::is_for_tests(self.file) && self.loads_unknown();
 
         let mut at = 0;
         let mut is_handed = false;
@@ -717,9 +773,13 @@ impl Reader<'_> {
                 "import" | "from" | "class" => {}
                 "def" | "async" if word == "def" || self.text.is_word(at + 1, "def") => {
                     let name = at + 1 + usize::from(word == "async");
-                    let name = self.text.name(name).filter(|_| is_handed);
-                    self.said.handed.extend(name);
+                    let name = self.text.name(name);
                     let column = self.column(at);
+                    // That of a module is asked by Python and by tools that look at it.
+                    if column == 0 && name.as_deref() == Some("__getattr__") {
+                        self.said.calls.insert((true, "__getattr__".to_string()));
+                    }
+                    self.said.handed.extend(name.filter(|_| is_handed));
                     at = next;
                     while at < all && self.column(at) > column {
                         at = self.next_line(at);
@@ -757,6 +817,63 @@ impl Reader<'_> {
         self.said
     }
 
+    /// Whether what is called at `i` only keeps the functions that it is given: `partial` and what
+    /// else of the language does, or a wrapper that is written here.
+    fn keeps(&self, i: usize) -> bool {
+        const KEEPS: [&str; 7] = [
+            "cached_property",
+            "classmethod",
+            "lru_cache",
+            "partial",
+            "partialmethod",
+            "property",
+            "staticmethod",
+        ];
+        let name = self.text.word(i).unwrap_or_default();
+        // `globals().update(names)`, and no other object's method of that name.
+        let is_table = matches!(name.as_str(), "get" | "setdefault" | "update")
+            && matches!(self.roots[i], Root::At(root) if self.text.is_word(root, "globals"));
+        self.keepers.contains(&name) && self.roots[i] == Root::At(i)
+            || is_table
+            || KEEPS.contains(&name.as_str()) && !self.is_ours(i)
+    }
+
+    /// The function at the top of the file that starts at `at` with its name, when it calls
+    /// nothing that it is given: what has a parameter in it is in a function in that one, or
+    /// gives it back. `chat = _wrap(llm.chat)` ran `chat` for whoever loaded the package.
+    fn keeper(&self, at: usize) -> Option<String> {
+        let text = self.text;
+        let name = text.name(at)?;
+        let close = text.past(at + 1).filter(|_| text.is(at + 1, '('))? - 1;
+        // Those of the functions in it as well: one that is called there can call the other.
+        let mut given: HashSet<String> = (at + 2..close).filter_map(|i| text.name(i)).collect();
+        let mut line = self.next_line(at);
+        let column = |i: usize| self.column(i);
+        let within = (line < text.tokens.len()).then(|| column(line))?;
+        while line < text.tokens.len() && column(line) >= within {
+            let next = self.next_line(line);
+            let def = line + usize::from(text.is_word(line, "async"));
+            if text.is_word(def, "def") {
+                given.extend(text.name(def + 1));
+                line = next;
+                while line < text.tokens.len() && column(line) > within {
+                    line = self.next_line(line);
+                }
+                continue;
+            }
+            let mut words = line..next;
+            let is_kept = text.is_word(line, "return")
+                && (next == line + 2 || text.is_word(line + 1, "lambda"))
+                || text.is(line, '@') && words.clone().any(|i| text.is_word(i, "wraps"));
+            let has_any = words.any(|i| text.word(i).is_some_and(|word| given.contains(&word)));
+            if has_any && !is_kept {
+                return None;
+            }
+            line = next;
+        }
+        Some(name)
+    }
+
     /// Whether a decorator is a method of an object, as `@app.route` is, and not a function
     /// of a module or a part of a property.
     fn takes_over(&self, at: usize, name: &str) -> bool {
@@ -780,6 +897,11 @@ impl Reader<'_> {
                 let Some(text) = self.literal(i) else {
                     continue;
                 };
+                if self.is_loaded(i) {
+                    self.said.loads.push(text.clone());
+                    self.said.loads.push(format!("{text}.__main__"));
+                    continue;
+                }
                 if let Some(path) = text.strip_suffix(".py") {
                     let path = path
                         .trim_start_matches(['.', '/'])
@@ -1465,7 +1587,11 @@ impl AstIndex {
             let find_in = |module: &str, by: Unit| find(module, &paths[by as usize]);
             let find = |module: &str| find(module, file);
             for module in &said.loads {
-                loads.loaded(unit, module, find(module), false);
+                let all = match Language::of(file) {
+                    Some(Language::Python) => files.python_import(module, file),
+                    _ => find(module),
+                };
+                loads.loaded(unit, module, all, false);
             }
             for module in &said.starts {
                 loads.loaded(unit, module, find(module), true);
@@ -1519,6 +1645,9 @@ impl AstIndex {
             }
             let handed = said.handed.iter().map(|name| format!("{file}::{name}"));
             loads.handed.extend(handed);
+            let runs = said.runs.iter();
+            let runs = runs.map(|(name, runs)| (format!("{file}::{name}"), runs.clone()));
+            loads.python.runs.extend(runs);
         }
         // To load `a/b/c.py` is to load the packages it is in.
         for (unit, path) in paths.iter().enumerate() {
@@ -1539,14 +1668,33 @@ impl AstIndex {
         }
         self.read_runners(&mut loads, &files, &paths);
         let file_of = self.symbol_to_file.read().unwrap();
-        let tests = nodes.iter().filter(|(_, node)| node.kind == "test");
-        let tests = tests.filter_map(|(key, _)| file_of.get(key));
-        let tests = tests.filter(|file| Language::of(file) == Some(Language::Script));
-        let tests = tests.filter_map(|file| files.units.get(file.as_str()).copied());
+        let (mut of_python, mut of_script) = (HashMap::<Unit, Vec<String>>::new(), HashSet::new());
+        let mut has_others = false;
+        for (key, _) in nodes.iter().filter(|(_, node)| node.kind == "test") {
+            let Some((file, unit)) = file_of.get(key).and_then(|file| {
+                let unit = files.units.get(file.as_str())?;
+                Some((file, *unit))
+            }) else {
+                has_others = true;
+                continue;
+            };
+            let language = Language::of(file);
+            has_others |= language != Some(Language::Python);
+            match language {
+                Some(Language::Python) => of_python.entry(unit).or_default().push(key.clone()),
+                Some(Language::Script) => drop(of_script.insert(unit)),
+                _ => {}
+            }
+        }
         let reach = (0..)
             .zip(said)
             .filter_map(|(unit, said)| Some((unit, said?.reach)));
-        loads.read_modules(&paths, reach.collect(), tests.collect());
+        let is_python = |unit: Unit| Language::of(&paths[unit as usize]) == Some(Language::Python);
+        let (python, script): (Vec<_>, Vec<_>) = reach.partition(|(unit, _)| is_python(*unit));
+        let open = python.iter().filter(|(_, reach)| reach.is_open);
+        let open = open.map(|(unit, _)| *unit);
+        loads.read_python(&paths, open, of_python, has_others);
+        loads.read_modules(&paths, script, of_script);
         self.read_go(&mut loads, &paths, &texts);
         self.read_jvm(&mut loads, &paths, &texts);
         loads

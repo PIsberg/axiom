@@ -16,7 +16,7 @@ answer rather than about coverage.
 
 ```bash
 cargo build --release --bin axiom     # Windows needs the MSVC env loaded first, see below
-cargo test --release --all-targets    # 709 tests over 107 binaries; 704 run on Windows, see README
+cargo test --release --all-targets    # 731 tests over 109 binaries; 726 run on Windows, see README
 cargo test --test e2e_test            # one test file
 cargo test test_e2e_same_package      # one test by name substring
 ```
@@ -83,12 +83,12 @@ axiom-core  ──► cli            the MCP server: tool schemas and dispatch
 axiom-cli                      clap subcommands, all of which drive AxiomMcpServer
 ```
 
-Source is 40,003 lines over 55 files as of 2026-12-29. The largest are `axiom-ast/src/lib.rs` (3,830),
+Source is 41,647 lines over 57 files as of 2026-12-29. The largest are `axiom-ast/src/lib.rs` (3,831),
 `axiom-core/src/mcp.rs` (2,476), `axiom-ast/src/rust.rs` (2,283), `axiom-vmm/src/native.rs` (2,073) and
 `axiom-cli/src/main.rs` (1,914). Every other file has one subject. In axiom-ast there is one for each family of
 languages (`rust.rs`, `go.rs`, `script.rs`, `python.rs`, `jvm.rs`, `c_family.rs`), `affected.rs` and `change.rs` for
-what a diff reaches, `loads.rs` for what runs without a call, and `loads/modules.rs` for which tests of JavaScript and
-TypeScript can load a file. In axiom-core `affected.rs`, `commands.rs` with `commands/jvm.rs` for Maven and Gradle,
+what a diff reaches, `loads.rs` for what runs without a call, `loads/modules.rs` for which tests of JavaScript and TypeScript can load a
+file, `loads/apart.rs` for which of Python can load one for tests, and `python/names.rs` for what a name in Python means. In axiom-core `affected.rs`, `commands.rs` with `commands/jvm.rs` for Maven and Gradle,
 `services.rs` and `recording.rs` make the answer of `axiom affected`.
 
 The CLI is not a separate code path. Every subcommand constructs an `AxiomMcpServer` and calls the

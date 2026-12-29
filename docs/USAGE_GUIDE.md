@@ -246,10 +246,10 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 test, its class.
 
 Measured on this repository on 2026-12-29 with
-`.github/scripts/blast_radius_stats.py`, 2155 non-test symbols against 709 tests at
-depth 1: 551 symbols reach at least one test, and those select a mean of 6.1 and
-a median of 3, pruning a mean of 99.1% and a median of 99.6%. Mean pairwise
-Jaccard overlap between two symbols' answers is below 0.01. The 1,604 symbols that reach
+`.github/scripts/blast_radius_stats.py`, 2238 non-test symbols against 731 tests at
+depth 1: 559 symbols reach at least one test, and those select a mean of 6.2 and
+a median of 3, pruning a mean of 99.2% and a median of 99.6%. Mean pairwise
+Jaccard overlap between two symbols' answers is below 0.01. The 1,679 symbols that reach
 no test are the honest answer for what nothing exercises directly, not a claim that
 changing one is safe.
 
@@ -729,6 +729,14 @@ Some code runs and is called by nobody, so it counts for the tests that make it 
   service file in `src/test/resources` counts for the tests of that module, and for those of
   the modules whose Maven or Gradle build takes its test resources in.
 
+In Python a name is followed by the imports of its file. Where those do not say what it is,
+as for a method of a parameter, it stands for everything that is called so. A helper in a file for
+tests counts for the tests that can load that file: those that import it, those below a
+`conftest.py`, and those that load something without saying what, as `import_module(name)` does.
+`__file__` does not make a test one that is always run when it only says where modules are
+(`sys.path.insert`), runs its own file (`pytest.main([__file__])`) or goes to a file that is named
+there and is no source.
+
 In JavaScript and TypeScript a test is only listed when it can load a changed file, by its
 imports, a set-up file, a mock or a path in a string. That needs the `package.json` that
 declares the packages. A test goes by the names in the code, and is listed more often, when
@@ -747,7 +755,9 @@ Rust, Go and C leave less room for that, so there it is only a reason when a pro
 they are worth running first.
 
 * `commands`: run them as they are, with `axiom_run_tests`. They cover cargo, pytest,
-  go, Maven, Gradle, vitest, jest, mocha, Playwright, jasmine and `node --test`. Each
+  go, Maven, Gradle, vitest, jest, mocha, Playwright, jasmine and `node --test`. In a
+  project with more than one runner for scripts, each test file goes to the one it imports,
+  and to Playwright when it is in the `testDir` of its configuration. Each
   starts the build that the test is a part of, which in a repository with several is not
   always the one at the top: a `pom.xml` that no other names as a module, a Gradle build
   with its own settings, a crate that the workspace leaves out. The builds with a changed

@@ -90,3 +90,25 @@ fn a_test_reaches_itself() {
         ["test_gate.py::test_opens"]
     );
 }
+
+/// A test can have the title of the method it tests, and uses that all the same. Without it nobody
+/// did, and each test with a cart was one for the method.
+#[test]
+fn a_test_with_the_name_of_a_method_uses_it() {
+    let index = indexed(&[
+        (
+            "src/cart.ts",
+            "export class Cart {\n  add() {\n    return 1;\n  }\n  size() {\n    return 1;\n  }\n}\n",
+        ),
+        (
+            "test/add.test.ts",
+            "import { Cart } from '../src/cart';\ntest('add', () => {\n  make().add();\n});\n",
+        ),
+        (
+            "test/cart.test.ts",
+            "import { Cart } from '../src/cart';\ntest('is there', () => {\n  new Cart();\n});\n",
+        ),
+    ]);
+    let tests = index.tests_reaching(["src/cart.ts::Cart::add"]);
+    assert_eq!(Vec::from_iter(tests), ["test/add.test.ts::add"]);
+}

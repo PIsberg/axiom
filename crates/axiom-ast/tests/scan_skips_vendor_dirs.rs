@@ -182,6 +182,50 @@ fn a_file_that_cannot_be_read_is_named_and_not_forgotten() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// PowerShell writes UTF-16 when it is told to write to a file, and a file that nothing here
+/// parses only has to be searched. One of these made a whole tree a tree that was not read.
+#[test]
+fn a_text_in_another_encoding_is_read() {
+    let root = tmp("encodings");
+    let utf_16 = |text: &str, is_little: bool| -> Vec<u8> {
+        let units = std::iter::once(0xfeff).chain(text.encode_utf16());
+        let bytes = units.map(|unit| match is_little {
+            true => unit.to_le_bytes(),
+            false => unit.to_be_bytes(),
+        });
+        bytes.flatten().collect()
+    };
+    let put = |name: &str, bytes: Vec<u8>| std::fs::write(root.join(name), bytes).unwrap();
+    put("little.json", utf_16("{ \"level\": \"låg\" }\n", true));
+    put(
+        "big.h",
+        utf_16("int open_gate(void) { return 1; }\n", false),
+    );
+    // Latin-1, which no byte of it says.
+    put("latin.json", b"{ \"level\": \"l\xe5g\" }\n".to_vec());
+    let index = AstIndex::new();
+    let summary = index.scan_directory(&root).expect("scan");
+    assert!(summary.unread.is_empty(), "{:?}", summary.unread);
+    assert!(index.get_symbol("open_gate").is_some());
+    assert_eq!(index.symbols_with_text("open_gate").len(), 1);
+
+    // Read the same way by whoever asks whether something changed since.
+    let store = index
+        .save_to_disk(&root.join(".axiom/index.json"))
+        .expect("save");
+    let loaded = AstIndex::load_from_disk(&store).expect("load");
+    for index in [&index, &loaded] {
+        let changed = index.drift().expect("an index of a tree");
+        assert!(changed.is_empty(), "{changed:?}");
+    }
+
+    // Source is only read as what it is. A name with a hole in it is another name.
+    put("odd.py", b"def l\xe5g(): pass\n".to_vec());
+    let summary = index.scan_directory(&root).expect("scan");
+    assert_eq!(summary.unread, ["odd.py"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Make `at` a link to the directory `to`. On Windows a junction, which unlike a
 /// symbolic link takes no privilege to make.
 fn link(to: &std::path::Path, at: &std::path::Path) {
