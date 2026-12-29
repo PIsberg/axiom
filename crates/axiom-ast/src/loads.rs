@@ -849,7 +849,12 @@ impl Reader<'_> {
         let mut given: HashSet<String> = (at + 2..close).filter_map(|i| text.name(i)).collect();
         let mut line = self.next_line(at);
         let column = |i: usize| self.column(i);
+        // What stands behind the header, on its line, is not looked at.
+        let start = (0..at).rev().find(|i| text.is_fresh(*i))?;
         let within = (line < text.tokens.len()).then(|| column(line))?;
+        if within <= column(start) {
+            return None;
+        }
         while line < text.tokens.len() && column(line) >= within {
             let next = self.next_line(line);
             let def = line + usize::from(text.is_word(line, "async"));

@@ -63,8 +63,9 @@ struct Walked {
     aside: Aside,
 }
 
-/// From how many groups of files on a walk goes through what only some of them can load. That
-/// can find a test too many and none too few.
+/// How many groups of files have a walk of their own. What is left then is one group, and a walk
+/// goes through what only some of its files can load. That can find a test too many and none too
+/// few.
 const MOST_GROUPS: usize = 200;
 
 impl AstIndex {
@@ -187,7 +188,19 @@ impl AstIndex {
         // What was gone through already, and for whom.
         let mut done: Done = vec![(None, first.met)];
         while !waiting.is_empty() && !(way.any && !tests.is_empty()) {
-            let splits = done.len() < MOST_GROUPS;
+            // Each group is a walk through all that leads on from it, so past so many the rest is
+            // one group.
+            let room = MOST_GROUPS.saturating_sub(done.len()).max(1);
+            if let Some(rest) = waiting.keys().nth(room - 1).cloned() {
+                let rest = waiting.split_off(&rest);
+                let (mut files, mut names) = (Group::new(), BTreeSet::new());
+                for (of, more) in rest {
+                    files.extend(of.iter());
+                    names.extend(more);
+                }
+                waiting.entry(Arc::new(files)).or_default().extend(names);
+            }
+            let splits = done.len() + waiting.len() < MOST_GROUPS;
             let walk = |(files, names): (Arc<Group>, BTreeSet<Arc<str>>)| {
                 let here = files.iter().flat_map(|unit| way.loads.tests_in(*unit));
                 let (mut all, mut missing) = (0, 0);

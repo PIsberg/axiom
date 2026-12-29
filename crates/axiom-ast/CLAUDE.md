@@ -215,6 +215,9 @@ a project led to whoever loads the package that has a module called `main`, and 
 
 - **What nothing explains is all that are called so**: a parameter, a variable, a module that makes its own names
   (`globals()`, `exec`). More than `FEW` of them are one edge, the plain name.
+- **What is not known has the name that it has there**, not the new one: `from made import thing as t` is every `thing`.
+- **One import is `MOST_MODULES` modules at most**, and more are every one of that name. A new name that one of so many
+  has for something is not seen then.
 - **`import a` gets the package `a/__init__.py` and not `a.py` beside it**, as Python does.
 - **A function can call another one of its name**, `def stop(): gate.stop()`, and in Python that is an edge. It is no
   reason to think that the method is used, or `super().draw()` would hide that nobody else names `draw`.
@@ -611,17 +614,20 @@ Rules that are easy to lose:
   `import_module("shop.gate")` says it, and `pytest.main([__file__])` runs its own file.
 - **`conftest.py` is loaded by all tests below it.** Tests in other languages are looked for without this limit.
 - **Only files for tests are such a limit.** A test can come to a module of the program without an import that leads there.
+- **There are `MOST_GROUPS` walks at most.** The files that are left then are one group, which can find a test too many.
 - **A function that runs on load and only keeps what it is given leads nowhere.** `globals().update(table)` in an
   `__init__.py` ran every function in the table for whoever loads the package. `Reader::runs` says what one runs, and
-  gives up when it calls a value, gives a table away or has a `lambda`.
+  gives up when it calls a value, gives a table away, has a `lambda` or stands on one line, `def go(): tool.run()`.
+  For one commit such a line was not looked at, and what it runs had no test.
 - **`__file__` after `sys.path`, in `pytest.main` or in front of the name of a file reads no tree** (`goes_on_from`), and
   a changed file that is no source is looked for by its name. It made 2,108 of 2,108 tests always run, and now 113.
 
 Checked on 2026-12-29 against the functions that each test really ran, recorded with `sys.setprofile`. Of the project
 with 2,108 tests 300 functions and classes were drawn: a change selects a median of 993 tests where it was all of
 them, and 1 of 9,132 pairs is missing, a class that a program only defines. For 337 of networkx the mean went from 1,801 to
-1,347 of 4,258 tests, and for all 398 of glom from 153 to 131 of 182, with 0 of 23,393 and 0 of 3,714 missing. Over 60
-symbols of sympy and pandas together, 71,996 symbols, an answer takes 0.5 seconds where it took 1.0.
+1,347 of 4,258 tests, and for all 398 of glom from 153 to 131 of 182, with 0 of 23,393 and 0 of 3,714 missing. It costs
+some time: on sympy and pandas together, 71,996 symbols, 60 answers take 33 seconds where they took 29, and a scan 2.0
+where it took 1.7. Compare two versions one after the other: a busy machine made the old one look twice as slow.
 
 **In JavaScript and TypeScript a test is left out when it does not load the changed file** (`src/loads/modules.rs`,
 #162). The graph goes by names, and `describe` is a call in every test of vitest and was a function in a script of
