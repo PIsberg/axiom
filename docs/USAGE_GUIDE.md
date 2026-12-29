@@ -246,10 +246,10 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 test, its class.
 
 Measured on this repository on 2026-12-29 with
-`.github/scripts/blast_radius_stats.py`, 2104 non-test symbols against 690 tests at
-depth 1: 540 symbols reach at least one test, and those select a mean of 6.1 and
+`.github/scripts/blast_radius_stats.py`, 2155 non-test symbols against 709 tests at
+depth 1: 551 symbols reach at least one test, and those select a mean of 6.1 and
 a median of 3, pruning a mean of 99.1% and a median of 99.6%. Mean pairwise
-Jaccard overlap between two symbols' answers is below 0.01. The 1,564 symbols that reach
+Jaccard overlap between two symbols' answers is below 0.01. The 1,604 symbols that reach
 no test are the honest answer for what nothing exercises directly, not a claim that
 changing one is safe.
 
@@ -728,6 +728,12 @@ Some code runs and is called by nobody, so it counts for the tests that make it 
 * what `META-INF/services` or a `module-info.java` provides, for whoever uses the service. A
   service file in `src/test/resources` counts for the tests of that module, and for those of
   the modules whose Maven or Gradle build takes its test resources in.
+
+In JavaScript and TypeScript a test is only listed when it can load a changed file, by its
+imports, a set-up file, a mock or a path in a string. That needs the `package.json` that
+declares the packages. A test goes by the names in the code, and is listed more often, when
+what it loads is not written down: an `import()` of a path that is put together, a glob, a
+program or a server that it starts, a browser.
 
 **When it cannot tell, it says so.** `run_everything` is true, `run_everything_because`
 has the reasons, and `commands` runs the whole suite. The reasons are a manifest, a lock

@@ -144,6 +144,55 @@ fn what_runs_on_load_is_read_to_its_end_as_well() {
     }
 }
 
+/// Each of these files names all the others, in imports, in strings and in a manifest.
+#[test]
+fn what_scripts_load_does_not_multiply() {
+    let few = MANY / 10;
+    let list = |many: usize, one: &str| -> String {
+        (0..many)
+            .map(|i| one.replace('#', &i.to_string()))
+            .collect()
+    };
+    let names = list(MANY * 10, "'x#/index.ts',\n");
+    let packages = list(MANY, "import 'p#';\nimport { a# } from './b#';\n");
+    let config = list(MANY, "\"p#\": \"1\", ")
+        .trim_end_matches(", ")
+        .to_string();
+    let manifest = format!("{{ \"dependencies\": {{ {config} }} }}");
+    let aliases = "alias: { ".repeat(MANY);
+    let mut files = vec![
+        ("package.json".to_string(), manifest),
+        ("vite.config.ts".to_string(), aliases),
+        (
+            "src/names.ts".to_string(),
+            format!("export const all = [{names}];\n"),
+        ),
+        ("src/packages.ts".to_string(), packages),
+    ];
+    for i in 0..few {
+        let next = i + 1;
+        files.push((
+            format!("src/d{i}/index.ts"),
+            format!("import '../d{next}/index';\nexport function f{i}() {{ return g(); }}\n"),
+        ));
+        files.push((
+            format!("test/t{i}.test.ts"),
+            format!("import '../src/names';\nimport '../src/packages';\nimport '../src/d0/index';\ntest('t{i}', () => {{ f0(); }});\n"),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let tree = common::Tree::of(&files);
+    let index = tree.scan();
+    let all: Vec<String> = index.symbol_paths();
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    let quick = in_a_minute(|| {
+        index.untested(&all);
+        index.tests_to_run(all.iter().copied()).len()
+    });
+    let found = quick.unwrap_or_else(|took| panic!("{took:?}"));
+    assert_eq!(found, few);
+}
+
 /// The shortest thing that looks like a whole comment opens one.
 #[test]
 fn a_comment_is_not_closed_by_its_own_star() {

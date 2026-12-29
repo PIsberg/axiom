@@ -5,7 +5,7 @@
 //! and goes on where `loads` knows that something runs without one.
 
 use crate::AstIndex;
-use crate::loads::{Below, Language, Loads, Met, is_below};
+use crate::loads::{Below, Language, Loaders, Loads, Met, is_below};
 use axiom_proto::AstNode;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -26,14 +26,30 @@ impl AstIndex {
         &self,
         symbols: impl IntoIterator<Item = &'a str>,
     ) -> BTreeSet<String> {
-        self.tests_from(symbols, Some(&self.loads()))
+        let loads = self.loads();
+        let (mut known, mut other) = (Vec::new(), Vec::new());
+        let mut files = BTreeSet::new();
+        for symbol in symbols {
+            match self.file_of_key(symbol).filter(|file| loads.knows(file)) {
+                Some(file) => {
+                    files.insert(file);
+                    known.push(symbol);
+                }
+                None => other.push(symbol),
+            }
+        }
+        let loaders = loads.loaders_of(&files);
+        let mut tests = self.tests_from(known, Some((&loads, Some(&loaders))));
+        tests.extend(self.tests_from(other, Some((&loads, None))));
+        tests
     }
 
-    /// The same, and only by what the code names without `loads`.
+    /// The same, and only by what the code names without `loads`. What is known about who
+    /// loads the symbols is a limit.
     fn tests_from<'a>(
         &self,
         symbols: impl IntoIterator<Item = &'a str>,
-        loads: Option<&Loads>,
+        loads: Option<(&Loads, Option<&Loaders>)>,
     ) -> BTreeSet<String> {
         let nodes = self.nodes.read().unwrap();
         let mut tests = self.walk(&nodes, symbols, loads, false, &mut false);
@@ -59,20 +75,33 @@ impl AstIndex {
     pub fn untested<'a>(&self, symbols: &[&'a str]) -> Vec<Untested<'a>> {
         let loads = self.loads();
         let nodes = self.nodes.read().unwrap();
-        let untested = |symbol: &&'a str| {
-            let mut is_program = false;
-            let found = self.walk(&nodes, [*symbol], Some(&loads), true, &mut is_program);
+        let mut by_file: BTreeMap<String, Vec<(usize, &'a str)>> = BTreeMap::new();
+        for (at, symbol) in symbols.iter().enumerate() {
+            let file = self.file_of_key(symbol).unwrap_or_default();
+            by_file.entry(file).or_default().push((at, symbol));
+        }
+        // Who loads a file can be most of the tree, so that is not kept for all of them at once.
+        let of_file = |(file, symbols): (String, Vec<(usize, &'a str)>)| {
+            let loaders = loads.knows(&file).then(|| loads.loaders_of([&file]));
             // In these a name is looked up, and a test cannot come upon one that it does not
             // have, other than by starting the program.
-            let file = self.file_of_key(symbol).unwrap_or_default();
             let is_resolved = matches!(Self::extension_of(&file), "rs" | "go")
                 || Self::C_FAMILY.contains(&Self::extension_of(&file));
-            found.is_empty().then_some(Untested {
-                symbol,
-                is_certain: is_resolved && !is_program,
-            })
+            let untested = |(at, symbol): (usize, &'a str)| {
+                let mut is_program = false;
+                let limit = Some((&*loads, loaders.as_ref()));
+                let found = self.walk(&nodes, [symbol], limit, true, &mut is_program);
+                let is_certain = is_resolved && !is_program;
+                found
+                    .is_empty()
+                    .then_some((at, Untested { symbol, is_certain }))
+            };
+            let found = symbols.into_par_iter().filter_map(untested);
+            found.collect::<Vec<_>>()
         };
-        symbols.par_iter().filter_map(untested).collect()
+        let mut found: Vec<_> = by_file.into_par_iter().flat_map(of_file).collect();
+        found.sort_unstable_by_key(|(at, _)| *at);
+        found.into_iter().map(|(_, untested)| untested).collect()
     }
 
     /// The tests that are met in going from these symbols to all that use them. With
@@ -81,7 +110,7 @@ impl AstIndex {
         &self,
         nodes: &HashMap<String, AstNode>,
         symbols: impl IntoIterator<Item = &'a str>,
-        loads: Option<&Loads>,
+        loads: Option<(&Loads, Option<&Loaders>)>,
         any: bool,
         is_program: &mut bool,
     ) -> BTreeSet<String> {
@@ -93,6 +122,15 @@ impl AstIndex {
         let mut served: HashSet<*const Vec<String>> = HashSet::new();
         let mut tests = BTreeSet::new();
         let is_test = |key: &str| nodes.get(key).is_some_and(|node| node.kind == "test");
+        // The names go on through a test that cannot run it, and it is only not an answer.
+        let (loads, limit) = loads.unzip();
+        let limit = loads.zip(limit.flatten());
+        let can_run = |key: &str| {
+            limit.is_none_or(|(loads, loaders)| {
+                let file = file_of.get(key);
+                file.is_none_or(|file| loads.can_run(loaders, file))
+            })
+        };
         let mut met: HashSet<Arc<str>> = HashSet::new();
         let mut waiting: Vec<Arc<str>> = Vec::new();
         for symbol in symbols {
@@ -134,7 +172,7 @@ impl AstIndex {
             {
                 waiting.push(owner.into());
             }
-            if is_test(&name) {
+            if is_test(&name) && can_run(&name) {
                 tests.insert(name.to_string());
             }
             if let (Some(loads), Some(node), Some(file)) =
@@ -169,7 +207,8 @@ impl AstIndex {
                         here.extend(all.flat_map(|(_, keys)| keys));
                     }
                 }
-                tests.extend(here.into_iter().filter(|key| is_test(key)).cloned());
+                let here = here.into_iter().filter(|key| is_test(key) && can_run(key));
+                tests.extend(here.cloned());
             }
             if any && !tests.is_empty() {
                 break;
@@ -202,7 +241,16 @@ impl AstIndex {
             file.is_some_and(|file| Self::is_test_path_or_file(&file))
         });
         let all: Vec<String> = of_test.into_iter().chain(in_test_file).collect();
-        self.tests_from(all.iter().map(String::as_str), None)
+        let loads = self.loads();
+        let files: BTreeSet<String> = all.iter().filter_map(|key| self.file_of_key(key)).collect();
+        let loaders = loads.loaders_of(&files);
+        let mut tests = self.tests_from(all.iter().map(String::as_str), None);
+        // By the names alone this was every test of a project in TypeScript.
+        tests.retain(|key| {
+            let file = self.file_of_key(key);
+            !file.is_some_and(|file| loads.loads_none(&loaders, &file))
+        });
+        tests
     }
 
     /// The symbols on whose lines a text is, comments and strings included. A line of no

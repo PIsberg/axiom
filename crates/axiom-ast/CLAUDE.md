@@ -586,6 +586,38 @@ everybody. Rules that are easy to lose:
 
 `tests/runs_on_load.rs` pins each, with what must not be selected beside it.
 
+**In JavaScript and TypeScript a test is left out when it does not load the changed file** (`src/loads/modules.rs`,
+#162). The graph goes by names, and `describe` is a call in every test of vitest and was a function in a script of
+Python: over 417 symbols of llm-fw, a change selected a median and a mean of 100% of its 5,113 tests. So
+`tests_reaching` asks `Loaders` as well, which is everybody who loads one of the changed files, however far away. Rules
+that are easy to lose:
+
+- **Only a test of which it is known what it loads is left out.** One with an `import()` or a `require` of something
+  that is put together, a glob, a package that no manifest declares or that loads files by itself
+  (`LOADS_BY_ITSELF`), a program or a thread that is not named, or `cwd()`, is `open`, and so is whoever loads such a
+  file. For those the names decide, as before. A new way to load a file belongs in `reach`, or a test is missed.
+- **A file that no test is known to load goes by the names too**, or a script that a test starts by a name it puts
+  together would have no test at all.
+- **A test that starts what it is told, and says `node` or `sh` somewhere, is open.** So is one that asks a server on
+  this machine and loads nothing that listens, and one that loads nothing of the project and talks to something.
+- **An import of types is no import**, unless `ts-jest`, `ts-node` or `tsd` is declared, which check the types of what
+  they load. `split('.')` is none either: read as a path it made every such file load the `index.ts` beside it.
+- **What a runner's configuration says is not loaded by the tests**, only the files that it sets up are.
+- **Strings that name a file count as loading it**, since reading one or starting it takes no import.
+
+`tests/what_a_script_test_loads.rs` pins these. Without the second half, the `open` ones, 8 of its 17 tests fail.
+
+Checked on 2026-12-29 against what really ran, not against the graph: each module of llm-fw noted the test file that
+loaded it while its unit tests ran. The 288 files whose tests can be left out loaded 7,556 modules, and the graph has
+every one. It also has all that the bundler esbuild puts together for each of the 416 test files, and for the 51 of six
+smaller projects. A change to one of the 417 symbols now selects a median of 41.3% of the tests, a mean of 39.1%, where
+the test files that load the changed file are a median of 21.9%.
+
+Then 14 functions of llm-fw, drawn from the 1,631 that TypeScript's own parser finds, were each made to throw. 13 of
+the changes broke something in the unit suite: 3,805 tests failed, 2,072 of them for one function, and 83 files did not
+load. `axiom affected` had all of them and listed 46.6% of the tests on average. No miss in 13 changes leaves room for
+one in up to 21% of them (95% confidence). The end-to-end tests were not run: for 13 of the 14 every one is selected.
+
 Judged against what ran (2026-12-27): of the 94,996 pairs of a function of networkx and a test that runs it, 2 are
 missing, and a change to one function selects 16.6% of the suite on average and 0.8% would do. It was 12.1% before what
 runs on load counted.
