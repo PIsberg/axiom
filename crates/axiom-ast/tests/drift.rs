@@ -252,6 +252,13 @@ fn a_saved_index_does_not_name_a_tree_outside_its_workspace() {
         assert_eq!(drift.len(), 1, "{root}: {drift:?}");
         let why = drift[0].unreadable.as_deref().unwrap_or_default();
         assert!(why.contains("outside the workspace"), "{root}: {drift:?}");
+
+        // Nor when the file is gone and the first change writes a new one.
+        std::fs::remove_file(&path).unwrap();
+        index.persist_symbol(&path, "app.py::app").expect("persist");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("app.py::app"), "{root}: {saved}");
+        assert!(!saved.contains("secret"), "{root}: {saved}");
     }
 }
 

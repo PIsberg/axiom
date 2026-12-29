@@ -179,9 +179,25 @@ fn what_is_no_repository_is_not_read_and_not_answered_for() {
 #[test]
 fn the_home_directory_is_not_read_though_it_is_a_repository() {
     let home = Dir::repository();
-    let env = [("HOME", home.0.as_path()), ("USERPROFILE", &home.0)];
-    let answers = ask(&home.0.join("src"), &env, &[search("return depth")]);
-    assert_refused(&answers[0], "axiom scan");
+    let refused = |home_is: &Path, started_in: &Path| {
+        let env = [("HOME", home_is), ("USERPROFILE", home_is)];
+        let answers = ask(started_in, &env, &[search("return depth")]);
+        assert_refused(&answers[0], "axiom scan");
+    };
+    refused(&home.0, &home.0.join("src"));
+    // Nor is one around it.
+    refused(&home.0.join("src"), &home.0.join("src/deep"));
+    // The settings can have another name for it than the system does.
+    #[cfg(unix)]
+    let (_other, same) = {
+        let other = Dir::new();
+        let link = other.0.join("home");
+        std::os::unix::fs::symlink(&home.0, &link).unwrap();
+        (other, link)
+    };
+    #[cfg(windows)]
+    let same = PathBuf::from(home.0.to_string_lossy().to_uppercase());
+    refused(&same, &home.0.join("src"));
 }
 
 /// Reading the tree for a question can be turned off, and that goes for the first one too.

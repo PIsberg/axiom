@@ -912,10 +912,14 @@ fn find_index_file() -> Option<std::path::PathBuf> {
 ///
 /// Nothing is read outside of a repository. A client can start its servers in the home
 /// directory or at the root of a disk, and there is no telling how much is below that. The
-/// same goes for a home directory that is itself in git, for the settings in it.
+/// same goes for a repository with the home directory in it, or that is one, for the settings
+/// there. Where that is not known nothing is read.
 fn repository_around(dir: &std::path::Path) -> Option<PathBuf> {
     let top = dir.ancestors().find(|dir| dir.join(".git").exists())?;
-    (std::env::home_dir().as_deref() != Some(top)).then(|| top.to_path_buf())
+    // Either can be named through a link, or in capitals on Windows.
+    let real = |path: &std::path::Path| path.canonicalize().unwrap_or(path.to_path_buf());
+    let home = real(&std::env::home_dir()?);
+    (!home.starts_with(real(top))).then(|| top.to_path_buf())
 }
 
 impl AxiomMcpServer {

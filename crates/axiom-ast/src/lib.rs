@@ -2693,7 +2693,8 @@ impl AstIndex {
     fn scanned_again(&self) -> std::io::Result<Self> {
         let index = Self::new();
         for (root, tree) in self.sources.read().unwrap().iter().flatten() {
-            if !tree.scip {
+            // One that a saved index names is not read on its word, and it was not before.
+            if !tree.scip && !tree.outside {
                 index.scan_directory(root)?;
             }
         }

@@ -1,6 +1,6 @@
 # axiom-core
 
-The MCP server. `src/mcp.rs` (2,472 lines) declares and dispatches every surface the agent sees:
+The MCP server. `src/mcp.rs` (2,476 lines) declares and dispatches every surface the agent sees:
 9 tools, 3 prompts, 3 resources. The CLI is not a separate code path; every subcommand constructs
 an `AxiomMcpServer` and calls these same functions, so a bug reproduced through
 `axiom blast-radius` is the bug an agent sees through `axiom_get_blast_radius`.
@@ -43,8 +43,8 @@ above it, which is why `new` goes by the git repository around that directory wh
 for `initialize`, and most sessions ask nothing. On 2026-12-29 two of 34 repositories on one machine had an index,
 and 1,173 transcripts had no call of an axiom tool outside of this repository.
 
-- **Only a repository is read**, and no home directory that is one. A client can start its servers at the root of a
-  disk.
+- **Only a repository is read**, and none that is the home directory or has it in it. A client can start its servers
+  at the root of a disk.
 - **Nothing is written for a question**, as in `catch_up`. The first mutation writes the index, and `persist_symbol`
   scans for it again: with its one symbol alone the next server took that for the whole repository, and what is in
   memory can have changes that are only staged.

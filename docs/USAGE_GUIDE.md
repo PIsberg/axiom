@@ -93,7 +93,7 @@ an index written by an axiom from before this was recorded, which one
 server reads the repository when the first question comes and keeps the result in
 memory. The first change that you record writes `.axiom/index.json` at the top of
 the repository, with all of it in there. Some servers have nothing to read: one that was
-started outside of a repository, or in a home directory that is one, or in a tree with no
+started outside of a repository, or in one that has the home directory in it, or in a tree with no
 language that axiom parses, or with `AXIOM_AUTO_REFRESH=off`. Their `axiom_search_regex`
 returns an `error` that says so, and never `matches_count: 0`, and a symbol that is not
 found comes with the same reason.
