@@ -3,7 +3,9 @@ use serde_json::json;
 
 #[tokio::test]
 async fn test_dense_symbolic_prompts_format() {
-    let server = AxiomMcpServer::new().unwrap();
+    // Not `new`, which goes by the repository around it. Whatever another test records in the
+    // index of that is then in this one as well.
+    let server = AxiomMcpServer::with_index(None).unwrap();
     server.seed_demo_workspace();
 
     // 1. axiom_review_patch should use dense ACTION / SYM format without conversational English filler
