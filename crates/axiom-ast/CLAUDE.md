@@ -613,6 +613,11 @@ every one. It also has all that the bundler esbuild puts together for each of th
 smaller projects. A change to one of the 417 symbols now selects a median of 41.3% of the tests, a mean of 39.1%, where
 the test files that load the changed file are a median of 21.9%.
 
+Then 14 functions of llm-fw, drawn from the 1,631 that TypeScript's own parser finds, were each made to throw. 13 of
+the changes broke something in the unit suite: 3,805 tests failed, 2,072 of them for one function, and 83 files did not
+load. `axiom affected` had all of them and listed 46.6% of the tests on average. No miss in 13 changes leaves room for
+one in up to 21% of them (95% confidence). The end-to-end tests were not run: for 13 of the 14 every one is selected.
+
 Judged against what ran (2026-12-27): of the 94,996 pairs of a function of networkx and a test that runs it, 2 are
 missing, and a change to one function selects 16.6% of the suite on average and 0.8% would do. It was 12.1% before what
 runs on load counted.

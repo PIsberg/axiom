@@ -74,26 +74,34 @@ impl AstIndex {
     /// Those of these symbols that no test leads to.
     pub fn untested<'a>(&self, symbols: &[&'a str]) -> Vec<Untested<'a>> {
         let loads = self.loads();
-        let files: BTreeSet<String> = symbols.iter().filter_map(|s| self.file_of_key(s)).collect();
-        let loaders = files.into_par_iter().filter(|file| loads.knows(file));
-        let loaders = loaders.map(|file| (loads.loaders_of([&file]), file));
-        let loaders: HashMap<String, Loaders> = loaders.map(|(by, file)| (file, by)).collect();
         let nodes = self.nodes.read().unwrap();
-        let untested = |symbol: &&'a str| {
-            let mut is_program = false;
+        let mut by_file: BTreeMap<String, Vec<(usize, &'a str)>> = BTreeMap::new();
+        for (at, symbol) in symbols.iter().enumerate() {
             let file = self.file_of_key(symbol).unwrap_or_default();
-            let limit = Some((&*loads, loaders.get(&file)));
-            let found = self.walk(&nodes, [*symbol], limit, true, &mut is_program);
+            by_file.entry(file).or_default().push((at, symbol));
+        }
+        // Who loads a file can be most of the tree, so that is not kept for all of them at once.
+        let of_file = |(file, symbols): (String, Vec<(usize, &'a str)>)| {
+            let loaders = loads.knows(&file).then(|| loads.loaders_of([&file]));
             // In these a name is looked up, and a test cannot come upon one that it does not
             // have, other than by starting the program.
             let is_resolved = matches!(Self::extension_of(&file), "rs" | "go")
                 || Self::C_FAMILY.contains(&Self::extension_of(&file));
-            found.is_empty().then_some(Untested {
-                symbol,
-                is_certain: is_resolved && !is_program,
-            })
+            let untested = |(at, symbol): (usize, &'a str)| {
+                let mut is_program = false;
+                let limit = Some((&*loads, loaders.as_ref()));
+                let found = self.walk(&nodes, [symbol], limit, true, &mut is_program);
+                let is_certain = is_resolved && !is_program;
+                found
+                    .is_empty()
+                    .then_some((at, Untested { symbol, is_certain }))
+            };
+            let found = symbols.into_par_iter().filter_map(untested);
+            found.collect::<Vec<_>>()
         };
-        symbols.par_iter().filter_map(untested).collect()
+        let mut found: Vec<_> = by_file.into_par_iter().flat_map(of_file).collect();
+        found.sort_unstable_by_key(|(at, _)| *at);
+        found.into_iter().map(|(_, untested)| untested).collect()
     }
 
     /// The tests that are met in going from these symbols to all that use them. With

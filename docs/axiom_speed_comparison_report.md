@@ -58,9 +58,9 @@ Blast-radius selection across many symbols, from
 | | Tree A (sample of 60) | Tree B (all 2,155) |
 |---|---|---|
 | Source files | 3,398 | 166 |
-| Suite | 11,427 tests | 708 tests |
-| Reach at least one test | 54 of 60 asked | 548 of 2,155 |
-| Tests selected | mean 69.7, median 7, max 1,037 | mean 6.2, median 3, max 117 |
+| Suite | 11,427 tests | 709 tests |
+| Reach at least one test | 54 of 60 asked | 551 of 2,155 |
+| Tests selected | mean 69.7, median 7, max 1,037 | mean 6.1, median 3, max 117 |
 | Pruned | mean 99.4%, median 99.9% | mean 99.1%, median 99.6% |
 | Mean pairwise Jaccard | 0.01 | below 0.01 |
 

@@ -275,18 +275,20 @@ pub(super) fn is_for_browsers(config: &str) -> bool {
 fn aliased(config: &str) -> Vec<&str> {
     let mut found = Vec::new();
     for key in ["alias", "moduleNameMapper", "\"paths\""] {
-        for (at, _) in config.match_indices(key) {
-            let rest = &config[at + key.len()..];
-            let rest = &rest[..rest.floor_char_boundary(4_000)];
+        let mut rest = config;
+        // What was read is not read again, or a file with the word all over it is read once for
+        // each of them.
+        while let Some((_, after)) = rest.split_once(key) {
             let mut depth = 0_i32;
-            let end = rest.char_indices().find(|(_, c)| {
+            let end = after.char_indices().find(|(_, c)| {
                 depth += i32::from(matches!(c, '{' | '[' | '('))
                     - i32::from(matches!(c, '}' | ']' | ')'));
                 depth < 0 || depth == 0 && matches!(c, '}' | ']' | ')')
             });
-            let rest = &rest[..end.map_or(rest.len(), |(end, _)| end)];
+            let (here, next) = after.split_at(end.map_or(after.len(), |(end, _)| end));
             let in_name = |c: char| c.is_alphanumeric() || matches!(c, '@' | '/' | '_' | '-' | '.');
-            found.extend(rest.split(|c| !in_name(c)).filter(|name| !name.is_empty()));
+            found.extend(here.split(|c| !in_name(c)).filter(|name| !name.is_empty()));
+            rest = next;
         }
     }
     found
@@ -886,4 +888,23 @@ fn first_word(line: &str) -> &str {
 
 fn extension(path: &str) -> &str {
     AstIndex::extension_of(path)
+}
+
+#[cfg(test)]
+mod aliases {
+    use super::aliased;
+
+    #[test]
+    fn the_names_are_read_and_each_part_once() {
+        let config =
+            "alias: { a: './b', c: { alias: ['d'] } }, plugins: [e], \"paths\": { \"f/*\": [] }";
+        let names = aliased(config);
+        for name in ["a", "./b", "c", "d", "f/"] {
+            assert!(names.contains(&name), "{name} in {names:?}");
+        }
+        assert!(!names.contains(&"e"), "{names:?}");
+        // One that is never closed goes on to the end, and is not begun again on the way.
+        let open = "alias a { ".repeat(1_000);
+        assert!(aliased(&open).len() <= 2_000);
+    }
 }

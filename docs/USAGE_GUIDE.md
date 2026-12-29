@@ -246,10 +246,10 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 test, its class.
 
 Measured on this repository on 2026-12-29 with
-`.github/scripts/blast_radius_stats.py`, 2155 non-test symbols against 708 tests at
-depth 1: 548 symbols reach at least one test, and those select a mean of 6.2 and
+`.github/scripts/blast_radius_stats.py`, 2155 non-test symbols against 709 tests at
+depth 1: 551 symbols reach at least one test, and those select a mean of 6.1 and
 a median of 3, pruning a mean of 99.1% and a median of 99.6%. Mean pairwise
-Jaccard overlap between two symbols' answers is below 0.01. The 1,607 symbols that reach
+Jaccard overlap between two symbols' answers is below 0.01. The 1,604 symbols that reach
 no test are the honest answer for what nothing exercises directly, not a claim that
 changing one is safe.
 
