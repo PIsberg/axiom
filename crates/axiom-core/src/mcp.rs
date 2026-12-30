@@ -986,7 +986,7 @@ fn find_index_file() -> Option<std::path::PathBuf> {
 /// directory or at the root of a disk, and there is no telling how much is below that. The
 /// same goes for a repository with the home directory in it, or that is one, for the settings
 /// there. Where that is not known nothing is read.
-fn repository_around(dir: &std::path::Path) -> Option<PathBuf> {
+pub(crate) fn repository_around(dir: &std::path::Path) -> Option<PathBuf> {
     let top = dir.ancestors().find(|dir| dir.join(".git").exists())?;
     // Either can be named through a link, or in capitals on Windows.
     let home = std::env::home_dir()?.canonicalize().ok()?;

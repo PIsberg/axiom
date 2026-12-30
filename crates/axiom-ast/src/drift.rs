@@ -209,6 +209,16 @@ impl AstIndex {
         Ok(())
     }
 
+    /// Become the index of the tree at `root`, with nothing left of what this one held.
+    pub fn read_anew(&self, root: &Path) -> std::io::Result<()> {
+        let fresh = Self::new();
+        fresh.scan_directory(root)?;
+        // The file is the one that was read, and no news.
+        *fresh.saved_as.write().unwrap() = *self.saved_as.read().unwrap();
+        self.replace_with(fresh);
+        Ok(())
+    }
+
     /// Take the index at `path` as known without reading it, so that only what
     /// is written there from now on is news.
     pub fn disregard(&self, path: &Path) {

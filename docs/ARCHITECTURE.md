@@ -398,7 +398,8 @@ and says why there is nothing.
 
 The index records a hash of every file it was made from, and the server compares
 them with the tree before each request. When something changed it scans again, in
-memory: only `axiom scan` and mutations write `index.json`. When it cannot, as
+memory: only `axiom scan` and mutations write `index.json`. An index from an axiom that
+did not record this yet is not trusted, and its repository is read again. When it cannot, as
 with an index that came from SCIP, the answer carries `index_stale` with the
 reason and the files. Listing the tree is most of what that comparison costs,
 and it is paid by every request: 130 to 170 ms on 3,314 files, against 14 to 26 ms

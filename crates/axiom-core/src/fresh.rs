@@ -6,7 +6,7 @@
 //! write the index: it may be under version control, and a question is not a
 //! reason to change it.
 
-use crate::mcp::AxiomMcpServer;
+use crate::mcp::{AxiomMcpServer, repository_around};
 use axiom_ast::{AstIndex, Drift};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -35,14 +35,18 @@ impl AxiomMcpServer {
     fn read_what_changed(&self) -> Result<Option<Value>, String> {
         self.read_workspace()?;
 
-        let Some(drift) = self.ast_index.drift() else {
-            return Ok(Some(json!({
-                "reason": "this index was written by an older axiom and does not say which files it was made from, so whether they have changed since is not known. Run 'axiom scan' in the workspace.",
-            })));
-        };
         let nothing = || {
             let why = self.nothing_to_go_by();
             why.map(|why| json!({ "reason": why }))
+        };
+        let Some(drift) = self.ast_index.drift() else {
+            let why_not = match self.read_in_place_of_an_old_index() {
+                Ok(()) => return Ok(nothing()),
+                Err(why_not) => why_not,
+            };
+            return Ok(Some(json!({
+                "reason": format!("this index was written by an older axiom and does not say which files it was made from, so whether they have changed since is not known. It was not made again, because {why_not}. Run 'axiom scan' in the workspace."),
+            })));
         };
         if drift.is_empty() {
             return Ok(nothing());
@@ -146,6 +150,39 @@ impl AxiomMcpServer {
                 root.display()
             )
         })
+    }
+
+    /// Read the workspace in place of an index that does not say what it was made from, or say
+    /// why not.
+    ///
+    /// Such an index is from before the end of 2026. No tool scans, so whoever had one was
+    /// answered from the code of the day it was written, for as long as nobody ran a command
+    /// that the answer named: four months, in the repository this was found in.
+    fn read_in_place_of_an_old_index(&self) -> Result<(), String> {
+        if !may_read_the_tree() {
+            return Err("AXIOM_AUTO_REFRESH is off".to_string());
+        }
+        // The same goes for it as for one that nobody has scanned.
+        let workspace = self.axiom_dir().parent();
+        let Some(workspace) = workspace.filter(|dir| repository_around(dir).is_some()) else {
+            return Err("it is in no git repository, or in one with the home directory".into());
+        };
+        // What joins a member to its type in the keys of a SCIP index, and in no key of a
+        // parser at that time.
+        if self
+            .ast_index
+            .symbol_paths()
+            .iter()
+            .any(|key| key.contains('#'))
+        {
+            return Err(
+                "it looks like one from a SCIP file, which only its indexer can make".into(),
+            );
+        }
+        let mut read = Ok(());
+        let scan = || read = self.ast_index.read_anew(workspace);
+        self.noting_what_goes(|| self.without_staged(scan));
+        read.map_err(|e| format!("{} could not be read: {e}", workspace.display()))
     }
 
     /// Why there is nothing here to answer from, when there is not. That something is not

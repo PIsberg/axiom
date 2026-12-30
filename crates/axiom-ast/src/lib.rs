@@ -394,6 +394,16 @@ struct PersistedIndex {
     recorded: BTreeSet<String>,
 }
 
+impl PersistedIndex {
+    /// One that was made from nothing, and says so.
+    fn empty() -> Self {
+        Self {
+            sources: Some(BTreeMap::new()),
+            ..Default::default()
+        }
+    }
+}
+
 /// The directory an index file is about: the parent of its `.axiom`, or the one
 /// it lies in when it is not under a `.axiom`.
 fn workspace_of(index: &Path) -> PathBuf {
@@ -2591,10 +2601,7 @@ impl AstIndex {
     /// is written next would replace it.
     fn payload_to_update(path: &Path) -> std::io::Result<PersistedIndex> {
         match Self::load_payload(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PersistedIndex {
-                sources: Some(BTreeMap::new()),
-                ..Default::default()
-            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PersistedIndex::empty()),
             read => read,
         }
     }
@@ -2610,7 +2617,8 @@ impl AstIndex {
     ///
     /// Where there is no index file yet, one of the whole tree is written first. A server
     /// that read a repository nobody had scanned left an index of one symbol behind
-    /// otherwise, and the next one took that for the whole repository.
+    /// otherwise, and the next one took that for the whole repository. The same goes for a
+    /// file that does not say what it was made from, when this index does.
     pub fn persist_symbol(&self, file_path: &Path, symbol: &str) -> std::io::Result<PathBuf> {
         let abs_path = if file_path.is_absolute() {
             file_path.to_path_buf()
@@ -2631,10 +2639,14 @@ impl AstIndex {
         let _lock = IndexLock::acquire(&abs_path).map_err(|e| explain_denied(&abs_path, e))?;
 
         let up_to_date = !self.is_behind(&abs_path);
-        if !abs_path.exists() {
-            self.scanned_again()?.save_locked(abs_path.clone())?;
-        }
         let mut payload = Self::payload_to_update(&abs_path)?;
+        let is_known = |sources: &Sources<PathBuf>| sources.as_ref().is_some_and(|s| !s.is_empty());
+        let is_undated = payload.sources.is_none() && is_known(&self.sources.read().unwrap());
+        if is_undated || !abs_path.exists() {
+            let all = self.scanned_again()?;
+            all.write_over(PersistedIndex::empty(), abs_path.clone())?;
+            payload = Self::payload_to_update(&abs_path)?;
+        }
 
         payload.format_version = INDEX_FORMAT_VERSION;
         if self.recorded.read().unwrap().contains(symbol) {
@@ -2685,8 +2697,6 @@ impl AstIndex {
 
     /// Write this index to `abs_path`, for who holds the lock of that file.
     fn save_locked(&self, abs_path: PathBuf) -> std::io::Result<PathBuf> {
-        let up_to_date = !self.is_behind(&abs_path);
-
         // Merge over whatever is on disk now rather than replacing it. Another
         // agent may have recorded a symbol since this process loaded, and
         // writing this view whole would take that symbol with it. Removals this
@@ -2695,11 +2705,20 @@ impl AstIndex {
         //
         // A file that does not parse holds nothing to merge with, and a scan is
         // how it is repaired. One that could not be read at all may be fine.
-        let mut payload = match Self::payload_to_update(&abs_path) {
+        let payload = match Self::payload_to_update(&abs_path) {
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => PersistedIndex::default(),
             read => read?,
         };
+        self.write_over(payload, abs_path)
+    }
 
+    /// Write this index to `abs_path`, with what is in `payload` and not in this one.
+    fn write_over(
+        &self,
+        mut payload: PersistedIndex,
+        abs_path: PathBuf,
+    ) -> std::io::Result<PathBuf> {
+        let up_to_date = !self.is_behind(&abs_path);
         for symbol in self.forgotten_symbols.read().unwrap().iter() {
             payload.nodes.remove(symbol);
         }

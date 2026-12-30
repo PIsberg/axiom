@@ -86,8 +86,10 @@ from before the change, and carries a field that says so:
 Treat anything such an answer says about a file it names as unknown. The other
 reasons are that nothing is indexed, `AXIOM_AUTO_REFRESH=off`, a tree that cannot be read, an index that
 was scanned from a directory outside its workspace, which is not read again, and
-an index written by an axiom from before this was recorded, which one
-`axiom scan` settles.
+an index written by an axiom from before this was recorded, where the repository could
+not be read in its place. That one is in no git repository, or came from a SCIP file, and
+one `axiom scan` settles it. In a git repository such an old index is not answered from:
+the repository is read again, in memory, and the first change you record replaces the file.
 
 **You need not scan first.** Started in a git repository that has no index, the
 server reads the repository when the first question comes and keeps the result in

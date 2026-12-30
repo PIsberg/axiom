@@ -99,7 +99,12 @@ server went on answering with a function that had been deleted, with nothing to 
   a reason to change it. Mutations and `axiom scan` write it.
 - **An answer it could not bring up to date says so**, in `index_stale` with a reason and the changed
   files: a tree a SCIP indexer read (a scan would replace what the compiler resolved), one that cannot
-  be read, `AXIOM_AUTO_REFRESH=off`, or an index from before the files it was made from were recorded.
+  be read, `AXIOM_AUTO_REFRESH=off`, or an index from before the files it was made from were recorded
+  that is in no repository.
+- **An index that does not say what it was made from is made again**, in memory (`read_in_place_of_an_old_index`). It
+  was answered from with `index_stale` and the advice to run `axiom scan`, which no tool does. The index of
+  async-test-lib was of August until 2026-12-30, and so was each answer about it. `persist_symbol` replaces such a file
+  as a whole: with one symbol added to it, it would go on not saying it.
 - **A symbol that is gone is not one nobody had heard of.** `gone` remembers when each symbol left the
   index, so a test run from before that does not attest it.
 - **Staged changes come off before a scan and go back on after**, or a rollback would restore the text

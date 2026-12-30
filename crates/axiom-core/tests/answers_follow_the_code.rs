@@ -236,3 +236,54 @@ async fn an_index_that_cannot_be_brought_up_to_date_says_so() {
     let reason = answer["index_stale"]["reason"].as_str().expect("a reason");
     assert!(reason.contains("axiom scan"), "{reason}");
 }
+
+/// An index from an axiom of last summer does not say which files it was made from. It was
+/// answered from as it is, with the advice to run a command that no tool runs: in the
+/// repository this was found in that was the code of four months ago.
+#[tokio::test]
+async fn an_index_that_does_not_say_what_it_was_made_from_is_made_again() {
+    let ws = Workspace::new();
+    std::fs::create_dir(ws.0.join(".git")).unwrap();
+    let raw = std::fs::read_to_string(ws.index()).unwrap();
+    let mut old: Value = serde_json::from_str(&raw).unwrap();
+    old.as_object_mut().unwrap().remove("sources");
+    // The oldest format has no files in it, so what is in none can be anything.
+    let bare = old["nodes"].clone();
+
+    for old in [&old, &bare] {
+        ws.write("lib.py", LIB);
+        std::fs::write(ws.index(), old.to_string()).unwrap();
+        ws.write("lib.py", "def other():\n    return 1\n");
+        let server = ws.server();
+        let answer = query(&server, "other").await;
+        assert_eq!(answer["symbol_path"], "lib.py::other", "{answer}");
+        assert!(answer.get("index_stale").is_none(), "{answer}");
+        let gone = query(&server, "below").await;
+        assert!(gone["error"].is_string(), "{gone}");
+        // A question is no reason to change the file.
+        let saved = std::fs::read_to_string(ws.index()).unwrap();
+        assert_eq!(saved, old.to_string());
+        // And it follows the code from there on.
+        ws.write("lib.py", "def third():\n    return 1\n");
+        assert_eq!(query(&server, "third").await["kind"], "function");
+
+        // The first change leaves one that says it, with nothing in it of what is gone.
+        let change = json!({"node_id": "n", "symbol_path": "third", "content": "def third(): ..."});
+        let changed = call(&server, "axiom_apply_mutation", change).await;
+        assert_eq!(changed["status"], "APPLIED", "{changed}");
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(ws.index()).unwrap()).expect("json");
+        assert!(saved["sources"]["."].is_object(), "{}", saved["sources"]);
+        let mut symbols: Vec<&String> = saved["nodes"].as_object().unwrap().keys().collect();
+        symbols.sort();
+        assert_eq!(symbols, ["lib.py::third", "test_lib.py::test_target"]);
+    }
+
+    // A compiler's index is worth more than what a scan would put in its place.
+    let mut by_scip = old.clone();
+    by_scip["nodes"]["com.example.Gate#isOpen"] = by_scip["nodes"]["lib.py::target"].clone();
+    std::fs::write(ws.index(), by_scip.to_string()).unwrap();
+    let answer = query(&ws.server(), "com.example.Gate#isOpen").await;
+    let reason = answer["index_stale"]["reason"].as_str().expect("a reason");
+    assert!(reason.contains("axiom scan"), "{reason}");
+}
