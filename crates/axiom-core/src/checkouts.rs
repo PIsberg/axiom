@@ -11,7 +11,7 @@
 use crate::mcp::{AxiomMcpServer, workspace_around};
 use axiom_ast::real_path;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
 
 /// Every checkout of one repository that is there.
@@ -28,36 +28,93 @@ fn top_of(dir: &Path) -> Option<PathBuf> {
     Some(top.to_path_buf())
 }
 
+/// Whether the disk may be asked about a path that a call or a file names. On Windows one can
+/// be on another machine, and to look at it logs the user in there. So it has to be on a drive,
+/// or on the share that `own` is on, which is one that the user works on.
+fn may_be_looked_at(path: &Path, own: &Path) -> bool {
+    let place = |path: &Path| match path.components().next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
+            Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => {
+                Some([host, share].map(|part| part.to_ascii_lowercase()))
+            }
+            _ => Some([prefix.as_os_str().to_ascii_lowercase(), Default::default()]),
+        },
+        _ => None,
+    };
+    let there = place(path);
+    there.is_none() || there == place(own)
+}
+
 /// A path that git wrote into a file, from where it wrote it.
 fn said_in(file: &Path, before: &str) -> Option<PathBuf> {
     let text = std::fs::read_to_string(file).ok()?;
     let path = text.trim().strip_prefix(before)?.trim();
-    Some(file.parent()?.join(path))
+    let path = file.parent()?.join(path);
+    may_be_looked_at(&path, file).then_some(path)
+}
+
+/// Where the checkout of a submodule is, by what git keeps of it. For any other repository that
+/// is not written down.
+fn checkout_in_config(git_dir: &Path) -> Option<PathBuf> {
+    let said = |name: &str| {
+        let text = std::fs::read_to_string(git_dir.join(name)).ok()?;
+        let mut values = text.lines().filter_map(|line| line.split_once('='));
+        let (_, path) = values.find(|(name, _)| name.trim() == "worktree")?;
+        let path = git_dir.join(path.trim().trim_matches('"'));
+        may_be_looked_at(&path, git_dir).then(|| real_path(&path))
+    };
+    // The first is where it goes once a worktree has settings of its own.
+    ["config.worktree", "config"].into_iter().find_map(said)
+}
+
+/// The directory of git that all checkouts of the repository at `top` share, when what git
+/// keeps there knows this one too. What `top` says itself is not enough: it can have come with
+/// an archive, and name any repository of the machine.
+fn shared_by(top: &Path) -> Option<PathBuf> {
+    let link = top.join(".git");
+    let Some(own) = said_in(&link, "gitdir:") else {
+        return Some(link);
+    };
+    let own = real_path(&own);
+    let Some(shared) = said_in(&own.join("commondir"), "") else {
+        return (checkout_in_config(&own)? == top).then_some(own);
+    };
+    let shared = real_path(&shared);
+    let back = said_in(&own.join("gitdir"), "")?;
+    let is_kept_there = own.parent() == Some(&shared.join("worktrees"));
+    (is_kept_there && real_path(&back) == link).then_some(shared)
 }
 
 impl Checkouts {
     /// Those of the repository with a checkout at `top`, as git keeps them: a worktree has a
     /// file that leads to its directory in `worktrees` of the main one, and that leads back.
     fn with(top: &Path) -> Self {
-        let own = top.join(".git");
-        let own = said_in(&own, "gitdir:").unwrap_or(own);
-        let common = said_in(&own.join("commondir"), "").map(|dir| real_path(&dir));
-        let main = match &common {
-            None => Some(top.to_path_buf()),
-            Some(common) if common.ends_with(".git") => common.parent().map(Path::to_path_buf),
-            Some(_) => None,
+        let Some(shared) = shared_by(top) else {
+            return Self {
+                main: Some(top.to_path_buf()),
+                linked: Vec::new(),
+            };
         };
-        let worktrees = std::fs::read_dir(common.unwrap_or(own).join("worktrees"));
-        let mut linked: Vec<PathBuf> = worktrees
+        let main = if shared.ends_with(".git") {
+            shared.parent().map(Path::to_path_buf)
+        } else {
+            checkout_in_config(&shared).filter(|main| shared_by(main).as_ref() == Some(&shared))
+        };
+        let worktrees = shared.join("worktrees");
+        let mut linked: Vec<PathBuf> = std::fs::read_dir(&worktrees)
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|entry| {
-                let link = said_in(&entry.path().join("gitdir"), "")?;
+                // A link here leads to what another repository keeps.
+                let kept = real_path(&entry.path());
+                (kept == worktrees.join(entry.file_name())).then_some(())?;
+                let link = said_in(&kept.join("gitdir"), "")?;
                 // One that somebody removed by hand is still listed, and something else can be
                 // where it was.
                 let back = said_in(&link, "gitdir:")?;
-                (real_path(&back) == real_path(&entry.path())).then_some(())?;
+                (real_path(&back) == kept).then_some(())?;
                 Some(real_path(link.parent()?))
             })
             .collect();
@@ -151,6 +208,12 @@ impl AxiomMcpServer {
         if !dir.is_absolute() {
             return Err(refused(format!(
                 "workspace must be an absolute path, got {workspace:?}. This server was started in {}.",
+                shown(&own)
+            )));
+        }
+        if !may_be_looked_at(&dir, &own) {
+            return Err(refused(format!(
+                "{workspace:?} is not on a drive of this machine, and was not looked at. Name the directory by its drive. This server was started in {}.",
                 shown(&own)
             )));
         }

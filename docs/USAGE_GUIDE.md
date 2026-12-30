@@ -117,7 +117,11 @@ checkout, a call without `workspace` is then refused where the wrong checkout wo
 `axiom_apply_mutation` with `write_source`, `axiom_run_tests` and `axiom_affected_tests`. The
 refusal has the checkouts in `workspaces`, and nothing was done. To work in the main checkout,
 name that one. A directory that is in no checkout of the repository is refused as well, and
-nothing is read there. Resources and prompts take no `workspace` and are about the checkout that
+nothing is read there. What counts is what git keeps of the checkouts, and not what the `.git`
+of a directory says about itself. So one that was made with `git init --separate-git-dir` is
+taken to be the only checkout. On Windows a path that is not on a drive, such as
+`\\host\share\shop`, is refused before anything looks at it, because that would log you in
+there. The share that the server was started on is allowed. Resources and prompts take no `workspace` and are about the checkout that
 the server was started in.
 
 ---

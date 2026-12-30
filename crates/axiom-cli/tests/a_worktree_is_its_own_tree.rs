@@ -17,7 +17,8 @@ const GATE: &str = "def gate(by):\n    return by\n";
 struct Repo(PathBuf);
 
 impl Repo {
-    fn new() -> Self {
+    /// The same files with nothing of git, as an archive has them.
+    fn unpacked() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!("axiom-worktree-{}-{n}", std::process::id()));
@@ -26,6 +27,11 @@ impl Repo {
         let repo = Self(dir);
         repo.write("src/gate.py", GATE);
         repo.write(".gitignore", "ignored/\n.axiom/\n");
+        repo
+    }
+
+    fn new() -> Self {
+        let repo = Self::unpacked();
         git(&repo.0, &["init", "-q"]);
         repo.commit(&repo.0);
         repo
@@ -350,4 +356,142 @@ fn what_the_server_has_read_is_no_other_checkout() {
         .as_str()
         .unwrap_or_else(|| panic!("{answer}"));
     assert!(error.contains("checkout"), "{error}");
+}
+
+/// Make `at` a link to the directory `to`. On Windows a junction, which unlike a symbolic
+/// link takes no privilege to make.
+fn link(to: &Path, at: &Path) {
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, at).expect("link");
+    #[cfg(windows)]
+    {
+        // To mklink a slash starts an option.
+        let plain = |path: &Path| path.to_string_lossy().replace('/', "\\");
+        let made = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([plain(at), plain(to)])
+            .output()
+            .expect("run mklink");
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+/// An archive can have a `.git` in it that names any repository of the machine it is unpacked
+/// on. What is in the checkouts of that one was handed out as if they were those of this.
+#[test]
+fn a_directory_that_names_a_repository_is_no_checkout_of_it() {
+    let other = Repo::new();
+    git(
+        &other.0,
+        &["worktree", "add", "-q", "-b", "one", ".agents/one"],
+    );
+    let worktree = other.0.join(".agents/one");
+    for dir in [&other.0, &worktree] {
+        std::fs::write(dir.join("src/secret.py"), "NEEDLE = 1\n").unwrap();
+    }
+    let theirs = other.0.join(".git");
+    let named = theirs.to_string_lossy().replace('\\', "/");
+    let leads_to = |to: &str| (".git", format!("gitdir: {to}\n"));
+    let ways: [(&[_], &[_]); 7] = [
+        (&[leads_to(&named)], &[]),
+        (&[leads_to(&format!("{named}/worktrees/one"))], &[]),
+        (&[(".git/commondir", named.clone())], &[]),
+        (
+            &[
+                leads_to("kept"),
+                ("kept/gitdir", "../.git\n".to_string()),
+                ("kept/commondir", named.clone()),
+            ],
+            &[],
+        ),
+        (&[], &[(".git", theirs.clone())]),
+        (&[], &[(".git/worktrees", theirs.join("worktrees"))]),
+        // On Windows this is on another machine, and is not looked for.
+        (&[leads_to("//host.invalid/share/.git")], &[]),
+    ];
+    for (files, links) in ways {
+        let unpacked = Repo::unpacked();
+        for (name, text) in files {
+            unpacked.write(name, text);
+        }
+        for (at, to) in links {
+            link(to, &unpacked.0.join(at));
+        }
+        for dir in [&other.0, &worktree] {
+            let search = in_workspace(json!({"query": "NEEDLE"}), dir);
+            let answer = ask(&unpacked.0, "axiom_search_regex", search);
+            let error = answer["error"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{files:?} {links:?}: {answer}"));
+            assert!(error.contains("checkout"), "{error}");
+            // Nor is it told where they are.
+            let told = answer.get("workspaces");
+            assert!(told.is_none(), "{files:?} {links:?}: {answer}");
+        }
+        // It is one directory, so nothing has to be asked about it.
+        let affected = ask(&unpacked.0, "axiom_search_regex", json!({"query": "gate"}));
+        assert_eq!(affected["matches_count"], 1, "{affected}");
+    }
+}
+
+/// The directory of git that belongs to a submodule is in that of the repository around it.
+#[test]
+fn a_submodule_has_worktrees_of_its_own() {
+    let (part, whole) = (Repo::new(), Repo::new());
+    let from = part.0.to_string_lossy().replace('\\', "/");
+    let add = ["-c", "protocol.file.allow=always", "submodule", "--quiet"];
+    git(&whole.0, &[&add[..], &["add", &from, "part"]].concat());
+    let module = whole.0.join("part");
+    git(&module, &["config", "core.autocrlf", "false"]);
+    std::fs::write(module.join("src/gate.py"), GATE).unwrap();
+    git(
+        &module,
+        &["worktree", "add", "-q", "-b", "one", "../ignored/one"],
+    );
+    let worktree = whole.0.join("ignored/one");
+    for (here, there) in [(&module, &worktree), (&worktree, &module)] {
+        let written = ask(
+            here,
+            "axiom_apply_mutation",
+            in_workspace(change("return by + 1"), there),
+        );
+        assert_eq!(written["status"], "WRITTEN", "{here:?}: {written}");
+        assert!(is_about(&written, there), "{written}");
+        let read = |dir: &Path| std::fs::read_to_string(dir.join("src/gate.py")).unwrap();
+        assert!(read(there).contains("by + 1"), "{here:?}");
+        assert_eq!(read(here), GATE, "{here:?}");
+        std::fs::write(there.join("src/gate.py"), GATE).unwrap();
+    }
+    // The repository around it is another one.
+    let search = in_workspace(json!({"query": "gate"}), &whole.0);
+    let answer = ask(&module, "axiom_search_regex", search);
+    let error = answer["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{answer}"));
+    assert!(error.contains("checkout"), "{error}");
+}
+
+/// Windows logs in to a machine that a path names as soon as somebody looks at the path, and a
+/// call can have any path in it.
+#[test]
+fn a_path_to_another_machine_is_not_looked_at() {
+    let repo = Repo::new();
+    for named in [
+        r"\\host.invalid\share",
+        "//host.invalid/share/src",
+        r"\\?\UNC\host.invalid\share",
+        r"\\?\GLOBALROOT\Device\Mup\host.invalid\share",
+        r"\\.\pipe\gate",
+    ] {
+        let search = json!({"query": "gate", "workspace": named});
+        let answer = ask(&repo.0, "axiom_search_regex", search);
+        let error = answer["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{named}: {answer}"));
+        // Anywhere else these are the names of directories, and there are none of those.
+        if cfg!(windows) {
+            assert!(error.contains("not on a drive"), "{named}: {error}");
+        }
+    }
 }

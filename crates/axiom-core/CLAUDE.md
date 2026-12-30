@@ -55,6 +55,13 @@ server for that checkout, which `others` keeps.
   verdict on a tree goes in there.
 - **Only a checkout of the same repository is read**, by the links that git keeps in both directions. A path in a call is
   no reason to read any directory of the machine.
+- **What the `.git` of a directory says about itself proves nothing.** It can have come with an archive. A `.git` file
+  that named another repository of the machine, a `commondir` in it, or a link in place of `worktrees` made the checkouts
+  of that one ours: they were listed, and read when a call named them. `shared_by` takes only what git's own directory
+  confirms: the `gitdir` that it keeps for a worktree, or `core.worktree` of a submodule. Where nothing does, as after
+  `git init --separate-git-dir`, the directory is the only checkout.
+- **A path on another machine is refused before the disk is asked** (`may_be_looked_at`). Windows logs the user in to
+  `\\host\share` as soon as somebody looks whether it is there, and both a call and a `.git` file can name one.
 - **The commands of the CLI go by where they are started.** Those that go through `tools/call` are none of the three.
 
 `read_unscanned` in `src/fresh.rs` reads it when the first request comes, and not at the start: a client waits
