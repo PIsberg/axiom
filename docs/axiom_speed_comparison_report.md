@@ -56,11 +56,11 @@ Tree A unless noted.
 Blast-radius selection across many symbols, from
 `.github/scripts/blast_radius_stats.py` at depth 1, Tree A on 2026-12-29 and Tree B on 2026-12-30:
 
-| | Tree A (sample of 60) | Tree B (all 2,438) |
+| | Tree A (sample of 60) | Tree B (all 2,439) |
 |---|---|---|
 | Source files | 3,398 | 178 |
 | Suite | 11,427 tests | 786 tests |
-| Reach at least one test | 54 of 60 asked | 614 of 2,438 |
+| Reach at least one test | 54 of 60 asked | 615 of 2,439 |
 | Tests selected | mean 69.7, median 7, max 1,037 | mean 6.2, median 3, max 124 |
 | Pruned | mean 99.4%, median 99.9% | mean 99.2%, median 99.6% |
 | Mean pairwise Jaccard | 0.01 | below 0.01 |
@@ -112,7 +112,7 @@ percentage and predict nothing. At 0.01 on Tree A, two symbols' answers are
 almost disjoint.
 
 **Symbols that reach no test are not a defect and not a pass.** 1,824 of Tree B's
-2,438 reach nothing at depth 1. For a private helper nothing exercises directly
+2,439 reach nothing at depth 1. For a private helper nothing exercises directly
 that is the honest answer. It is not a statement that changing it is safe.
 
 **Zero-clone setup is not free, it is prepaid.** Querying a running server does
