@@ -285,6 +285,8 @@ async fn a_link_is_no_way_to_a_file_that_is_left_out() {
             b"{\"key\": \"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0NEEDLE\"}\n",
         ),
         ("tool", b"def tool():\n    return 'NEEDLE'\n"),
+        (".gitignore", b"/local.txt\n"),
+        ("local.txt", b"NEEDLE\n"),
         ("docs/a.md", b"NEEDLE\n"),
         ("docs/a.json", b"[\"NEEDLE\"]\n"),
         ("docs/a.py", b"NEEDLE = 1\n"),
@@ -299,6 +301,9 @@ async fn a_link_is_no_way_to_a_file_that_is_left_out() {
         (".env", "settings.json"),
         (".env", "settings.py"),
         ("robot.json", "robot.py"),
+        // Neither the name nor the text says what it is, only that the tree leaves it out.
+        (".secrets/token", "token.py"),
+        ("local.txt", "local.py"),
         ("tool", "tool.py"),
     ] {
         link(ws.0.join(to), ws.0.join(at));

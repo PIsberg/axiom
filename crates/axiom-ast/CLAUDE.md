@@ -1,7 +1,7 @@
 # axiom-ast
 
 The indexer: parsers, the symbol graph, blast radius, Zoekt search, disk I/O, SCIP ingestion.
-`src/lib.rs` is 3,824 lines as of 2026-12-30 and holds several indexes that must stay in
+`src/lib.rs` is 3,829 lines as of 2026-12-30 and holds several indexes that must stay in
 agreement: `nodes` (symbol to `AstNode`), `reverse_deps` (symbol to dependents), and the
 type hierarchy and injection tables. Anything that inserts into one usually has to update the others.
 What only serves to work out edges at the end of a scan (`extents`, `jvm_files`, `pending_refs`) is not saved.
@@ -770,6 +770,11 @@ open on the way there (2026-12-30), each with a case in `axiom-core/tests/search
   `settings.py` that does were symbols. A link that makes code of such a file is not listed at all (`leads_to_a_secret`).
   What has no parser is `Listing::not_searched` behind a link: it is in the graph's file list, where a `tsconfig.json`
   counts, and a search passes it over.
+- **A name for what nobody reads is such a link as well.** `token.py` to `.secrets/token`, or to a file that
+  `.gitignore` names, shows no secret in the name or the text. A link that makes code of a file without a parser is read
+  only when the walk comes by that file itself.
+- **An index and a SCIP file name files too**, and no walk was there. `is_named_for_a_secret` holds them to the same
+  when an index is loaded and when a SCIP file is read. `tests/scip_ingest.rs` has a case for each.
 - **A key does not always start its line.** YAML, TOML and a patch have something in front of the mark and the key on the
   next line, and a locked key has headers before it. `has_a_key_in_it` looks for a line of a key up to the next mark: 40
   characters with capitals, small letters and a digit. A SHA-256 has no capitals and a path hardly ever a digit.

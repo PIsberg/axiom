@@ -51,7 +51,7 @@ pub use drift::{Drift, real_path};
 use drift::{PARSERS, Source, Sources, Stamp, digest, portable_root, root_in, stamp};
 pub use edit::Edited;
 pub use search::Found;
-use sources::{Listing, SourceFile, files_named, inside, source_files};
+use sources::{Listing, SourceFile, files_named, inside, is_named_for_a_secret, source_files};
 pub use sources::{decoded, goes_into};
 use trigram::Query;
 pub use trigram::ZoektIndex;
@@ -2853,7 +2853,9 @@ impl AstIndex {
         match &mut sources {
             None => {
                 let named = payload.file_to_symbols.par_iter().map(|(file, _)| file);
-                texts = read(files_named(&workspace, named));
+                let mut files = files_named(&workspace, named);
+                files.retain(|file| !is_named_for_a_secret(&workspace, &file.key, &file.path));
+                texts = read(files);
             }
             Some(trees) => {
                 for (root, source) in trees.iter_mut().filter(|(_, tree)| !tree.outside) {
@@ -2862,6 +2864,9 @@ impl AstIndex {
                     source.not_searched = listing.not_searched;
                     let mut files = listing.files;
                     files.retain(|file| source.files.contains_key(&file.key));
+                    if source.scip {
+                        files.retain(|file| !is_named_for_a_secret(root, &file.key, &file.path));
+                    }
                     let found = read(files);
                     // These are as they were, so the first look for changes need
                     // not read them again.

@@ -17,7 +17,7 @@
 //! over them, rest on resolved edges rather than string matches a comment or a
 //! same-named local could forge.
 
-use crate::sources::{inside, source_in};
+use crate::sources::{inside, is_named_for_a_secret, source_in};
 use crate::{AstIndex, ScanSummary, Source, digest};
 use protobuf::Message;
 use scip::types::Index;
@@ -205,7 +205,9 @@ impl AstIndex {
             if rel.is_empty() {
                 continue;
             }
-            let Some(path) = inside(&abs_root, &rel) else {
+            let path = inside(&abs_root, &rel)
+                .filter(|path| !is_named_for_a_secret(&abs_root, &rel, path));
+            let Some(path) = path else {
                 unread.push(rel);
                 continue;
             };

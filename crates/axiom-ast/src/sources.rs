@@ -4,6 +4,7 @@ use crate::AstIndex;
 use crate::drift::{real_path, stays_below_root, without_prefix};
 use ignore::WalkState;
 use rayon::prelude::*;
+use std::cell::LazyCell;
 use std::collections::{BTreeSet, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -331,8 +332,9 @@ pub(crate) fn holds_a_secret(key: &str) -> bool {
 
 /// Whether a link called `path` leads to a file that is there for a secret. Its own name says
 /// nothing of that: `settings.py` can be `.env`, and its lines were symbols then. One that
-/// cannot be told is taken for one.
-fn leads_to_a_secret(root: &Path, path: &Path) -> bool {
+/// cannot be told is taken for one, and so is a file that nobody reads by its own name, as
+/// `.secrets/token`, which `is_read` is asked for.
+fn leads_to_a_secret(root: &Path, path: &Path, is_read: impl Fn(&str) -> bool) -> bool {
     let Ok(real) = path.canonicalize().map(without_prefix) else {
         return true;
     };
@@ -340,7 +342,21 @@ fn leads_to_a_secret(root: &Path, path: &Path) -> bool {
     // Code can have a key in it and is read. This is only called code.
     holds_a_secret(&key)
         || !is_code(&real)
-            && source_in(&real).is_none_or(|text| has_a_secret_in_it(Path::new(&key), &text))
+            && (!is_read(&key)
+                || source_in(&real).is_none_or(|text| has_a_secret_in_it(Path::new(&key), &text)))
+}
+
+/// Whether the file `key` at `path`, which an index or an indexer names, is one that a scan of
+/// `root` would not read for the secret in it. Either can come with a clone.
+pub(crate) fn is_named_for_a_secret(root: &Path, key: &str, path: &Path) -> bool {
+    // Code in a directory that is a link has its own name still.
+    let is_renamed = if is_code(path) {
+        path.is_symlink()
+    } else {
+        real_path(path) != path
+    };
+    holds_a_secret(key)
+        || is_renamed && leads_to_a_secret(root, path, |real| is_on_the_way(root, real))
 }
 
 /// Whether the walk goes into a directory with this name and path, unless it is a linked
@@ -508,17 +524,26 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
     links_out.sort();
     let links_in: BTreeSet<String> = links_in.lock().unwrap().drain(..).collect();
     let is_behind_a_link = |key: &str| is_at_or_below(key, &links_in);
-    let mut files = files.into_inner().unwrap();
-    let real_root = real_path(root);
-    files.retain(|file: &SourceFile| {
+    let mut files: Vec<SourceFile> = files.into_inner().unwrap();
+    files.retain(|file| !is_at_or_below(&file.key, &worktrees));
+    others.retain(|key| !is_at_or_below(key, &worktrees));
+    let secrets: HashSet<String> = {
+        let real_root = real_path(root);
         // In a directory that is a link a file has its own name still.
-        let is_renamed = is_code(&file.path) && links_in.contains(&file.key);
-        !is_at_or_below(&file.key, &worktrees)
-            && !(is_renamed && leads_to_a_secret(&real_root, &file.path))
-    });
+        let is_renamed = |file: &&SourceFile| is_code(&file.path) && links_in.contains(&file.key);
+        let all = LazyCell::new(|| {
+            let keys = files.iter().map(|file| &file.key).chain(&others);
+            keys.map(String::as_str).collect::<HashSet<&str>>()
+        });
+        let is_secret =
+            |file: &&SourceFile| leads_to_a_secret(&real_root, &file.path, |key| all.contains(key));
+        let secrets = files.iter().filter(is_renamed).filter(is_secret);
+        secrets.map(|file| file.key.clone()).collect()
+    };
+    files.retain(|file| !secrets.contains(&file.key));
     files.sort();
     // Under its own name it is there as well, unless that is one that is not searched.
-    others.retain(|key| !is_behind_a_link(key) && !is_at_or_below(key, &worktrees));
+    others.retain(|key| !is_behind_a_link(key));
     others.sort();
     let not_searched = files
         .iter()
