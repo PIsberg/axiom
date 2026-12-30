@@ -1362,7 +1362,7 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_search_regex",
-                            "description": "Search repository source text, falling back to symbol names. Literal by default; set mode=regex for a pattern.",
+                            "description": "Search the text of every file in the repository, whatever language or format it is in, falling back to symbol names. Literal by default; set mode=regex for a pattern. more_matches says that there are more than max_results. An answer without a match says in not_searched which files were left out, such as those that .gitignore names. too_large names files of more than 8 MB that were not read. line_content is cut around the match when a line is long.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -2356,25 +2356,40 @@ impl AxiomMcpServer {
                     Err(e) => return Ok(json!({ "error": e, "query": query })),
                 };
 
-                // Nothing was found where nothing was read reads as "there is no such text".
-                if let Some(why) = self.nothing_to_go_by() {
-                    return Ok(json!({ "error": why, "query": query }));
-                }
-
                 // A pattern that does not compile is reported as such. Retrying it
                 // as a literal would answer a question the caller did not ask.
-                match self.ast_index.search(query, mode, max) {
-                    Ok((applied, matches)) => Ok(json!({
-                        "query": query,
-                        "mode_requested": requested,
-                        "mode_applied": applied.as_str(),
-                        "matches_count": matches.len(),
-                        "matches": matches
-                    })),
+                let found = match self.ast_index.search_tree(query, mode, max) {
+                    Ok(found) => found,
                     Err(e) => {
-                        Ok(json!({ "error": e, "query": query, "mode_requested": requested }))
+                        return Ok(
+                            json!({ "error": e, "query": query, "mode_requested": requested }),
+                        );
                     }
+                };
+                // Nothing was found where nothing was read reads as "there is no such text".
+                if found.files == 0
+                    && let Some(why) = self.nothing_to_go_by()
+                {
+                    return Ok(json!({ "error": why, "query": query }));
                 }
+                let mut answer = json!({
+                    "query": query,
+                    "mode_requested": requested,
+                    "mode_applied": found.mode.as_str(),
+                    "matches_count": found.matches.len(),
+                    "matches": found.matches
+                });
+                if found.more {
+                    answer["more_matches"] = json!(true);
+                }
+                if found.matches.is_empty() {
+                    answer["searched_files"] = json!(found.files);
+                    answer["not_searched"] = json!(AstIndex::NOT_SEARCHED);
+                }
+                if !found.too_large.is_empty() {
+                    answer["too_large"] = json!(found.too_large);
+                }
+                Ok(answer)
             }
 
             "axiom_affected_tests" => {

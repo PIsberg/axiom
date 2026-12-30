@@ -4,7 +4,7 @@
 //! hash of every file it read, so that it can say which have changed since, and
 //! a scan of those trees is what brings it up to date.
 
-use crate::sources::{SourceFile, files_named, source_files, source_in};
+use crate::sources::{Listing, SourceFile, files_named, source_files, source_in};
 use crate::{AstIndex, write_in_key_order};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -30,6 +30,10 @@ pub(crate) struct Source {
     /// compared, which is what makes asking again cheap.
     #[serde(skip)]
     pub seen: Vec<SourceFile>,
+    /// The keys of what else there was in the tree at the last look, which is searched and
+    /// not indexed.
+    #[serde(skip)]
+    pub others: Vec<String>,
     /// Whether a saved index named a tree outside the workspace it is in.
     #[serde(skip)]
     pub outside: bool,
@@ -276,15 +280,19 @@ impl AstIndex {
 
 impl Source {
     /// The files of this tree as they are now.
-    pub fn list(&self, root: &Path) -> std::io::Result<Vec<SourceFile>> {
+    pub fn list(&self, root: &Path) -> std::io::Result<Listing> {
         if self.scip {
             // What else is in the tree is not something the indexer had read,
             // and what it had read need not be in a language there is a parser
             // for here.
             std::fs::metadata(root)?;
-            return Ok(files_named(root, self.files.par_iter().map(|(key, _)| key)));
+            let files = files_named(root, self.files.par_iter().map(|(key, _)| key));
+            return Ok(Listing {
+                files,
+                ..Default::default()
+            });
         }
-        Ok(source_files(root)?.files)
+        source_files(root)
     }
 
     /// The keys of the files whose text is not what it was, sorted.
@@ -294,7 +302,10 @@ impl Source {
                 "it is outside the workspace, and a saved index is not a reason to read there. Run 'axiom scan' in that directory and ask from there",
             ));
         }
-        let now = self.list(root)?;
+        let Listing {
+            files: now, others, ..
+        } = self.list(root)?;
+        self.others = others;
         // All of them, since one that was gone before the index was loaded has
         // not been seen and is not there now either.
         if now == self.seen && now.len() == self.files.len() {

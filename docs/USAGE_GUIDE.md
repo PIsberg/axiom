@@ -93,10 +93,11 @@ an index written by an axiom from before this was recorded, which one
 server reads the repository when the first question comes and keeps the result in
 memory. The first change that you record writes `.axiom/index.json` at the top of
 the repository, with all of it in there. Some servers have nothing to read: one that was
-started outside of a repository, or in one that has the home directory in it, or in a tree with no
-language that axiom parses, or with `AXIOM_AUTO_REFRESH=off`. Their `axiom_search_regex`
+started outside of a repository, or in one that has the home directory in it, or with
+`AXIOM_AUTO_REFRESH=off`. Their `axiom_search_regex`
 returns an `error` that says so, and never `matches_count: 0`, and a symbol that is not
-found comes with the same reason.
+found comes with the same reason. In a tree with no language that axiom parses the text is
+searched, and a symbol that is not found comes with that reason.
 
 ---
 
@@ -655,7 +656,9 @@ first: axiom vouches for what it ran and is repeating what it was told.
 
 ### 3.7 `axiom_search_regex`
 
-Search source text, falling back to symbol names.
+Search the text of every file in the tree, falling back to symbol names. That includes
+files no parser here reads, such as `pom.xml`, a workflow, a `Dockerfile`, Markdown or
+GDScript. Matches in indexed source come first, then the others by path.
 
 * **Request**: `{"query": "new CyclicBarrier", "mode": "literal", "max_results": 20}`
 * **Response**:
@@ -670,9 +673,22 @@ Search source text, falling back to symbol names.
       "file_path": "C:/work/src/test/java/DetectorRegistrationRaceTest.java",
       "line_number": 163,
       "line_content": "CyclicBarrier barrier = new CyclicBarrier(2);"
-    }]
+    }],
+    "more_matches": true
   }
   ```
+
+`more_matches` is there when more lines match than `max_results`. A line of more than
+300 characters is cut around the match, with `…` where something is missing.
+
+An answer with no match says how much was looked at: `searched_files` is the number of
+files, and `not_searched` names what is left out. That is what `.gitignore` names,
+hidden directories except `.github`, `.gitlab`, `.circleci`, `.cargo` and `.mvn`,
+directories of dependencies and build output, binary files, links to something that is
+searched under its own name, and files that are there to hold a secret (such as `.env`,
+`.npmrc`, `credentials.json`, `.tfstate` and `.pem`) or have a private key in them. `too_large` names each
+text file of more than 8 MB that was not read. Use another tool for those before you conclude that a text is
+nowhere.
 
 `mode` is `literal` by default, so `.` and `(` match themselves. `regex` compiles
 the query as a pattern; `auto` uses regex only for a query containing something
@@ -921,7 +937,7 @@ only one of them (2026-12-27).
 | `axiom mcp-config` | Outputs ready-to-copy JSON configuration for AI IDEs |
 | `axiom scan --path <DIR>` | Scans and indexes a real codebase into the Merkle AST store. Follows the tree's `.gitignore` files; a `.ignore` file overrides them. A linked git worktree below the tree is left out |
 | `axiom scan --scip <FILE> --path <DIR>` | Ingests a precise SCIP index instead of the heuristic scan |
-| `axiom search --query <STR> [--mode literal\|regex\|auto]` | Trigram text search across the repository. Literal by default |
+| `axiom search --query <STR> [--mode literal\|regex\|auto]` | Text search across the repository, files without a parser included. Literal by default |
 | `axiom watch --path <DIR> [--interval-ms N] [--once]` | Re-indexes the tree when it changes, polling a cheap fingerprint between scans |
 | `axiom git-export` | Writes .axiom/export.md summarising the index. It does not touch git |
 | `axiom dashboard [--symbol <SYM>] [--depth N] [--once] [--color auto\|always\|never]` | Agents' source writes and where they collided, the provenance ledger's chain, and with `--symbol` the paths from that symbol to each test it reaches. Live in a terminal, one frame in a pipe; see [the dashboard](#the-dashboard) |

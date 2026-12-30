@@ -753,6 +753,12 @@ rather than a silent skip; scip-java emits the same format and would slot in the
 
 ## Text search
 
+`search_tree` in `src/search.rs` is what an agent asks, and it reads all the text of the tree. The trigram index has what
+a scan reads, and that is not `pom.xml`, `ci.yml`, a `Dockerfile` or a language without a parser: a search for
+`maven-surefire-plugin` in a Maven project answered `matches_count: 0` (#148). Those are `Listing::others`, found by
+the same walk and read from the disk by the search, so they cost a start nothing. What is still left out is
+`NOT_SEARCHED`, and an answer without a match has it. Change the two together.
+
 `src/trigram.rs` is rebuilt from the source on every server start, and brought up to date by every scan, so
 its cost per file is time somebody waits. A file whose text did not change is left as it is: on 3,314
 files that took the first answer after an edit from 5.3 to 9.1 s down to 2.9 to 6.5 s. Each file's trigrams are sorted and freed of duplicates on their own, all files at

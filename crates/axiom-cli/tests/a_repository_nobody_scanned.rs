@@ -212,12 +212,21 @@ fn it_is_not_read_when_reading_is_turned_off() {
     assert_refused(&answers[1], "AXIOM_AUTO_REFRESH");
 }
 
-/// All of it can be in a language that has no parser here. Then nothing was searched.
+/// All of it can be in a language that has no parser here. Its text is searched, and that a
+/// symbol is not found has a reason beside it.
 #[test]
-fn a_repository_in_no_language_that_is_read_is_not_searched() {
+fn a_repository_in_no_language_that_has_a_parser_is_searched_and_has_no_symbols() {
     let repo = Dir::new();
     std::fs::create_dir(repo.0.join(".git")).unwrap();
-    repo.write("src/enemy.gd", "class_name EnemyBase\n");
+    // There is nothing to search yet, and an answer of nothing would be about nothing.
     let answers = ask(&repo.0, &[], &[search("class_name EnemyBase")]);
     assert_refused(&answers[0], "no file");
+
+    repo.write("src/enemy.gd", "class_name EnemyBase\n");
+    let calls = [search("class_name EnemyBase"), query("EnemyBase")];
+    let answers = ask(&repo.0, &[], &calls);
+    let (is_error, found) = &answers[0];
+    assert!(!is_error, "{found}");
+    assert_eq!(found["matches"][0]["file_path"], "src/enemy.gd", "{found}");
+    assert_refused(&answers[1], "no file");
 }

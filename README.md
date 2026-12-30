@@ -127,8 +127,9 @@ measurements; the figures to quote are in
   instead of guessing, so an agent can trust a `PASSED` completely.
 * **Concurrent agents on one workspace.** A shared, commutative operation log
   keeps separate processes convergent on one tree.
-* **Trigram text search.** Literal and regex search from memory, over the code
-  as it is when you ask.
+* **Text search over every file.** Literal and regex, over the files as they are when
+  you ask: source from memory, and `pom.xml`, workflows, Markdown and languages without
+  a parser from disk. An answer of nothing says what was not searched.
 * **Recorded provenance.** Every attested change ties a prompt, a symbol, the
   check that verified it, and the Merkle roots either side into a sealed,
   chained, optionally Ed25519-signed record, issued only after the check it
@@ -382,7 +383,7 @@ For Claude Code, Cursor and custom agents:
 | `axiom_run_tests` | Runs the project's own test command and records the outcome as an `executed` verification, or `NO_TESTS_RAN` when it ran none |
 | `axiom_record_verification` | Records a check an agent ran elsewhere, as a `reported` verification |
 | `axiom_attest_commit` | Writes a sealed, chained provenance record against a check that passed |
-| `axiom_search_regex` | Literal and regex text search over the scanned tree |
+| `axiom_search_regex` | Literal and regex search over the text of every file in the tree, source or not. An answer without a match names what was not searched |
 
 `declared_tools_are_dispatched.rs` pins this set, so a tool that is declared but
 not dispatched fails the build rather than failing at call time.
@@ -400,7 +401,7 @@ for the other.
 | `axiom serve` | Starts the MCP server over `stdio` (JSON-RPC 2.0) |
 | `axiom scan --path <DIR>` | Scans and indexes a codebase into the Merkle AST store and `.axiom/index.json` |
 | `axiom scan --scip <FILE> --path <DIR>` | Ingests a precise SCIP index (scip-java, rust-analyzer scip, and the rest) instead of the heuristic scan |
-| `axiom search --query <STR> [--mode literal\|regex\|auto]` | Text search across the repository. Literal by default, so `.` and `(` match themselves; `--mode regex` compiles the query as a pattern, `--mode auto` picks regex only for queries that cannot be meant as literal text |
+| `axiom search --query <STR> [--mode literal\|regex\|auto]` | Text search across the repository, files without a parser included. Literal by default, so `.` and `(` match themselves; `--mode regex` compiles the query as a pattern, `--mode auto` picks regex only for queries that cannot be meant as literal text |
 | `axiom eval --symbol <SYM> -c <CODE>` | Compiles and runs a snippet in the symbol's own language and reports the real outcome |
 | `axiom blast-radius --symbol <SYM> [--depth N] [--format text\|json\|dot]` | The tests that can reach a symbol, and the percentage pruned. `json` is the whole answer with its causal paths; `dot` draws those paths for Graphviz, `\| dot -Tsvg > radius.svg` |
 | `axiom affected [--since REV] [--format text\|commands\|json]` | Every test that the change since a git revision can make fail, and the commands that run them, or what makes a full run necessary. `HEAD`, the default, is what is not committed yet; `main` is the whole branch |

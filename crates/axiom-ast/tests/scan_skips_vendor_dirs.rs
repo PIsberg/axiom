@@ -284,3 +284,36 @@ fn a_link_out_of_the_tree_is_not_followed() {
     assert_eq!(summary.unread, ["shared"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 1,076 files of GDScript were left out, and the scan said `Source Files Scanned: 18` (#148).
+#[test]
+fn a_scan_counts_what_it_has_no_parser_for() {
+    let root = tmp("no_parser");
+    for name in [
+        "app.py",
+        "a.gd",
+        "b/c.gd",
+        "Makefile",
+        ".github/ci.yml",
+        ".git/HEAD",
+    ] {
+        write(&root, name, "x = 1\n");
+    }
+    // What has a parser and is not indexed is not of a kind that has none.
+    write(&root, ".github/check.py", "x = 1\n");
+    let index = AstIndex::new();
+    let summary = index.scan_directory(&root).expect("scan");
+    assert_eq!(summary.files_scanned, 1);
+    let kinds: Vec<(&str, usize)> = summary
+        .without_parser
+        .iter()
+        .map(|(kind, files)| (kind.as_str(), *files))
+        .collect();
+    assert_eq!(kinds, [(".gd", 2), (".yml", 1), ("Makefile", 1)]);
+
+    // It is read when somebody searches, so a change to it is no reason to scan again.
+    let before = index.tree_fingerprint(&root);
+    write(&root, "d.gd", "x = 2\n");
+    assert_eq!(before, index.tree_fingerprint(&root));
+    let _ = std::fs::remove_dir_all(&root);
+}

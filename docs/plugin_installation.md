@@ -130,4 +130,4 @@ Once connected, your agent receives the following 9 tools:
 | `axiom_record_verification` | Record external check outcomes for provenance | `task_id`, `passed`, `command` |
 | `axiom_apply_mutation` | Tree-CRDT change to one symbol. With `write_source` it replaces, adds or deletes the symbol in its file and keeps what other agents wrote there | `symbol_path`, `content`, `write_source`, `edit`, `base_content` |
 | `axiom_attest_commit` | Seal cryptographically signed Ed25519 provenance attestations | `prompt`, `symbol_path`, `ctop_task_id`, `agent_identity` |
-| `axiom_search_regex` | Zoekt-style trigram literal and regex full-text search | `query`, `mode`, `max_results` |
+| `axiom_search_regex` | Literal and regex search over the text of every file in the repository | `query`, `mode`, `max_results` |

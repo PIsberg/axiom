@@ -158,7 +158,7 @@ impl AxiomMcpServer {
         let index = index.display();
         Some(match &self.unscanned {
             _ if !self.ast_index.is_of_no_tree() => {
-                "Nothing is indexed: no file here is in a language that axiom reads, so nothing was searched. Use another tool for this tree.".to_string()
+                "Nothing is indexed: no file here is in a language that axiom has a parser for, so no symbol and no test in it is known. axiom_search_regex searches the text of the files there are.".to_string()
             }
             Some(_) => format!(
                 "Nothing is indexed: there is no {index}, and AXIOM_AUTO_REFRESH=off keeps the repository from being read for it. Run 'axiom scan' there."

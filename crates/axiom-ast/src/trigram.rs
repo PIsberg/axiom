@@ -6,14 +6,18 @@
 //! Each file's trigrams are now sorted and freed of duplicates first, all files
 //! at once, and only those are added.
 
-use crate::ZoektMatch;
+use crate::sources::{has_a_secret_in_it, holds_a_secret};
+use crate::{AstIndex, ZoektMatch};
 use rayon::prelude::*;
 use regex::Regex;
 use std::collections::HashMap;
+use std::path::Path;
 
 struct Document {
     path: String,
     text: String,
+    /// Whether a search passes it over, for the secret that is in it.
+    is_secret: bool,
 }
 
 /// An in-memory trigram index of source files.
@@ -27,6 +31,53 @@ pub struct ZoektIndex {
     postings: HashMap<u32, Vec<u32>>,
 }
 
+/// What is looked for: a text as it is, or a pattern.
+pub(crate) struct Query<'a> {
+    text: &'a str,
+    pattern: Option<&'a Regex>,
+}
+
+impl<'a> Query<'a> {
+    pub fn new(text: &'a str, pattern: Option<&'a Regex>) -> Self {
+        Self { text, pattern }
+    }
+
+    pub fn is_in(&self, line: &str) -> bool {
+        match self.pattern {
+            Some(pattern) => pattern.is_match(line),
+            None => line.contains(self.text),
+        }
+    }
+
+    /// The byte it starts at.
+    pub fn place_in(&self, line: &str) -> Option<usize> {
+        match self.pattern {
+            Some(pattern) => pattern.find(line).map(|found| found.start()),
+            None => line.find(self.text),
+        }
+    }
+}
+
+/// The first lines of a file that have it in them, `max_results` at most.
+pub(crate) fn lines_with(
+    query: &Query,
+    file: &str,
+    text: &str,
+    max_results: usize,
+) -> Vec<ZoektMatch> {
+    let lines = text.lines().enumerate();
+    lines
+        .filter(|(_, line)| query.is_in(line))
+        .take(max_results)
+        .map(|(at, line)| ZoektMatch {
+            match_kind: "text".to_string(),
+            file_path: file.to_string(),
+            line_number: Some(at + 1),
+            line_content: line.trim().to_string(),
+        })
+        .collect()
+}
+
 /// The distinct trigrams of a text, packed three bytes to a number.
 fn trigrams(text: &str) -> Vec<u32> {
     let mut found: Vec<u32> = text
@@ -37,6 +88,16 @@ fn trigrams(text: &str) -> Vec<u32> {
     found.sort_unstable();
     found.dedup();
     found
+}
+
+/// Whether a file that a scan reads is there for a secret. It reads each `.json` and `.toml`,
+/// the key of a service account among them. A source file that has a key in it is code, and is
+/// searched: "no match" for a function in it would be wrong.
+fn is_secret(path: &str, text: &str) -> bool {
+    let file = Path::new(path);
+    let ext = file.extension().and_then(|ext| ext.to_str());
+    let is_code = ext.is_some_and(|ext| AstIndex::indexed_extensions().any(|one| one == ext));
+    holds_a_secret(path) || !is_code && has_a_secret_in_it(file, text)
 }
 
 impl ZoektIndex {
@@ -52,15 +113,20 @@ impl ZoektIndex {
     /// Add files, given as path and text, each in place of what was known under
     /// its path.
     pub fn add_documents(&mut self, files: Vec<(String, String)>) {
-        let found: Vec<Vec<u32>> = files.par_iter().map(|(_, text)| trigrams(text)).collect();
-        for ((path, text), trigrams) in files.into_iter().zip(found) {
+        let read = |(path, text): &(String, String)| (trigrams(text), is_secret(path, text));
+        let found: Vec<(Vec<u32>, bool)> = files.par_iter().map(read).collect();
+        for ((path, text), (trigrams, is_secret)) in files.into_iter().zip(found) {
             self.remove_document(&path);
             let id = self.documents.len() as u32;
             for trigram in trigrams {
                 self.postings.entry(trigram).or_default().push(id);
             }
             self.ids.insert(path.clone(), id);
-            self.documents.push(Some(Document { path, text }));
+            self.documents.push(Some(Document {
+                path,
+                text,
+                is_secret,
+            }));
         }
     }
 
@@ -104,35 +170,25 @@ impl ZoektIndex {
         });
     }
 
+    /// How many files a search looks at.
+    pub(crate) fn searched(&self) -> usize {
+        let documents = self.documents.iter().flatten();
+        documents.filter(|document| !document.is_secret).count()
+    }
+
     /// The first `max_results` matching lines, by path and then by line.
-    pub fn search(
-        &self,
-        query: &str,
-        compiled: Option<&Regex>,
-        max_results: usize,
-    ) -> Vec<ZoektMatch> {
-        let mut candidates = self.candidates(query, compiled.is_some());
+    pub(crate) fn search(&self, query: &Query, max_results: usize) -> Vec<ZoektMatch> {
+        let mut candidates = self.candidates(query.text, query.pattern.is_some());
+        candidates.retain(|document| !document.is_secret);
         candidates.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 
         let mut matches = Vec::new();
         for document in candidates {
-            for (line_no, line) in document.text.lines().enumerate() {
-                let hit = match compiled {
-                    Some(re) => re.is_match(line),
-                    None => line.contains(query),
-                };
-                if hit {
-                    matches.push(ZoektMatch {
-                        match_kind: "text".to_string(),
-                        file_path: document.path.clone(),
-                        line_number: Some(line_no + 1),
-                        line_content: line.trim().to_string(),
-                    });
-                    if matches.len() >= max_results {
-                        return matches;
-                    }
-                }
+            let left = max_results - matches.len();
+            if left == 0 {
+                break;
             }
+            matches.extend(lines_with(query, &document.path, &document.text, left));
         }
         matches
     }

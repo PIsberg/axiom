@@ -26,6 +26,8 @@ pub struct Listing {
     pub files: Vec<SourceFile>,
     /// The links that lead out of the tree, which are not followed.
     pub links_out: Vec<String>,
+    /// The keys of what else is there, sorted. A search for text reads it, and nothing else.
+    pub others: Vec<String>,
 }
 
 /// Where the file `key` names is, if that is in the tree at `root`. A key can
@@ -66,6 +68,72 @@ pub(crate) fn source_in(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let lossy = String::from_utf8_lossy(&bytes).into_owned();
     Some(decoded(bytes).unwrap_or(lossy))
+}
+
+/// A file with more in it than this is not read for a question.
+const LARGEST: u64 = 8 << 20;
+
+/// That a file is text and more than anybody waits for.
+pub(crate) struct TooLarge;
+
+/// The text of a file of any kind. Nothing when it has none, as a picture, or is gone.
+pub(crate) fn text_of_any(path: &Path) -> Option<Result<String, TooLarge>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut bytes = Vec::new();
+    // What git goes by as well: there is no zero in a text, but in UTF-16.
+    file.by_ref().take(8000).read_to_end(&mut bytes).ok()?;
+    let is_utf16 = bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]);
+    if bytes.contains(&0) && !is_utf16 {
+        return None;
+    }
+    if len > LARGEST {
+        return Some(Err(TooLarge));
+    }
+    file.read_to_end(&mut bytes).ok()?;
+    let lossy = String::from_utf8_lossy(&bytes).into_owned();
+    let text = decoded(bytes).unwrap_or(lossy);
+    (!has_a_secret_in_it(path, &text)).then_some(Ok(text))
+}
+
+/// Whether a text has a private key in it, whatever its file is called, or a file of cargo a
+/// token.
+pub(crate) fn has_a_secret_in_it(path: &Path, text: &str) -> bool {
+    let is_of_cargo = path.parent().is_some_and(|above| above.ends_with(".cargo"));
+    has_a_key_in_it(text) || is_of_cargo && text.lines().any(gives_a_token)
+}
+
+/// A key can come after its certificate, and JSON has it in one line with `\n` for each end of
+/// one. Text about keys has the mark and nothing of a key behind it.
+fn has_a_key_in_it(text: &str) -> bool {
+    const ENDS: [&str; 2] = ["PRIVATE KEY-----", "PRIVATE KEY BLOCK-----"];
+    text.match_indices("-----BEGIN ").any(|(at, mark)| {
+        // No more than it takes: a line can be the whole file, with a mark in every part of it.
+        let line = text[at + mark.len()..].chars();
+        let line: String = line.take_while(|c| *c != '\n').take(100).collect();
+        let ends = ENDS
+            .iter()
+            .filter_map(|end| Some(line.find(end)? + end.len()));
+        let Some(end) = ends.min() else {
+            return false;
+        };
+        let before = text[..at].trim_end_matches(['\u{feff}', ' ', '\t']);
+        let is_alone =
+            (before.is_empty() || before.ends_with('\n')) && line[end..].trim().is_empty();
+        let is_of_a_key = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=');
+        let behind = line[end..].trim_start_matches(['\\', 'n', 'r', ' ']);
+        is_alone || behind.chars().take_while(is_of_a_key).count() >= 16
+    })
+}
+
+/// Whether a line of TOML gives a token, also within a table: `own = { "token" = "..." }`.
+fn gives_a_token(line: &str) -> bool {
+    let mut parts: Vec<&str> = line.split('=').collect();
+    parts.pop();
+    parts.iter().any(|name| {
+        let name = name.trim_end().trim_end_matches(['"', '\'']).to_lowercase();
+        name.ends_with("token") || name.ends_with("secret-key")
+    })
 }
 
 /// The directory that a file or a directory is in, which for one at the root is `""`.
@@ -187,6 +255,59 @@ fn is_linked_worktree(path: &Path) -> bool {
             .is_some_and(|above| above.file_name().is_some_and(|name| name == "worktrees"))
 }
 
+/// Hidden directories with text in them that people write and look for. What is in one is
+/// searched and not indexed.
+const SEARCHED_DIRS: &[&str] = &[".github", ".gitlab", ".circleci", ".cargo", ".mvn"];
+
+fn is_only_searched(key: &str) -> bool {
+    above(key)
+        .split('/')
+        .any(|directory| SEARCHED_DIRS.contains(&directory))
+}
+
+/// Whether a file is there to hold a secret. An agent that may not open it may search the tree.
+pub(crate) fn holds_a_secret(key: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "_netrc",
+        ".dockercfg",
+        ".envrc",
+        ".git-credentials",
+        ".htpasswd",
+        ".my.cnf",
+        ".netrc",
+        ".npmrc",
+        ".pgpass",
+        ".pypirc",
+        ".s3cfg",
+        ".terraformrc",
+        ".vault-token",
+        ".yarnrc",
+        ".yarnrc.yml",
+        "credentials",
+        "credentials.json",
+        "credentials.toml",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "id_rsa",
+        "kubeconfig",
+        "secrets.yaml",
+        "secrets.yml",
+    ];
+    const KINDS: &[&str] = &[".env", ".kdbx", ".key", ".p8", ".pem", ".ppk"];
+    // With something behind it as well, as in `terraform.tfstate.backup`.
+    const PARTS: &[&str] = &[".tfstate", ".tfvars"];
+    const SHOWS_HOW: &[&str] = &[".example", ".sample", ".template"];
+    let key = key.to_lowercase();
+    let name = key.rsplit('/').next().unwrap_or(&key);
+    let ends_in = |ends: &[&str]| ends.iter().any(|end| name.ends_with(end));
+    let is_of_a_family = name.starts_with(".env") || PARTS.iter().any(|part| name.contains(part));
+    NAMES.contains(&name)
+        || ends_in(KINDS)
+        || is_of_a_family && !ends_in(SHOWS_HOW)
+        || key.ends_with(".mvn/settings.xml")
+}
+
 /// Whether the walk goes into a directory with this name and path.
 fn is_entered(root: &Path, name: &str, path: &Path) -> bool {
     !(name.starts_with('.')
@@ -238,7 +359,7 @@ pub fn goes_into(root: &Path, directory: &Path) -> bool {
         .any(|entry| entry.path() == directory)
 }
 
-/// Every source file under `root`. The one walk there is: a scan,
+/// Every source file under `root`, and the names of the others. The one walk there is: a scan,
 /// the fingerprint `axiom watch` polls and the check for a stale index have to
 /// mean the same files.
 ///
@@ -260,12 +381,19 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
     }
 
     let links_out = Arc::new(Mutex::new(Vec::new()));
+    let links_in = Arc::new(Mutex::new(Vec::new()));
     let leads_out = {
-        let (links_out, root, real_root) = (links_out.clone(), root.to_path_buf(), real_path(root));
+        let (links_out, links_in) = (links_out.clone(), links_in.clone());
+        let (root, real_root) = (root.to_path_buf(), real_path(root));
         move |entry: &ignore::DirEntry| {
-            let out = entry.path_is_symlink() && !resolves_inside(&real_root, entry.path());
-            if out && (is_source(entry.path()) || entry.path().is_dir()) {
-                let key = AstIndex::key_under_root(&root, entry.path());
+            if !entry.path_is_symlink() {
+                return false;
+            }
+            let key = AstIndex::key_under_root(&root, entry.path());
+            let out = !resolves_inside(&real_root, entry.path());
+            if !out {
+                links_in.lock().unwrap().push(key);
+            } else if is_source(entry.path()) || entry.path().is_dir() {
                 links_out.lock().unwrap().push(key);
             }
             out
@@ -274,16 +402,28 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
     let below = root.to_path_buf();
     let walk = walk_of(root)
         .filter_entry(move |entry| {
-            entry.depth() == 0 || !is_passed_over(&below, entry) && !leads_out(entry)
+            let name = entry.file_name().to_string_lossy();
+            let is_searched = SEARCHED_DIRS.contains(&name.as_ref());
+            entry.depth() == 0
+                || (is_searched || !is_passed_over(&below, entry)) && !leads_out(entry)
         })
         .build_parallel();
 
     let files = Mutex::new(Vec::new());
+    let others = Mutex::new(Vec::new());
     let failed = Mutex::new(None);
     walk.run(|| {
         Box::new(|entry| {
             match entry {
-                Ok(entry) => files.lock().unwrap().extend(source_file(root, &entry)),
+                Ok(entry) if entry.file_type().is_none_or(|kind| !kind.is_file()) => {}
+                Ok(entry) => {
+                    let key = AstIndex::key_under_root(root, entry.path());
+                    if is_source(entry.path()) && !is_only_searched(&key) {
+                        files.lock().unwrap().extend(source_file(key, &entry));
+                    } else if !holds_a_secret(&key) {
+                        others.lock().unwrap().push(key);
+                    }
+                }
                 Err(e) => match e.io_error().map(std::io::Error::kind) {
                     // A link that leads back up or nowhere, or a file that was
                     // gone by the time it was looked at.
@@ -304,23 +444,28 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
     files.sort();
     let mut links_out = std::mem::take(&mut *links_out.lock().unwrap());
     links_out.sort();
-    Ok(Listing { files, links_out })
+    let mut others = others.into_inner().unwrap();
+    // Under its own name it is there as well, unless that is one that is not searched.
+    let links_in = std::mem::take(&mut *links_in.lock().unwrap());
+    others.retain(|key| !links_in.iter().any(|link| Path::new(key).starts_with(link)));
+    others.sort();
+    Ok(Listing {
+        files,
+        links_out,
+        others,
+    })
 }
 
-fn is_source(path: &Path) -> bool {
+pub(crate) fn is_source(path: &Path) -> bool {
     let ext = path.extension().and_then(|ext| ext.to_str());
     ext.is_some_and(|ext| AstIndex::SOURCE_EXTS.contains(&ext))
 }
 
-fn source_file(root: &Path, entry: &ignore::DirEntry) -> Option<SourceFile> {
-    let path = entry.path();
-    if !is_source(path) || !entry.file_type()?.is_file() {
-        return None;
-    }
+fn source_file(key: String, entry: &ignore::DirEntry) -> Option<SourceFile> {
     let meta = entry.metadata().ok()?;
     Some(SourceFile {
-        key: AstIndex::key_under_root(root, path),
-        path: path.to_path_buf(),
+        key,
+        path: entry.path().to_path_buf(),
         len: meta.len(),
         modified: meta.modified().ok(),
     })

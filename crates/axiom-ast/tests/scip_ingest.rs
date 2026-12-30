@@ -416,3 +416,21 @@ fn a_file_no_parser_reads_changes_only_when_it_does() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An indexer reads its own language, and a search is about all the text there is.
+#[test]
+fn what_the_indexer_did_not_read_is_searched() {
+    let dir = std::env::temp_dir().join(format!("axiom-scip-search-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("project");
+    for name in ["Gate.java", "Other.java", "pom.xml"] {
+        std::fs::write(dir.join(name), "NEEDLE\n").expect("write");
+    }
+    let ast = AstIndex::new();
+    ast.ingest_scip_index(&tiny_index(), &dir).expect("ingest");
+    let found = ast
+        .search_tree("NEEDLE", axiom_ast::SearchMode::Literal, 10)
+        .expect("search");
+    let files: Vec<&str> = found.matches.iter().map(|m| m.file_path.as_str()).collect();
+    assert_eq!(files, ["Gate.java", "Other.java", "pom.xml"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

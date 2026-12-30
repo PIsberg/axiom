@@ -264,6 +264,12 @@ waits for is the look for edited files in front of it, 130 to 170 ms on a tree o
 before the first search cost six to eleven seconds there. Figures in
 [axiom_speed_comparison_report.md](axiom_speed_comparison_report.md).
 
+The index holds the files a scan reads. All other text files of the tree, `pom.xml` or a
+workflow, are read from disk by each search that has not found enough before it gets to
+them. An answer without a match names what was not searched. Until 2026-12-30 those files
+were passed over without a word, and `maven-surefire-plugin` had 0 matches in a Maven
+project (#148).
+
 ### 2.6 Evaluation, in two tiers
 
 **Tier 1** is `wasmtime` with Cranelift, a fuel limit and a memory limit. WASI

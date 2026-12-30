@@ -52,7 +52,8 @@ and 1,173 transcripts had no call of an axiom tool outside of this repository.
   scans for it again: with its one symbol alone the next server took that for the whole repository, and what is in
   memory can have changes that are only staged.
 - **An index of nothing is not answered from.** `nothing_to_go_by` has the reason, for a search, for a name that is not
-  found and in `index_stale`. `matches_count: 0` is an answer about code that was read.
+  found and in `index_stale`. `matches_count: 0` is an answer about text that was read. A tree without a parser for any
+  of it still has text, so a search refuses only when it read no file at all.
 
 `axiom-cli/tests/a_repository_nobody_scanned.rs` pins these on the real process.
 

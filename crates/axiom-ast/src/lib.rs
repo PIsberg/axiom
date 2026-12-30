@@ -1,6 +1,5 @@
 use axiom_proto::AstNode;
 use rayon::prelude::*;
-use regex::Regex;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -40,6 +39,7 @@ mod rust;
 /// Ingesting a precise SCIP index in place of the heuristic parsers.
 pub mod scip_ingest;
 mod script;
+mod search;
 mod sources;
 mod strip;
 mod tokens;
@@ -50,8 +50,10 @@ pub use change::FileChange;
 pub use drift::Drift;
 use drift::{PARSERS, Source, Sources, Stamp, digest, portable_root, real_path, root_in, stamp};
 pub use edit::Edited;
+pub use search::Found;
 use sources::{Listing, SourceFile, files_named, inside, source_files};
 pub use sources::{decoded, goes_into};
+use trigram::Query;
 pub use trigram::ZoektIndex;
 
 /// Hold an exclusive lock beside the index while it is read and rewritten.
@@ -1066,79 +1068,7 @@ impl AstIndex {
     /// Trigram / Text search across indexed codebase
     pub fn search_symbols_and_text(&self, query: &str, max_results: usize) -> Vec<ZoektMatch> {
         let zoekt = self.zoekt_index.read().unwrap();
-        zoekt.search(query, None, max_results)
-    }
-
-    /// Search source text, falling back to symbol names when the text yields
-    /// nothing. An invalid pattern is an error, never a silent literal search:
-    /// answering a different question than the one asked is worse than refusing.
-    pub fn search(
-        &self,
-        query: &str,
-        mode: SearchMode,
-        max_results: usize,
-    ) -> Result<(SearchMode, Vec<ZoektMatch>), String> {
-        let effective = match mode {
-            SearchMode::Auto => {
-                if looks_like_a_pattern(query) && Regex::new(query).is_ok() {
-                    SearchMode::Regex
-                } else {
-                    SearchMode::Literal
-                }
-            }
-            explicit => explicit,
-        };
-
-        let compiled = match effective {
-            SearchMode::Regex => Some(
-                Regex::new(query)
-                    .map_err(|e| format!("{:?} is not a valid regular expression: {}", query, e))?,
-            ),
-            _ => None,
-        };
-
-        Ok((
-            effective,
-            self.run_search(query, compiled.as_ref(), max_results),
-        ))
-    }
-
-    fn run_search(
-        &self,
-        query: &str,
-        compiled: Option<&Regex>,
-        max_results: usize,
-    ) -> Vec<ZoektMatch> {
-        let zoekt = self.zoekt_index.read().unwrap();
-        let matches = zoekt.search(query, compiled, max_results);
-        if !matches.is_empty() {
-            return matches;
-        }
-
-        let nodes = self.nodes.read().unwrap();
-        let mut results = Vec::new();
-        for (sym, node) in in_key_order(&nodes) {
-            let signature = node.signature.as_deref().unwrap_or("");
-            let hit = match compiled {
-                Some(re) => re.is_match(sym) || re.is_match(signature),
-                None => sym.contains(query) || signature.contains(query),
-            };
-            if hit {
-                // No file or line to point at: this matched a symbol name, not a
-                // line of source. Reporting line 1 of the symbol path as though it
-                // were a file sends a caller looking somewhere that does not exist.
-                results.push(ZoektMatch {
-                    match_kind: "symbol".to_string(),
-                    file_path: sym.clone(),
-                    line_number: None,
-                    line_content: node.signature.clone().unwrap_or_else(|| sym.clone()),
-                });
-                if results.len() >= max_results {
-                    break;
-                }
-            }
-        }
-        results
+        zoekt.search(&Query::new(query, None), max_results)
     }
 
     /// The file extension of the source a symbol came from, when the index knows
@@ -1588,8 +1518,10 @@ impl AstIndex {
     /// worth doing, at the cost of a stat per file rather than a parse.
     pub fn tree_fingerprint(&self, root: &Path) -> String {
         let mut hasher = blake3::Hasher::new();
+        // What is only searched is read when somebody searches, and no reason to scan again.
+        let source = source_files(root).map(|listing| (listing.files, listing.links_out));
         // A tree that cannot be walked is not the one there was before.
-        hasher.update(format!("{:?}", source_files(root)).as_bytes());
+        hasher.update(format!("{source:?}").as_bytes());
         hasher.finalize().to_hex().to_string()
     }
 
@@ -2035,6 +1967,7 @@ impl AstIndex {
         let Listing {
             files: mut listed,
             links_out,
+            others,
         } = source_files(&abs_root)?;
         if let Some(was) = was {
             listed.retain(|file| !was.contains_key(&file.key));
@@ -2060,6 +1993,7 @@ impl AstIndex {
                 None => sources::source_in(&file.path),
             })
             .collect();
+        let without_parser = search::kinds(&others);
         let source = Source {
             scip: false,
             parsers: PARSERS.to_string(),
@@ -2069,6 +2003,7 @@ impl AstIndex {
                 .map(|(file, text)| (file.key.clone(), digest(text.as_deref())))
                 .collect(),
             seen: listed.clone(),
+            others,
             outside: false,
         };
         let mut files: Vec<(String, String)> = Vec::new();
@@ -2180,6 +2115,7 @@ impl AstIndex {
             nodes_indexed: nodes_extracted,
             total_symbols: self.nodes.read().unwrap().len(),
             unread: [unread, links_out].concat(),
+            without_parser,
         })
     }
 
@@ -2900,7 +2836,7 @@ impl AstIndex {
             }
             Some(trees) => {
                 for (root, source) in trees.iter_mut().filter(|(_, tree)| !tree.outside) {
-                    let mut files = source.list(root).unwrap_or_default();
+                    let mut files = source.list(root).unwrap_or_default().files;
                     files.retain(|file| source.files.contains_key(&file.key));
                     let found = read(files);
                     // These are as they were, so the first look for changes need
@@ -3059,6 +2995,10 @@ pub struct ScanSummary {
     /// SCIP index places outside it. What the index held about them from before is
     /// still there.
     pub unread: Vec<String>,
+    /// What else there is in the tree, by extension and the most frequent first. It is found
+    /// by a search for text, and has no symbols and no tests here.
+    #[serde(default)]
+    pub without_parser: Vec<(String, usize)>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -3849,11 +3789,11 @@ mod stripping {
         zoekt.add_document("file2.rs", "fn other_function() -> bool { true }\n");
 
         // Literal query with absent trigram should return empty results instantly
-        let results = zoekt.search("nonexistent_symbol_xyz", None, 10);
+        let results = zoekt.search(&super::Query::new("nonexistent_symbol_xyz", None), 10);
         assert!(results.is_empty());
 
         // Literal query present in file1
-        let results = zoekt.search("compute_magic_number", None, 10);
+        let results = zoekt.search(&super::Query::new("compute_magic_number", None), 10);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].file_path, "file1.rs");
     }

@@ -6,6 +6,7 @@
 
 use crate::AstIndex;
 use crate::loads::{Below, Group, Language, Loaders, Loads, Met, Unit, is_below};
+use crate::trigram::Query;
 use axiom_proto::AstNode;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -495,7 +496,7 @@ impl AstIndex {
             .zoekt_index
             .read()
             .unwrap()
-            .search(text, None, usize::MAX);
+            .search(&Query::new(text, None), usize::MAX);
         for hit in found {
             if let Some(line) = hit.line_number.filter(|_| counts(&hit.line_content)) {
                 lines.entry(hit.file_path).or_default().push(line);

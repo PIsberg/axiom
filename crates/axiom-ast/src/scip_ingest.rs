@@ -258,6 +258,7 @@ impl AstIndex {
                     parsers: String::new(),
                     files: read,
                     seen: Vec::new(),
+                    others: Vec::new(),
                     outside: false,
                 },
             );
@@ -267,6 +268,7 @@ impl AstIndex {
             nodes_indexed,
             total_symbols: self.nodes.read().unwrap().len(),
             unread,
+            without_parser: Vec::new(),
         })
     }
 }
