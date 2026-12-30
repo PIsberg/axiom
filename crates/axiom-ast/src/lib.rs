@@ -51,7 +51,9 @@ pub use drift::{Drift, real_path};
 use drift::{PARSERS, Source, Sources, Stamp, digest, portable_root, root_in, stamp};
 pub use edit::Edited;
 pub use search::Found;
-use sources::{Listing, SourceFile, files_named, inside, is_named_for_a_secret, source_files};
+use sources::{
+    Listing, SourceFile, comes_by, files_named, inside, may_be_read, source_files, walked,
+};
 pub use sources::{decoded, goes_into};
 use trigram::Query;
 pub use trigram::ZoektIndex;
@@ -413,6 +415,16 @@ fn workspace_of(index: &Path) -> PathBuf {
         _ => holds,
     };
     real_path(workspace)
+}
+
+/// Those of the files that an index names which may be read on its word.
+fn may_all_be_read(root: &Path, files: Vec<SourceFile>) -> Vec<SourceFile> {
+    let walked = std::sync::LazyLock::new(|| walked(root));
+    let is_read = |key: &str| walked.contains(key);
+    let files = files.into_par_iter();
+    files
+        .filter(|file| may_be_read(root, &file.key, &file.path, is_read))
+        .collect()
 }
 
 /// What a map holds, by key. Anything that ends up in an answer or a file goes
@@ -1116,7 +1128,9 @@ impl AstIndex {
         let roots = self.file_roots.read().unwrap();
         let last = self.scan_root.read().unwrap();
         let root = roots.get(&rel).or(last.as_ref())?;
-        Some(inside(root, &rel)?.to_string_lossy().replace('\\', "/"))
+        let path = inside(root, &rel)?;
+        let may = may_be_read(root, &rel, &path, |key| comes_by(root, key));
+        may.then(|| path.to_string_lossy().replace('\\', "/"))
     }
 
     /// Whether a file is from a tree outside the workspace, which a saved index
@@ -2853,9 +2867,7 @@ impl AstIndex {
         match &mut sources {
             None => {
                 let named = payload.file_to_symbols.par_iter().map(|(file, _)| file);
-                let mut files = files_named(&workspace, named);
-                files.retain(|file| !is_named_for_a_secret(&workspace, &file.key, &file.path));
-                texts = read(files);
+                texts = read(may_all_be_read(&workspace, files_named(&workspace, named)));
             }
             Some(trees) => {
                 for (root, source) in trees.iter_mut().filter(|(_, tree)| !tree.outside) {
@@ -2865,7 +2877,7 @@ impl AstIndex {
                     let mut files = listing.files;
                     files.retain(|file| source.files.contains_key(&file.key));
                     if source.scip {
-                        files.retain(|file| !is_named_for_a_secret(root, &file.key, &file.path));
+                        files = may_all_be_read(root, files);
                     }
                     let found = read(files);
                     // These are as they were, so the first look for changes need

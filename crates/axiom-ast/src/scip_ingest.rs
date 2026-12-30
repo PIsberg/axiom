@@ -17,12 +17,13 @@
 //! over them, rest on resolved edges rather than string matches a comment or a
 //! same-named local could forge.
 
-use crate::sources::{inside, is_named_for_a_secret, source_in};
+use crate::sources::{inside, may_be_read, source_in, walked};
 use crate::{AstIndex, ScanSummary, Source, digest};
 use protobuf::Message;
 use scip::types::Index;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::LazyLock;
 
 /// SCIP `SymbolRole` bit flags, from the protocol.
 const ROLE_DEFINITION: i32 = 1;
@@ -199,22 +200,28 @@ impl AstIndex {
         let mut nodes_indexed = 0usize;
         let mut read = HashMap::new();
         let mut unread = Vec::new();
+        let root = abs_root.clone();
+        let walked = LazyLock::new(move || walked(&root));
 
         for doc in &index.documents {
             let rel = doc.relative_path.replace('\\', "/");
             if rel.is_empty() {
                 continue;
             }
-            let path = inside(&abs_root, &rel)
-                .filter(|path| !is_named_for_a_secret(&abs_root, &rel, path));
-            let Some(path) = path else {
+            let Some(path) = inside(&abs_root, &rel) else {
                 unread.push(rel);
                 continue;
             };
             files_scanned += 1;
             self.drop_file(&rel);
 
-            let on_disk = source_in(&path);
+            // What the indexer says of such a file is kept, or an edge through it would be lost.
+            let is_there = path.exists();
+            let may = is_there && may_be_read(&abs_root, &rel, &path, |key| walked.contains(key));
+            if is_there && !may {
+                unread.push(rel.clone());
+            }
+            let on_disk = may.then(|| source_in(&path)).flatten();
             if let Some(text) = &on_disk {
                 read.insert(rel.clone(), digest(Some(text)));
             }

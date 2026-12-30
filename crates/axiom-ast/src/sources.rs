@@ -187,6 +187,13 @@ pub(crate) fn beside<'a>(
     found
 }
 
+/// Whether a path below `root` says itself where it is, with no link on the way.
+fn has_no_link(root: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .take_while(|part| *part != root)
+        .all(|part| !part.is_symlink())
+}
+
 fn resolves_inside(root: &Path, path: &Path) -> bool {
     // A file that somebody is putting a new one in the place of has no path for a
     // moment. Windows then answers with one outside the tree, so for a file that
@@ -199,10 +206,7 @@ fn resolves_inside(root: &Path, path: &Path) -> bool {
         Ok(real) => without_prefix(real).starts_with(root),
         // It is not there, or it is on a drive that cannot say where it leads,
         // as some RAM disks cannot. No link on the way is enough to know.
-        Err(_) => path
-            .ancestors()
-            .take_while(|part| *part != root)
-            .all(|part| !part.is_symlink()),
+        Err(_) => has_no_link(root, path),
     }
 }
 
@@ -330,33 +334,62 @@ pub(crate) fn holds_a_secret(key: &str) -> bool {
         || key.ends_with(".mvn/settings.xml")
 }
 
-/// Whether a link called `path` leads to a file that is there for a secret. Its own name says
-/// nothing of that: `settings.py` can be `.env`, and its lines were symbols then. One that
-/// cannot be told is taken for one, and so is a file that nobody reads by its own name, as
-/// `.secrets/token`, which `is_read` is asked for.
-fn leads_to_a_secret(root: &Path, path: &Path, is_read: impl Fn(&str) -> bool) -> bool {
-    let Ok(real) = path.canonicalize().map(without_prefix) else {
-        return true;
+/// The path and the key that a file below `root` has without a link on the way, and as the disk
+/// spells them: `.env.` and `.env/.` are `.env` on Windows. Nothing when that
+/// cannot be told.
+fn as_it_is(root: &Path, path: &Path) -> Option<(PathBuf, String)> {
+    let real = match path.canonicalize().map(without_prefix) {
+        Ok(real) if real.starts_with(root) => real,
+        _ if path.is_symlink() => return None,
+        // Somebody is replacing it, or the drive cannot say: see `resolves_inside`.
+        _ => {
+            let directory = path.parent()?;
+            let real = directory.canonicalize().map(without_prefix).ok();
+            let as_said = || has_no_link(root, directory).then(|| directory.to_path_buf());
+            real.or_else(as_said)?.join(path.file_name()?)
+        }
     };
     let key = AstIndex::key_under_root(root, &real);
-    // Code can have a key in it and is read. This is only called code.
-    holds_a_secret(&key)
-        || !is_code(&real)
-            && (!is_read(&key)
-                || source_in(&real).is_none_or(|text| has_a_secret_in_it(Path::new(&key), &text)))
+    Some((real, key))
 }
 
-/// Whether the file `key` at `path`, which an index or an indexer names, is one that a scan of
-/// `root` would not read for the secret in it. Either can come with a clone.
-pub(crate) fn is_named_for_a_secret(root: &Path, key: &str, path: &Path) -> bool {
-    // Code in a directory that is a link has its own name still.
-    let is_renamed = if is_code(path) {
-        path.is_symlink()
-    } else {
-        real_path(path) != path
-    };
+/// Whether a file is there for a secret, by what it really is. A name that leads to it says
+/// nothing of that: `settings.py` can be `.env`, and its lines were symbols then. A file that
+/// nobody reads by its own name, as `.secrets/token`, is taken for one, and `is_read` is asked
+/// for that. Code can have a key in it and is read.
+fn is_a_secret(real: &Path, key: &str, is_read: impl Fn(&str) -> bool) -> bool {
     holds_a_secret(key)
-        || is_renamed && leads_to_a_secret(root, path, |real| is_on_the_way(root, real))
+        || !is_code(real)
+            && (!is_read(key)
+                || source_in(real).is_none_or(|text| has_a_secret_in_it(Path::new(key), &text)))
+}
+
+/// Whether the file `key` at `path` may be read because an index or an indexer names it. Either
+/// can come with a clone, so what a scan passes over is none, but for code that a tool has
+/// written: an indexer reads that, and nothing in it is a secret. `is_read` says whether the
+/// walk comes by a file.
+pub(crate) fn may_be_read(
+    root: &Path,
+    key: &str,
+    path: &Path,
+    is_read: impl Fn(&str) -> bool,
+) -> bool {
+    let Some((real, real_key)) = as_it_is(root, path) else {
+        return false;
+    };
+    let is_hidden = above(&real_key)
+        .split('/')
+        .any(|name| name.starts_with('.'));
+    // The walk follows a link into a hidden directory, and code is read there.
+    let is_left_out = is_hidden && !is_read(key) && !is_read(&real_key);
+    !holds_a_secret(key) && !is_left_out && !is_a_secret(&real, &real_key, is_read)
+}
+
+/// The keys of all that the walk of a tree comes by.
+pub(crate) fn walked(root: &Path) -> HashSet<String> {
+    let listing = source_files(root).unwrap_or_default();
+    let files = listing.files.into_iter().map(|file| file.key);
+    files.chain(listing.others).collect()
 }
 
 /// Whether the walk goes into a directory with this name and path, unless it is a linked
@@ -408,20 +441,29 @@ fn is_passed_over(root: &Path, entry: &ignore::DirEntry) -> bool {
     entry.file_type().is_some_and(|kind| kind.is_dir()) && !is_entered(root, &name, entry.path())
 }
 
-/// Whether a scan of `root` goes into `directory`, which is somewhere below it. Found out by
-/// the same walk, along that one way.
+/// Whether a scan of `root` goes into `directory`, which is somewhere below it.
 pub fn goes_into(root: &Path, directory: &Path) -> bool {
-    let (below, to) = (root.to_path_buf(), directory.to_path_buf());
+    gets_to(root, directory, &[])
+}
+
+/// Whether the walk of a tree comes by the file `key`.
+pub(crate) fn comes_by(root: &Path, key: &str) -> bool {
+    gets_to(root, &root.join(key), SEARCHED_DIRS)
+}
+
+/// Whether the walk gets to `to`, found out by the same walk along that one way. It goes into
+/// the directories called as in `also` as well.
+fn gets_to(root: &Path, to: &Path, also: &'static [&str]) -> bool {
+    let (below, on_the_way) = (root.to_path_buf(), to.to_path_buf());
     let mut walk = walk_of(root);
     walk.filter_entry(move |entry| {
+        let is_searched = also.contains(&entry.file_name().to_string_lossy().as_ref());
         entry.depth() == 0
-            || to.starts_with(entry.path())
-                && !is_passed_over(&below, entry)
+            || on_the_way.starts_with(entry.path())
+                && (is_searched || !is_passed_over(&below, entry))
                 && !is_linked_worktree(entry.path())
     });
-    walk.build()
-        .flatten()
-        .any(|entry| entry.path() == directory)
+    walk.build().flatten().any(|entry| entry.path() == to)
 }
 
 /// Every source file under `root`, and the names of the others. The one walk there is: a scan,
@@ -535,8 +577,10 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
             let keys = files.iter().map(|file| &file.key).chain(&others);
             keys.map(String::as_str).collect::<HashSet<&str>>()
         });
-        let is_secret =
-            |file: &&SourceFile| leads_to_a_secret(&real_root, &file.path, |key| all.contains(key));
+        let is_secret = |file: &&SourceFile| {
+            as_it_is(&real_root, &file.path)
+                .is_none_or(|(real, key)| is_a_secret(&real, &key, |key| all.contains(key)))
+        };
         let secrets = files.iter().filter(is_renamed).filter(is_secret);
         secrets.map(|file| file.key.clone()).collect()
     };

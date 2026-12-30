@@ -442,36 +442,62 @@ fn places(index: &AstIndex, text: &str) -> Vec<String> {
     matches.into_iter().map(|hit| hit.file_path).collect()
 }
 
-/// A tree with a secret in it that links give another name, and the keys of these. A link to a
-/// single file takes a privilege on Windows.
-fn tree_with_a_secret(name: &str) -> (std::path::PathBuf, Vec<&'static str>) {
+/// A tree with secrets in it, and names for them that no scan would read. A link to a single
+/// file takes a privilege on Windows.
+fn tree_with_secrets(name: &str) -> (std::path::PathBuf, Vec<&'static str>) {
     let dir = std::env::temp_dir().join(format!("axiom-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join(".secrets")).expect("mkdir");
-    std::fs::write(dir.join(".env"), "KEY=NEEDLE\n").expect("write");
-    std::fs::write(dir.join(".secrets/token.json"), "[\"NEEDLE\"]\n").expect("write");
-    std::fs::write(dir.join("Gate.java"), "class Gate { int NEEDLE; }\n").expect("write");
+    std::fs::create_dir_all(dir.join(".hidden")).expect("mkdir");
+    for (file, text) in [
+        (".env", "KEY=NEEDLE\n"),
+        (".gitignore", "/local.txt\n"),
+        (".secrets/token.json", "[\"NEEDLE\"]\n"),
+        (".hidden/Token.java", "class Token { int NEEDLE; }\n"),
+        ("local.txt", "NEEDLE\n"),
+        (
+            "robot.json",
+            "{\"key\": \"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0NEEDLE\"}\n",
+        ),
+        ("Gate.java", "class Gate { int NEEDLE; }\n"),
+        ("Gate.cs", "class Gate { int NEEDLE; }\n"),
+    ] {
+        std::fs::write(dir.join(file), text).expect("write");
+    }
     link(&dir.join(".secrets"), &dir.join("open"));
+    let mut names = vec![
+        ".env",
+        "./.env",
+        ".secrets/token.json",
+        ".hidden/Token.java",
+        "local.txt",
+        "robot.json",
+        "open/token.json",
+    ];
+    if cfg!(windows) {
+        // The disk takes each of these for the file without what is behind its name.
+        names.extend([".env/.", ".env.", ".env::$DATA", "local.txt.", "LOCAL.TXT"]);
+    }
     #[cfg(unix)]
-    {
-        link(&dir.join(".env"), &dir.join("Settings.java"));
-        link(&dir.join(".secrets/token.json"), &dir.join("Token.java"));
+    for (to, at) in [
+        (".env", "Settings.java"),
+        (".secrets/token.json", "Token.java"),
+        ("local.txt", "Local.java"),
+    ] {
+        link(&dir.join(to), &dir.join(at));
+        names.push(at);
     }
-    let mut links = vec!["open/token.json"];
-    if cfg!(unix) {
-        links.extend(["Settings.java", "Token.java"]);
-    }
-    (dir, links)
+    (dir, names)
 }
 
-/// The scan passes such a link over. An index from an indexer names files as well, and it can
-/// come with a clone.
+/// The scan passes these over. An index from an indexer names files as well, and it can come
+/// with a clone. What it says about such a file is kept, and what is in the file is not read.
 #[test]
-fn a_document_that_leads_to_a_secret_is_not_read() {
-    let (dir, links) = tree_with_a_secret("scip-secret");
-    let named = links.iter().copied().chain([".env", "Gate.java"]);
+fn a_document_named_for_a_secret_is_not_read() {
+    let (dir, names) = tree_with_secrets("scip-secret");
+    let all = names.iter().copied().chain(["Gate.cs", "Gate.java"]);
     let mut index = Index::new();
-    index.documents = named
+    index.documents = all
         .enumerate()
         .map(|(at, file)| {
             let mut doc = Document::new();
@@ -486,44 +512,68 @@ fn a_document_that_leads_to_a_secret_is_not_read() {
     let summary = ast.ingest_scip_index(&index, &dir).expect("ingest");
     let found = places(&ast, "NEEDLE");
     let symbols = ast.list_symbols();
+    let reached: Vec<&str> = (0..names.len())
+        .filter(|at| {
+            let symbol = format!("com.example.T{at}");
+            ast.file_of_symbol(&symbol).is_some()
+        })
+        .map(|at| names[at])
+        .collect();
+    let of_gate = ast.file_of_symbol(&format!("com.example.T{}", names.len()));
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(found, ["Gate.java"]);
-    assert_eq!(
-        summary.unread.len(),
-        links.len() + 1,
-        "{:?}",
-        summary.unread
-    );
-    let shown = format!("{symbols:?}");
-    assert!(
-        !shown.contains("NEEDLE\"]") && !shown.contains("KEY="),
-        "{shown}"
-    );
+    assert_eq!(found, ["Gate.cs", "Gate.java"]);
+    assert_eq!(summary.unread, names);
+    assert_eq!(symbols.len(), names.len() + 2);
+    assert!(!format!("{symbols:?}").contains("NEEDLE"), "{symbols:?}");
+    assert_eq!(reached, [""; 0]);
+    assert!(of_gate.is_some_and(|file| file.ends_with("Gate.cs")));
 }
 
-/// A saved index names the files whose text is read again when it is loaded.
+/// A saved index names the files whose text is read again when it is loaded, and the file of a
+/// symbol, of which a query gives the text.
 #[test]
-fn a_saved_index_that_names_a_secret_by_another_name_does_not_get_it() {
-    let (dir, links) = tree_with_a_secret("saved-secret");
+fn a_saved_index_that_names_a_secret_does_not_get_it() {
+    let (dir, names) = tree_with_secrets("saved-secret");
     let path = dir.join(".axiom/index.json");
     let index = AstIndex::new();
     index.scan_directory(&dir).expect("scan");
     index.save_to_disk(&path).expect("save");
     let saved = std::fs::read_to_string(&path).expect("read");
     let saved: serde_json::Value = serde_json::from_str(&saved).expect("json");
+    assert!(saved["nodes"]["Gate"].is_object(), "{saved}");
 
     let mut old = saved.clone();
     old.as_object_mut().unwrap().remove("sources");
     let mut of_an_indexer = saved;
     of_an_indexer["sources"]["."]["scip"] = true.into();
-    for link in links {
-        old["file_to_symbols"][link] = serde_json::json!([]);
-        of_an_indexer["sources"]["."]["files"][link] = "0".into();
+    for index in [&mut old, &mut of_an_indexer] {
+        for name in &names {
+            let symbol = format!("in {name}");
+            index["file_to_symbols"][name] = serde_json::json!([symbol]);
+            let mut node = index["nodes"]["Gate"].clone();
+            node["symbol_path"] = symbol.clone().into();
+            index["nodes"][symbol] = node;
+        }
     }
-    let found = [old, of_an_indexer].map(|named| {
+    for name in &names {
+        of_an_indexer["sources"]["."]["files"][name] = "0".into();
+    }
+    let answers = [old, of_an_indexer].map(|named| {
         std::fs::write(&path, named.to_string()).expect("write");
-        places(&AstIndex::load_from_disk(&path).expect("load"), "NEEDLE")
+        let index = AstIndex::load_from_disk(&path).expect("load");
+        assert!(index.get_symbol("in .env").is_some(), "the fixture");
+        assert!(index.file_of_symbol("Gate").is_some(), "the fixture");
+        let reached = names.iter().filter(|name| {
+            index.file_of_symbol(&format!("in {name}")).is_some() || index.text_of(name).is_some()
+        });
+        let reached: Vec<String> = reached.map(|name| name.to_string()).collect();
+        (places(&index, "NEEDLE"), reached)
     });
+    // Whoever looks at the tree finds the one without a parser as well.
+    let expected = [vec!["Gate.java"], vec!["Gate.java", "Gate.cs"]];
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(found, [["Gate.java"], ["Gate.java"]]);
+    for ((found, reached), expected) in answers.into_iter().zip(expected) {
+        assert_eq!(found, expected);
+        assert_eq!(reached, [""; 0]);
+    }
 }

@@ -175,8 +175,8 @@ this repository, at depth 1:
 
 ```text
 suite             785 tests
-non-test symbols  2431
-reach >= 1 test   613 of 2431 asked
+non-test symbols  2437
+reach >= 1 test   614 of 2437 asked
 tests selected    mean 6.2, median 3, max 123
 pruned            mean 99.2%, median 99.6%
 mean Jaccard      0.00
@@ -321,7 +321,8 @@ axiom scan --scip index.scip --path .
 `--path` names the project root the index's relative paths resolve against. The
 index is written to `.axiom/index.json` exactly as a normal scan, so every MCP
 tool and CLI command works against it unchanged; `axiom_get_blast_radius` gains
-the most, since its edges are now the compiler's. Only the indexer can make that
+the most, since its edges are now the compiler's. A file it names that a scan leaves
+out, such as `.env`, is not read. Only the indexer can make that
 index again, so after an edit the answers keep coming from it and say in
 `index_stale` which files have changed since.
 

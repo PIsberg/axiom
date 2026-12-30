@@ -155,12 +155,11 @@ impl AstIndex {
                 let listing = source_files(root).unwrap_or_default();
                 let indexed = self.zoekt_index.read().unwrap();
                 let source = listing.files.into_iter().map(|file| file.key);
-                let source = source.filter(|key| {
-                    indexed.text_of(key).is_none()
-                        && !holds_a_secret(key)
-                        && !listing.not_searched.contains(key)
-                });
-                listing.others.into_iter().chain(source).collect()
+                let source = source
+                    .filter(|key| !holds_a_secret(key) && !listing.not_searched.contains(key));
+                // It can have read one that there is no parser for here.
+                let all = listing.others.into_iter().chain(source);
+                all.filter(|key| indexed.text_of(key).is_none()).collect()
             } else {
                 tree.others.clone()
             };
