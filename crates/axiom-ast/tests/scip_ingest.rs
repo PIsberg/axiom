@@ -449,10 +449,13 @@ fn tree_with_secrets(name: &str) -> (std::path::PathBuf, Vec<&'static str>) {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join(".secrets")).expect("mkdir");
     std::fs::create_dir_all(dir.join(".hidden")).expect("mkdir");
+    std::fs::create_dir_all(dir.join("target/generated")).expect("mkdir");
     for (file, text) in [
         (".env", "KEY=NEEDLE\n"),
-        (".gitignore", "/local.txt\n"),
-        (".secrets/token.json", "[\"NEEDLE\"]\n"),
+        (".gitignore", "/local.txt\n/local_settings.py\n/target\n"),
+        ("local_settings.py", "NEEDLE = 1\n"),
+        ("target/generated/Made.java", "class Made { int MADE; }\n"),
+        (".secrets/token.json", "{\"token\": \"NEEDLE\"}\n"),
         (".hidden/Token.java", "class Token { int NEEDLE; }\n"),
         ("local.txt", "NEEDLE\n"),
         (
@@ -471,6 +474,7 @@ fn tree_with_secrets(name: &str) -> (std::path::PathBuf, Vec<&'static str>) {
         ".secrets/token.json",
         ".hidden/Token.java",
         "local.txt",
+        "local_settings.py",
         "robot.json",
         "open/token.json",
     ];
@@ -495,13 +499,18 @@ fn tree_with_secrets(name: &str) -> (std::path::PathBuf, Vec<&'static str>) {
 #[test]
 fn a_document_named_for_a_secret_is_not_read() {
     let (dir, names) = tree_with_secrets("scip-secret");
-    let all = names.iter().copied().chain(["Gate.cs", "Gate.java"]);
+    // An indexer reads the code that a tool wrote as well.
+    let made = "target/generated/Made.java";
+    let all = names.iter().copied().chain(["Gate.cs", "Gate.java", made]);
     let mut index = Index::new();
     index.documents = all
         .enumerate()
         .map(|(at, file)| {
             let mut doc = Document::new();
             doc.relative_path = file.into();
+            if names.contains(&file) {
+                doc.text = "EMBEDDED\n".into();
+            }
             let symbol = sym(&format!("com/example/T{at}#"));
             doc.occurrences = vec![occ(symbol.clone(), 0, DEF, 0)];
             doc.symbols = vec![info(symbol, Kind::Class, "")];
@@ -511,6 +520,8 @@ fn a_document_named_for_a_secret_is_not_read() {
     let ast = AstIndex::new();
     let summary = ast.ingest_scip_index(&index, &dir).expect("ingest");
     let found = places(&ast, "NEEDLE");
+    assert_eq!(places(&ast, "EMBEDDED"), [""; 0]);
+    assert_eq!(places(&ast, "MADE"), [made]);
     let symbols = ast.list_symbols();
     let reached: Vec<&str> = (0..names.len())
         .filter(|at| {
@@ -523,7 +534,7 @@ fn a_document_named_for_a_secret_is_not_read() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(found, ["Gate.cs", "Gate.java"]);
     assert_eq!(summary.unread, names);
-    assert_eq!(symbols.len(), names.len() + 2);
+    assert_eq!(symbols.len(), names.len() + 3);
     assert!(!format!("{symbols:?}").contains("NEEDLE"), "{symbols:?}");
     assert_eq!(reached, [""; 0]);
     assert!(of_gate.is_some_and(|file| file.ends_with("Gate.cs")));
@@ -576,4 +587,34 @@ fn a_saved_index_that_names_a_secret_does_not_get_it() {
         assert_eq!(found, expected);
         assert_eq!(reached, [""; 0]);
     }
+}
+
+/// Below a root that the workspace leaves out, every file would look like one of its own.
+#[test]
+fn a_saved_index_is_not_of_a_tree_that_the_workspace_leaves_out() {
+    let (dir, _) = tree_with_secrets("saved-root");
+    let path = dir.join(".axiom/index.json");
+    let index = AstIndex::new();
+    index.scan_directory(&dir).expect("scan");
+    index.save_to_disk(&path).expect("save");
+    let saved = std::fs::read_to_string(&path).expect("read");
+    let saved: serde_json::Value = serde_json::from_str(&saved).expect("json");
+    let mut found = Vec::new();
+    for root in [".secrets", "open", "target/generated"] {
+        for scip in [true, false] {
+            let mut named = saved.clone();
+            let mut tree = named["sources"]["."].clone();
+            tree["scip"] = scip.into();
+            tree["files"] = serde_json::json!({"token.json": "0", "Made.java": "0"});
+            named["sources"] = serde_json::json!({ root: tree });
+            std::fs::write(&path, named.to_string()).expect("write");
+            let index = AstIndex::load_from_disk(&path).expect("load");
+            let drift = index.drift().expect("known");
+            assert!(drift[0].unreadable.is_some(), "{root}: {drift:?}");
+            found.extend(places(&index, "token"));
+            found.extend(places(&index, "class Made"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(found, [""; 0]);
 }

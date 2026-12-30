@@ -6,7 +6,7 @@
 
 use crate::AstIndex;
 use crate::loads::{Below, Group, Language, Loaders, Loads, Met, Unit, is_below};
-use crate::sources::{comes_by, inside, is_on_the_way, may_be_read, source_in};
+use crate::sources::{inside, is_on_the_way, may_be_read, source_in};
 use crate::trigram::Query;
 use axiom_proto::AstNode;
 use rayon::prelude::*;
@@ -524,7 +524,7 @@ impl AstIndex {
     pub fn text_of(&self, file: &str) -> Option<String> {
         let root = self.scan_root.read().unwrap().clone()?;
         let path = inside(&root, file)?;
-        let may = may_be_read(&root, file, &path, |key| comes_by(&root, key));
+        let may = may_be_read(&root, file, &path, |key| self.is_walked(&root, key));
         may.then(|| source_in(&path)).flatten()
     }
 

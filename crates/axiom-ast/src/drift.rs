@@ -4,7 +4,7 @@
 //! hash of every file it read, so that it can say which have changed since, and
 //! a scan of those trees is what brings it up to date.
 
-use crate::sources::{Listing, SourceFile, files_named, source_files, source_in};
+use crate::sources::{Listing, SourceFile, files_named, goes_into, source_files, source_in};
 use crate::{AstIndex, write_in_key_order};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -99,10 +99,12 @@ pub(crate) fn portable_root(root: &Path, workspace: &Path) -> String {
 
 /// The path a stored root stands for, if that is in the workspace. An index can
 /// come with a clone, and one that names another directory is not a reason to
-/// read what is there.
+/// read what is there. Nor is one that names a directory which a scan of the workspace
+/// leaves out: below `.secrets` every file would look like one of its own.
 pub(crate) fn root_in(workspace: &Path, stored: &str) -> Option<PathBuf> {
     let root = stays_below_root(stored).then(|| real_path(&workspace.join(stored)))?;
-    root.starts_with(workspace).then_some(root)
+    let is_a_part = || !root.is_dir() || goes_into(workspace, &root);
+    (root == workspace || root.starts_with(workspace) && is_a_part()).then_some(root)
 }
 
 /// The one spelling of a directory that roots are compared and joined in. On
@@ -312,7 +314,7 @@ impl Source {
     fn compare(&mut self, root: &Path) -> std::io::Result<Vec<String>> {
         if self.outside {
             return Err(std::io::Error::other(
-                "it is outside the workspace, and a saved index is not a reason to read there. Run 'axiom scan' in that directory and ask from there",
+                "it is outside the workspace or left out of it, and a saved index is not a reason to read there. Run 'axiom scan' in that directory and ask from there",
             ));
         }
         let Listing {

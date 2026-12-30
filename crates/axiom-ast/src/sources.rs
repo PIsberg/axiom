@@ -365,24 +365,28 @@ fn is_a_secret(real: &Path, key: &str, is_read: impl Fn(&str) -> bool) -> bool {
 }
 
 /// Whether the file `key` at `path` may be read because an index or an indexer names it. Either
-/// can come with a clone, so what a scan passes over is none, but for code that a tool has
-/// written: an indexer reads that, and nothing in it is a secret. `is_read` says whether the
-/// walk comes by a file.
+/// can come with a clone, so what a scan passes over is none, but for code in a directory that a
+/// tool writes, which an indexer reads. `is_read` says whether the walk comes by a file.
 pub(crate) fn may_be_read(
     root: &Path,
     key: &str,
     path: &Path,
     is_read: impl Fn(&str) -> bool,
 ) -> bool {
+    if path.symlink_metadata().is_err() {
+        // There is nothing to read, or not yet.
+        return !holds_a_secret(key);
+    }
     let Some((real, real_key)) = as_it_is(root, path) else {
         return false;
     };
-    let is_hidden = above(&real_key)
-        .split('/')
-        .any(|name| name.starts_with('.'));
-    // The walk follows a link into a hidden directory, and code is read there.
-    let is_left_out = is_hidden && !is_read(key) && !is_read(&real_key);
-    !holds_a_secret(key) && !is_left_out && !is_a_secret(&real, &real_key, is_read)
+    let mut directories = above(&real_key).split('/');
+    let is_hidden = directories.clone().any(|name| name.starts_with('.'));
+    let is_made =
+        is_code(&real) && !is_hidden && directories.any(|name| OUTPUT_DIRS.contains(&name));
+    // The walk follows a link into a directory that it leaves out, and code is read there.
+    let is_walked = || is_read(&real_key) || real_key != key && is_read(key);
+    !holds_a_secret(key) && (is_made || is_walked()) && !is_a_secret(&real, &real_key, &is_read)
 }
 
 /// The keys of all that the walk of a tree comes by.

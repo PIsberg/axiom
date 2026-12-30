@@ -1129,8 +1129,25 @@ impl AstIndex {
         let last = self.scan_root.read().unwrap();
         let root = roots.get(&rel).or(last.as_ref())?;
         let path = inside(root, &rel)?;
-        let may = may_be_read(root, &rel, &path, |key| comes_by(root, key));
+        let may = may_be_read(root, &rel, &path, |key| self.is_walked(root, key));
         may.then(|| path.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// Whether the walk of the tree at `root` comes by a file. It did at the last look, or it is
+    /// asked for this one.
+    pub(crate) fn is_walked(&self, root: &Path, key: &str) -> bool {
+        let was_seen = {
+            let sources = self.sources.read().unwrap();
+            let tree = sources.as_ref().and_then(|trees| trees.get(root));
+            // In a tree of an indexer these are the files that it named.
+            tree.filter(|tree| !tree.scip).is_some_and(|tree| {
+                let at = tree
+                    .seen
+                    .binary_search_by(|file| file.key.as_str().cmp(key));
+                at.is_ok()
+            })
+        };
+        was_seen || comes_by(root, key)
     }
 
     /// Whether a file is from a tree outside the workspace, which a saved index

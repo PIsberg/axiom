@@ -216,16 +216,15 @@ impl AstIndex {
             self.drop_file(&rel);
 
             // What the indexer says of such a file is kept, or an edge through it would be lost.
-            let is_there = path.exists();
-            let may = is_there && may_be_read(&abs_root, &rel, &path, |key| walked.contains(key));
-            if is_there && !may {
+            let may = may_be_read(&abs_root, &rel, &path, |key| walked.contains(key));
+            if !may {
                 unread.push(rel.clone());
             }
             let on_disk = may.then(|| source_in(&path)).flatten();
             if let Some(text) = &on_disk {
                 read.insert(rel.clone(), digest(Some(text)));
             }
-            let content = if !doc.text.is_empty() {
+            let content = if may && !doc.text.is_empty() {
                 doc.text.clone()
             } else {
                 on_disk.unwrap_or_default()

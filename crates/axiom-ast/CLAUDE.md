@@ -1,7 +1,7 @@
 # axiom-ast
 
 The indexer: parsers, the symbol graph, blast radius, Zoekt search, disk I/O, SCIP ingestion.
-`src/lib.rs` is 3,841 lines as of 2026-12-30 and holds several indexes that must stay in
+`src/lib.rs` is 3,858 lines as of 2026-12-30 and holds several indexes that must stay in
 agreement: `nodes` (symbol to `AstNode`), `reverse_deps` (symbol to dependents), and the
 type hierarchy and injection tables. Anything that inserts into one usually has to update the others.
 What only serves to work out edges at the end of a scan (`extents`, `jvm_files`, `pending_refs`) is not saved.
@@ -774,11 +774,14 @@ open on the way there (2026-12-30), each with a case in `axiom-core/tests/search
   `.gitignore` names, shows no secret in the name or the text. A link that makes code of a file without a parser is read
   only when the walk comes by that file itself.
 - **An index and a SCIP file name files too**, with no link at all, and no walk was there. `may_be_read` asks what the
-  path really is, since `.env.` and `LOCAL.TXT` are other names on Windows, and whether the walk comes by that. Code that
-  a tool wrote into a directory that is left out is read, unless that is a hidden one, since indexers read it too. It is
-  asked when an index is loaded, when a SCIP file is read, and by `file_of_symbol` and `text_of`, which a query gets its
-  text from. What SCIP says of a file that is not read stays in the graph, or an edge through it would be lost.
-  `tests/scip_ingest.rs` has the names. A new way from a name in an index to a file has to ask it as well.
+  path really is, since `.env.` and `LOCAL.TXT` are other names on Windows, and whether the walk comes by that. One
+  exception: code below `build`, `dist`, `target` or `vendor`, because an indexer reads what a tool wrote. It is asked
+  when an index is loaded, when a SCIP file is read, and by `file_of_symbol` and `text_of`, which a query gets its text
+  from. What SCIP says of a file that is not read stays in the graph, or an edge through it would be lost, and the text
+  that it has of it does not. `tests/scip_ingest.rs` has the names. A new way from a name in an index to a file has to
+  ask it as well.
+- **The root of a tree is such a name.** An index that calls `.secrets` a tree of its own would have every file in it look
+  like source, so `root_in` takes only a directory that a scan of the workspace goes into.
 - **While somebody replaces a file, Windows gives a path outside the tree for it.** `as_it_is` goes by its directory
   then, as `resolves_inside` does. The first version did not, and a symbol had no file for a moment.
 - **A key does not always start its line.** YAML, TOML and a patch have something in front of the mark and the key on the
