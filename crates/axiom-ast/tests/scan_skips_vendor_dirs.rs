@@ -99,8 +99,6 @@ fn what_the_project_ignores_is_not_indexed() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `build` in `src` is a module or a package. What a tool writes there is beside the file
-/// that it was told by.
 /// Where agents have a worktree each below the repository, every name was there once for each
 /// of them, and none was unambiguous any more. A submodule has a `.git` file as well.
 #[test]
@@ -115,11 +113,32 @@ fn a_worktree_of_the_same_repository_is_not_indexed_and_a_submodule_is() {
     );
     write(&root, "sub/src/lib.rs", "pub fn of_the_submodule() {}\n");
     write(&root, "sub/.git", "gitdir: ../.git/modules/sub\n");
-    let symbols = found(&root);
+    write(&root, "trees/one/docs/a.md", "NEEDLE\n");
+    write(&root, "trees/one-more/b.md", "NEEDLE\n");
+    let index = AstIndex::new();
+    index.scan_directory(&root).expect("scan");
+    let needles = index.search_tree("NEEDLE", axiom_ast::SearchMode::Literal, 10);
+    let matches = needles.expect("search").matches;
+    let files: Vec<&str> = matches.iter().map(|hit| hit.file_path.as_str()).collect();
+    assert_eq!(files, ["trees/one-more/b.md"]);
+    assert_eq!(found(&root), ["mine", "of_the_submodule"]);
+
+    // Here the walk does not come by the file, and the repository says where its worktrees are.
+    write(&root, ".gitignore", ".*\n");
+    std::fs::remove_dir_all(root.join("trees/one")).unwrap();
+    let main = axiom_ast::real_path(&root);
+    let main = main.to_string_lossy().replace('\\', "/");
+    write(&root, "trees/two/src/lib.rs", "pub fn mine() {}\n");
+    let kept = format!("{main}/.git/worktrees/two");
+    write(&root, "trees/two/.git", &format!("gitdir: {kept}\n"));
+    let link = format!("{main}/trees/two/.git\n");
+    write(&root, ".git/worktrees/two/gitdir", &link);
+    assert_eq!(found(&root), ["mine", "of_the_submodule"]);
     let _ = std::fs::remove_dir_all(&root);
-    assert_eq!(symbols, ["mine", "of_the_submodule"]);
 }
 
+/// `build` in `src` is a module or a package. What a tool writes there is beside the file
+/// that it was told by.
 #[test]
 fn a_source_directory_can_have_the_name_of_an_output_directory() {
     let root = tmp("named");

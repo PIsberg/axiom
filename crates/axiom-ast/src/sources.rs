@@ -4,7 +4,7 @@ use crate::AstIndex;
 use crate::drift::{real_path, stays_below_root, without_prefix};
 use ignore::WalkState;
 use rayon::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -343,12 +343,23 @@ fn leads_to_a_secret(root: &Path, path: &Path) -> bool {
             && source_in(&real).is_none_or(|text| has_a_secret_in_it(Path::new(&key), &text))
 }
 
-/// Whether the walk goes into a directory with this name and path.
+/// Whether the walk goes into a directory with this name and path, unless it is a linked
+/// worktree.
 fn is_entered(root: &Path, name: &str, path: &Path) -> bool {
     !(name.starts_with('.')
         || AstIndex::SKIP_DIRS.contains(&name)
-        || OUTPUT_DIRS.contains(&name) && !is_module(root, path)
-        || is_linked_worktree(path))
+        || OUTPUT_DIRS.contains(&name) && !is_module(root, path))
+}
+
+/// Where the repository at `root` says that its linked worktrees are. Nothing is looked up:
+/// what is in there can name any path.
+fn said_worktrees(root: &Path) -> HashSet<PathBuf> {
+    let kept = std::fs::read_dir(root.join(".git/worktrees"));
+    let links = kept.into_iter().flatten().flatten().filter_map(|kept| {
+        let link = std::fs::read_to_string(kept.path().join("gitdir")).ok()?;
+        Some(Path::new(link.trim()).parent()?.to_path_buf())
+    });
+    links.collect()
 }
 
 /// Whether a scan of `root` would come by a file with this key, which may be gone. What a
@@ -358,7 +369,7 @@ pub(crate) fn is_on_the_way(root: &Path, key: &str) -> bool {
     let directories = above(key).split('/').filter(|name| !name.is_empty());
     let mut directories = directories.map(|name| {
         path.push(name);
-        is_entered(root, name, &path)
+        is_entered(root, name, &path) && !is_linked_worktree(&path)
     });
     directories.all(|is_entered| is_entered)
 }
@@ -387,7 +398,10 @@ pub fn goes_into(root: &Path, directory: &Path) -> bool {
     let (below, to) = (root.to_path_buf(), directory.to_path_buf());
     let mut walk = walk_of(root);
     walk.filter_entry(move |entry| {
-        entry.depth() == 0 || to.starts_with(entry.path()) && !is_passed_over(&below, entry)
+        entry.depth() == 0
+            || to.starts_with(entry.path())
+                && !is_passed_over(&below, entry)
+                && !is_linked_worktree(entry.path())
     });
     walk.build()
         .flatten()
@@ -436,12 +450,17 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
         }
     };
     let below = root.to_path_buf();
+    // To ask each directory whether it is one took more time than all the rest: 140 ms of
+    // 400 for each request, in a tree with 5,500 directories.
+    let worktrees = said_worktrees(root);
     let walk = walk_of(root)
         .filter_entry(move |entry| {
             let name = entry.file_name().to_string_lossy();
             let is_searched = SEARCHED_DIRS.contains(&name.as_ref());
             entry.depth() == 0
-                || (is_searched || !is_passed_over(&below, entry)) && !leads_out(entry)
+                || (is_searched || !is_passed_over(&below, entry))
+                    && !(worktrees.contains(entry.path()) && is_linked_worktree(entry.path()))
+                    && !leads_out(entry)
         })
         .build_parallel();
 
@@ -476,26 +495,30 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
     if let Some(e) = failed.into_inner().unwrap() {
         return Err(e);
     }
+    let mut others: Vec<String> = others.into_inner().unwrap();
+    // A worktree that the repository did not name shows by its `.git`, which is a file.
+    let worktrees: BTreeSet<String> = others
+        .iter()
+        .filter_map(|key| key.strip_suffix("/.git"))
+        .filter(|directory| is_linked_worktree(&root.join(directory)))
+        .map(str::to_string)
+        .collect();
     let mut links_out = std::mem::take(&mut *links_out.lock().unwrap());
+    links_out.retain(|key| !is_at_or_below(key, &worktrees));
     links_out.sort();
     let links_in: BTreeSet<String> = links_in.lock().unwrap().drain(..).collect();
-    let is_behind_a_link = |key: &str| {
-        let mut ways = std::iter::successors(Some(key), |at| {
-            Some(above(at)).filter(|above| !above.is_empty())
-        });
-        ways.any(|at| links_in.contains(at))
-    };
+    let is_behind_a_link = |key: &str| is_at_or_below(key, &links_in);
     let mut files = files.into_inner().unwrap();
     let real_root = real_path(root);
     files.retain(|file: &SourceFile| {
         // In a directory that is a link a file has its own name still.
         let is_renamed = is_code(&file.path) && links_in.contains(&file.key);
-        !(is_renamed && leads_to_a_secret(&real_root, &file.path))
+        !is_at_or_below(&file.key, &worktrees)
+            && !(is_renamed && leads_to_a_secret(&real_root, &file.path))
     });
     files.sort();
     // Under its own name it is there as well, unless that is one that is not searched.
-    let mut others = others.into_inner().unwrap();
-    others.retain(|key| !is_behind_a_link(key));
+    others.retain(|key| !is_behind_a_link(key) && !is_at_or_below(key, &worktrees));
     others.sort();
     let not_searched = files
         .iter()
@@ -508,6 +531,14 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
         others,
         not_searched,
     })
+}
+
+/// Whether a path is one of these, or in one of them.
+fn is_at_or_below(path: &str, directories: &BTreeSet<String>) -> bool {
+    let mut ways = std::iter::successors(Some(path), |at| {
+        Some(above(at)).filter(|above| !above.is_empty())
+    });
+    !directories.is_empty() && ways.any(|at| directories.contains(at))
 }
 
 /// Whether there is a parser for a file.

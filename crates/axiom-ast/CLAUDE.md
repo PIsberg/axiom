@@ -43,7 +43,10 @@ all 2,108 tests of a project after every change. `build`, `dist`, `target` and `
 and that hid `src/build/elf.rs` of the `object` crate and would hide a Java package `com.dist`. In `src` or
 `tests` one is source unless a manifest is beside it. A linked worktree is the same repository again, and with a
 few of them below the main one no name was unambiguous (#181); its `.git` is a file that leads to `worktrees`, and
-that of a submodule, which is source, to `modules`. `tests/scan_skips_vendor_dirs.rs` pins all of it.
+that of a submodule, which is source, to `modules`. The walk asks no directory whether it is one: that was 140 of the
+400 ms of each request in a tree of 5,500 directories (2026-12-30). `said_worktrees` reads what the repository keeps, and
+the `.git` file of any other shows after the walk, unless the tree ignores such names. `tests/scan_skips_vendor_dirs.rs`
+pins all of it.
 `goes_into` asks the same walk whether it gets to one directory, for the discovery of an index in axiom-core.
 
 ### A lock is taken over by one, and given back at once
