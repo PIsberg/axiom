@@ -1413,7 +1413,7 @@ async fn main() -> Result<()> {
             );
             if found.matches.is_empty() {
                 println!("  {} files were searched.", found.files);
-                println!("  Not searched: {}.", axiom_ast::AstIndex::NOT_SEARCHED);
+                println!("  Not searched: {}.", found.not_searched);
             }
             if !found.too_large.is_empty() {
                 println!("  Too large to be read: {}", found.too_large.join(", "));

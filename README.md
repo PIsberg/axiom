@@ -275,7 +275,8 @@ with hidden directories, `node_modules` and the like, and `build`, `dist`,
 `target` and `vendor` unless they are a module in `src` or `tests`. To index
 something git ignores, generated source for example, put it back with a `!` line in
 a `.ignore` file. A link that leads out of the folder is not followed, and the
-summary names it. A git worktree below the folder is left out: an agent that works
+summary names it. Nor is one that gives a file with a secret, such as `.env`, the name of
+source code. A git worktree below the folder is left out: an agent that works
 in one starts its server there and gets that tree, with an index of its own. An agent
 that shares the server of another one names its directory in `workspace`, which every
 tool takes, and is answered from the worktree that it is in.

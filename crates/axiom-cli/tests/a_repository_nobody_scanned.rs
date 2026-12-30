@@ -230,3 +230,41 @@ fn a_repository_in_no_language_that_has_a_parser_is_searched_and_has_no_symbols(
     assert_eq!(found["matches"][0]["file_path"], "src/enemy.gd", "{found}");
     assert_refused(&answers[1], "no file");
 }
+
+/// An index from an older axiom does not say which files it was made from. With the setting that
+/// keeps the tree from being read in its place, all that is left is to say so.
+#[test]
+fn an_old_index_is_answered_from_with_a_warning_where_nothing_may_be_read() {
+    let repo = Dir::repository();
+    repo.write("pom.xml", "<a>NEEDLE</a>\n");
+    let scan = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .args(["scan", "--path", "."])
+        .current_dir(&repo.0)
+        .output()
+        .unwrap();
+    assert!(scan.status.success(), "{scan:?}");
+    let saved = std::fs::read_to_string(repo.index()).unwrap();
+    let mut saved: Value = serde_json::from_str(&saved).unwrap();
+    assert!(!saved["sources"].is_null(), "it says what it was made from");
+    saved.as_object_mut().unwrap().remove("sources");
+    std::fs::write(repo.index(), saved.to_string()).unwrap();
+    repo.write("src/gate.py", "def is_shut(depth):\n    return depth < 1\n");
+
+    let off = [("AXIOM_AUTO_REFRESH", Path::new("off"))];
+    let answers = ask(&repo.0, &off, &[query("is_open"), search("NEEDLE")]);
+    for (_, answer) in &answers {
+        let why = answer["index_stale"]["reason"].as_str().unwrap_or_default();
+        assert!(why.contains("AXIOM_AUTO_REFRESH is off"), "{answer}");
+    }
+    assert_eq!(answers[0].1["symbol_path"], "src/gate.py::is_open");
+    // Nobody has looked which other files there are.
+    let left_out = answers[1].1["not_searched"].as_str().unwrap_or_default();
+    assert!(left_out.contains("pom.xml"), "{}", answers[1].1);
+
+    let answers = ask(&repo.0, &[], &[query("is_shut"), search("NEEDLE")]);
+    for (_, answer) in &answers {
+        assert!(answer.get("index_stale").is_none(), "{answer}");
+    }
+    assert_eq!(answers[0].1["symbol_path"], "src/gate.py::is_shut");
+    assert_eq!(answers[1].1["matches_count"], 1, "{}", answers[1].1);
+}

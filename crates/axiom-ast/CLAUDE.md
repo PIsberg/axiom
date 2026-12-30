@@ -757,7 +757,20 @@ rather than a silent skip; scip-java emits the same format and would slot in the
 a scan reads, and that is not `pom.xml`, `ci.yml`, a `Dockerfile` or a language without a parser: a search for
 `maven-surefire-plugin` in a Maven project answered `matches_count: 0` (#148). Those are `Listing::others`, found by
 the same walk and read from the disk by the search, so they cost a start nothing. What is still left out is
-`NOT_SEARCHED`, and an answer without a match has it. Change the two together.
+`NOT_SEARCHED`, and an answer without a match has it. Change the two together. An index that does not say what it was
+made from has no such list, and then `Found::not_searched` says that as well.
+
+**A file with a secret is not searched, by any name.** An agent that may not open `.env` may still search. What was left
+open on the way there (2026-12-30), each with a case in `axiom-core/tests/search_reads_every_text_file.rs`:
+
+- **The name of a link says nothing about the file.** `settings.json` that leads to `.env` was searched, and the lines of
+  `settings.py` that does were symbols. A link that makes code of such a file is not listed at all (`leads_to_a_secret`).
+  What has no parser is `Listing::not_searched` behind a link: it is in the graph's file list, where a `tsconfig.json`
+  counts, and a search passes it over.
+- **A key does not always start its line.** YAML, TOML and a patch have something in front of the mark and the key on the
+  next line, and a locked key has headers before it. `has_a_key_in_it` looks for a line of a key up to the next mark: 40
+  characters with capitals, small letters and a digit. A SHA-256 has no capitals and a path hardly ever a digit.
+- **Code with a key in it is searched**, on purpose. "No match" for a function in it would be wrong.
 
 `src/trigram.rs` is rebuilt from the source on every server start, and brought up to date by every scan, so
 its cost per file is time somebody waits. A file whose text did not change is left as it is: on 3,314

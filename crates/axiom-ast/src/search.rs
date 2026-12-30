@@ -29,11 +29,13 @@ pub struct Found {
     pub files: usize,
     /// Files that are text and too large to be read for a question.
     pub too_large: Vec<String>,
+    /// What it did not look at, for an answer that found nothing.
+    pub not_searched: String,
 }
 
 impl AstIndex {
-    /// What a search does not look at, for an answer that found nothing.
-    pub const NOT_SEARCHED: &str = "what .gitignore names, hidden directories except those for CI and builds (.github, .gitlab, .circleci, .cargo, .mvn), directories of dependencies and build output (node_modules, venv, build, dist, target, vendor), binary files, links, and files that are there to hold a secret (such as .env, .npmrc, .pem and .key) or have a private key in them";
+    /// What no search looks at.
+    const NOT_SEARCHED: &str = "what .gitignore names, hidden directories except those for CI and builds (.github, .gitlab, .circleci, .cargo, .mvn), directories of dependencies and build output (node_modules, venv, build, dist, target, vendor), binary files, links to files that are no source code, and files that are there to hold a secret (such as .env, .npmrc, .pem and .key) or have a private key in them";
 
     /// Search all the text of the tree, or the names of symbols when that yields nothing.
     /// What is indexed comes first, and then the other files by their names.
@@ -50,9 +52,22 @@ impl AstIndex {
         let query = Query::new(query, compiled.as_ref());
         // One more than is shown says whether there are more.
         let wanted = max_results.saturating_add(1);
+        let (left_out, is_listed) = {
+            let sources = self.sources.read().unwrap();
+            let trees = || sources.iter().flat_map(|trees| trees.values());
+            let left_out = trees().flat_map(|tree| tree.not_searched.clone()).collect();
+            let is_listed = sources.is_some() && trees().all(|tree| !tree.outside);
+            (left_out, is_listed)
+        };
+        let mut not_searched = Self::NOT_SEARCHED.to_string();
+        if !is_listed {
+            // An index from an older axiom, or one of a tree that is not to be read.
+            not_searched.push_str(", and every file without a parser, such as pom.xml, since the index does not say which there are");
+        }
         let (mut matches, mut files) = {
             let indexed = self.zoekt_index.read().unwrap();
-            (indexed.search(&query, wanted), indexed.searched())
+            let matches = indexed.search_without(&left_out, &query, wanted);
+            (matches, indexed.searched(&left_out))
         };
         let mut too_large = Vec::new();
         if matches.len() < wanted {
@@ -87,6 +102,7 @@ impl AstIndex {
             more,
             files,
             too_large,
+            not_searched,
         })
     }
 
@@ -139,8 +155,11 @@ impl AstIndex {
                 let listing = source_files(root).unwrap_or_default();
                 let indexed = self.zoekt_index.read().unwrap();
                 let source = listing.files.into_iter().map(|file| file.key);
-                let source =
-                    source.filter(|key| indexed.text_of(key).is_none() && !holds_a_secret(key));
+                let source = source.filter(|key| {
+                    indexed.text_of(key).is_none()
+                        && !holds_a_secret(key)
+                        && !listing.not_searched.contains(key)
+                });
                 listing.others.into_iter().chain(source).collect()
             } else {
                 tree.others.clone()

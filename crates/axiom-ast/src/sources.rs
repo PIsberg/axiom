@@ -28,6 +28,8 @@ pub struct Listing {
     pub links_out: Vec<String>,
     /// The keys of what else is there, sorted. A search for text reads it, and nothing else.
     pub others: Vec<String>,
+    /// Those of `files` that a search passes over: a link leads to them, and they are no code.
+    pub not_searched: BTreeSet<String>,
 }
 
 /// Where the file `key` names is, if that is in the tree at `root`. A key can
@@ -61,8 +63,7 @@ pub(crate) fn text_in(path: &Path) -> Option<String> {
 /// The text of a file that a scan reads. What has no parser is only searched, so there a byte
 /// that is no text does no harm to the rest.
 pub(crate) fn source_in(path: &Path) -> Option<String> {
-    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-    if AstIndex::indexed_extensions().any(|known| known == ext) {
+    if is_code(path) {
         return text_in(path);
     }
     let bytes = std::fs::read(path).ok()?;
@@ -105,12 +106,16 @@ pub(crate) fn has_a_secret_in_it(path: &Path, text: &str) -> bool {
 
 /// A key can come after its certificate, and JSON has it in one line with `\n` for each end of
 /// one. Text about keys has the mark and nothing of a key behind it.
+///
+/// Where something stands in front of the mark, as in YAML, TOML and a patch, the key starts on
+/// the next line, and one that is locked has headers before it. It is told by a line of it then.
 fn has_a_key_in_it(text: &str) -> bool {
     const ENDS: [&str; 2] = ["PRIVATE KEY-----", "PRIVATE KEY BLOCK-----"];
     text.match_indices("-----BEGIN ").any(|(at, mark)| {
         // No more than it takes: a line can be the whole file, with a mark in every part of it.
-        let line = text[at + mark.len()..].chars();
-        let line: String = line.take_while(|c| *c != '\n').take(100).collect();
+        let rest = &text[at + mark.len()..];
+        let line = rest.chars().take_while(|c| *c != '\n');
+        let line: String = line.take(100).collect();
         let ends = ENDS
             .iter()
             .filter_map(|end| Some(line.find(end)? + end.len()));
@@ -122,8 +127,24 @@ fn has_a_key_in_it(text: &str) -> bool {
             (before.is_empty() || before.ends_with('\n')) && line[end..].trim().is_empty();
         let is_of_a_key = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=');
         let behind = line[end..].trim_start_matches(['\\', 'n', 'r', ' ']);
-        is_alone || behind.chars().take_while(is_of_a_key).count() >= 16
+        if is_alone || behind.chars().take_while(is_of_a_key).count() >= 16 {
+            return true;
+        }
+        // Up to the next mark, which keeps this from reading a file once for each of them.
+        let key = rest[end..].split("-----").next().unwrap_or_default();
+        let key: String = key.chars().take(1000).collect();
+        key.split(|c| !is_of_a_key(&c)).any(is_a_line_of_a_key)
     })
+}
+
+/// Whether this is as long as a line of a key and as mixed. A hash has no capitals, and a path
+/// has hardly ever a digit in it.
+fn is_a_line_of_a_key(word: &str) -> bool {
+    let has = |kind: fn(&u8) -> bool| word.as_bytes().iter().any(kind);
+    word.len() >= 40
+        && has(u8::is_ascii_uppercase)
+        && has(u8::is_ascii_lowercase)
+        && has(u8::is_ascii_digit)
 }
 
 /// Whether a line of TOML gives a token, also within a table: `own = { "token" = "..." }`.
@@ -308,6 +329,20 @@ pub(crate) fn holds_a_secret(key: &str) -> bool {
         || key.ends_with(".mvn/settings.xml")
 }
 
+/// Whether a link called `path` leads to a file that is there for a secret. Its own name says
+/// nothing of that: `settings.py` can be `.env`, and its lines were symbols then. One that
+/// cannot be told is taken for one.
+fn leads_to_a_secret(root: &Path, path: &Path) -> bool {
+    let Ok(real) = path.canonicalize().map(without_prefix) else {
+        return true;
+    };
+    let key = AstIndex::key_under_root(root, &real);
+    // Code can have a key in it and is read. This is only called code.
+    holds_a_secret(&key)
+        || !is_code(&real)
+            && source_in(&real).is_none_or(|text| has_a_secret_in_it(Path::new(&key), &text))
+}
+
 /// Whether the walk goes into a directory with this name and path.
 fn is_entered(root: &Path, name: &str, path: &Path) -> bool {
     !(name.starts_with('.')
@@ -369,7 +404,8 @@ pub fn goes_into(root: &Path, directory: &Path) -> bool {
 /// of it has the same index. The user's global git excludes are not read: they
 /// are not part of the tree, and would make its index depend on the machine.
 ///
-/// A link is followed to somewhere else in the tree and not out of it.
+/// A link is followed to somewhere else in the tree and not out of it, nor to a file that is
+/// there for a secret.
 pub fn source_files(root: &Path) -> std::io::Result<Listing> {
     // Asked first, because a walk of nothing finds nothing and says so as if it
     // had looked.
@@ -440,20 +476,44 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
     if let Some(e) = failed.into_inner().unwrap() {
         return Err(e);
     }
-    let mut files = files.into_inner().unwrap();
-    files.sort();
     let mut links_out = std::mem::take(&mut *links_out.lock().unwrap());
     links_out.sort();
-    let mut others = others.into_inner().unwrap();
+    let links_in: BTreeSet<String> = links_in.lock().unwrap().drain(..).collect();
+    let is_behind_a_link = |key: &str| {
+        let mut ways = std::iter::successors(Some(key), |at| {
+            Some(above(at)).filter(|above| !above.is_empty())
+        });
+        ways.any(|at| links_in.contains(at))
+    };
+    let mut files = files.into_inner().unwrap();
+    let real_root = real_path(root);
+    files.retain(|file: &SourceFile| {
+        // In a directory that is a link a file has its own name still.
+        let is_renamed = is_code(&file.path) && links_in.contains(&file.key);
+        !(is_renamed && leads_to_a_secret(&real_root, &file.path))
+    });
+    files.sort();
     // Under its own name it is there as well, unless that is one that is not searched.
-    let links_in = std::mem::take(&mut *links_in.lock().unwrap());
-    others.retain(|key| !links_in.iter().any(|link| Path::new(key).starts_with(link)));
+    let mut others = others.into_inner().unwrap();
+    others.retain(|key| !is_behind_a_link(key));
     others.sort();
+    let not_searched = files
+        .iter()
+        .filter(|file| !is_code(&file.path) && is_behind_a_link(&file.key))
+        .map(|file| file.key.clone())
+        .collect();
     Ok(Listing {
         files,
         links_out,
         others,
+        not_searched,
     })
+}
+
+/// Whether there is a parser for a file.
+pub(crate) fn is_code(path: &Path) -> bool {
+    let ext = path.extension().and_then(|ext| ext.to_str());
+    ext.is_some_and(|ext| AstIndex::indexed_extensions().any(|known| known == ext))
 }
 
 pub(crate) fn is_source(path: &Path) -> bool {

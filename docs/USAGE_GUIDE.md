@@ -705,11 +705,14 @@ GDScript. Matches in indexed source come first, then the others by path.
 An answer with no match says how much was looked at: `searched_files` is the number of
 files, and `not_searched` names what is left out. That is what `.gitignore` names,
 hidden directories except `.github`, `.gitlab`, `.circleci`, `.cargo` and `.mvn`,
-directories of dependencies and build output, binary files, links to something that is
-searched under its own name, and files that are there to hold a secret (such as `.env`,
-`.npmrc`, `credentials.json`, `.tfstate` and `.pem`) or have a private key in them. `too_large` names each
-text file of more than 8 MB that was not read. Use another tool for those before you conclude that a text is
-nowhere.
+directories of dependencies and build output, binary files, links to files that are no
+source code, and files that are there to hold a secret (such as `.env`, `.npmrc`,
+`credentials.json`, `.tfstate` and `.pem`) or have a private key in them. What a link leads
+to is searched under its own name, if it is searched at all. Source code is searched under the
+name of the link as well, and a link that gives a file with a secret the name of source code
+is not read. With an index that does not say which other files there are,
+`not_searched` names those too. `too_large` names each text file of more than 8 MB that was
+not read. Use another tool for those before you conclude that a text is nowhere.
 
 `mode` is `literal` by default, so `.` and `(` match themselves. `regex` compiles
 the query as a pattern; `auto` uses regex only for a query containing something

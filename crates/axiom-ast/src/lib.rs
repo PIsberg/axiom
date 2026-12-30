@@ -1978,6 +1978,7 @@ impl AstIndex {
             files: mut listed,
             links_out,
             others,
+            not_searched,
         } = source_files(&abs_root)?;
         if let Some(was) = was {
             listed.retain(|file| !was.contains_key(&file.key));
@@ -2014,6 +2015,7 @@ impl AstIndex {
                 .collect(),
             seen: listed.clone(),
             others,
+            not_searched,
             outside: false,
         };
         let mut files: Vec<(String, String)> = Vec::new();
@@ -2855,7 +2857,10 @@ impl AstIndex {
             }
             Some(trees) => {
                 for (root, source) in trees.iter_mut().filter(|(_, tree)| !tree.outside) {
-                    let mut files = source.list(root).unwrap_or_default().files;
+                    let listing = source.list(root).unwrap_or_default();
+                    source.others = listing.others;
+                    source.not_searched = listing.not_searched;
+                    let mut files = listing.files;
                     files.retain(|file| source.files.contains_key(&file.key));
                     let found = read(files);
                     // These are as they were, so the first look for changes need

@@ -7,7 +7,7 @@
 use crate::sources::{Listing, SourceFile, files_named, source_files, source_in};
 use crate::{AstIndex, write_in_key_order};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -34,6 +34,9 @@ pub(crate) struct Source {
     /// not indexed.
     #[serde(skip)]
     pub others: Vec<String>,
+    /// The keys of those files that a search passes over, at the last look.
+    #[serde(skip)]
+    pub not_searched: BTreeSet<String>,
     /// Whether a saved index named a tree outside the workspace it is in.
     #[serde(skip)]
     pub outside: bool,
@@ -313,9 +316,13 @@ impl Source {
             ));
         }
         let Listing {
-            files: now, others, ..
+            files: now,
+            others,
+            not_searched,
+            ..
         } = self.list(root)?;
         self.others = others;
+        self.not_searched = not_searched;
         // All of them, since one that was gone before the index was loaded has
         // not been seen and is not there now either.
         if now == self.seen && now.len() == self.files.len() {

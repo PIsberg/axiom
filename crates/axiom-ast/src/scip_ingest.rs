@@ -259,6 +259,7 @@ impl AstIndex {
                     files: read,
                     seen: Vec::new(),
                     others: Vec::new(),
+                    not_searched: Default::default(),
                     outside: false,
                 },
             );

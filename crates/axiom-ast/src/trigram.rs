@@ -6,11 +6,11 @@
 //! Each file's trigrams are now sorted and freed of duplicates first, all files
 //! at once, and only those are added.
 
-use crate::sources::{has_a_secret_in_it, holds_a_secret};
-use crate::{AstIndex, ZoektMatch};
+use crate::ZoektMatch;
+use crate::sources::{has_a_secret_in_it, holds_a_secret, is_code};
 use rayon::prelude::*;
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 struct Document {
@@ -95,9 +95,7 @@ fn trigrams(text: &str) -> Vec<u32> {
 /// searched: "no match" for a function in it would be wrong.
 fn is_secret(path: &str, text: &str) -> bool {
     let file = Path::new(path);
-    let ext = file.extension().and_then(|ext| ext.to_str());
-    let is_code = ext.is_some_and(|ext| AstIndex::indexed_extensions().any(|one| one == ext));
-    holds_a_secret(path) || !is_code && has_a_secret_in_it(file, text)
+    holds_a_secret(path) || !is_code(file) && has_a_secret_in_it(file, text)
 }
 
 impl ZoektIndex {
@@ -170,16 +168,28 @@ impl ZoektIndex {
         });
     }
 
-    /// How many files a search looks at.
-    pub(crate) fn searched(&self) -> usize {
+    /// How many files a search looks at that leaves out these.
+    pub(crate) fn searched(&self, left_out: &BTreeSet<String>) -> usize {
         let documents = self.documents.iter().flatten();
-        documents.filter(|document| !document.is_secret).count()
+        documents
+            .filter(|document| !document.is_secret && !left_out.contains(&document.path))
+            .count()
     }
 
     /// The first `max_results` matching lines, by path and then by line.
     pub(crate) fn search(&self, query: &Query, max_results: usize) -> Vec<ZoektMatch> {
+        self.search_without(&BTreeSet::new(), query, max_results)
+    }
+
+    /// The same, with nothing from these files.
+    pub(crate) fn search_without(
+        &self,
+        left_out: &BTreeSet<String>,
+        query: &Query,
+        max_results: usize,
+    ) -> Vec<ZoektMatch> {
         let mut candidates = self.candidates(query.text, query.pattern.is_some());
-        candidates.retain(|document| !document.is_secret);
+        candidates.retain(|document| !document.is_secret && !left_out.contains(&document.path));
         candidates.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 
         let mut matches = Vec::new();

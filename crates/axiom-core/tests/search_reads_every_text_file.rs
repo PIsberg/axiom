@@ -87,6 +87,11 @@ async fn a_text_is_found_in_a_file_that_has_no_parser() {
             "keys.md",
             b"NEEDLE: it starts with `-----BEGIN PRIVATE KEY-----`.\n",
         ),
+        // Nor has one that goes on with something long that is no key.
+        (
+            "guide.md",
+            b"NEEDLE `-----BEGIN PRIVATE KEY-----` is in src/main/java/com/example/security/KeyReaderTest\nat 8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92\n",
+        ),
         // One that has a parser and is in a directory that is not indexed.
         (".github/scripts/check.py", b"NEEDLE = 2\n"),
         // PowerShell writes this.
@@ -103,6 +108,7 @@ async fn a_text_is_found_in_a_file_that_has_no_parser() {
         "Dockerfile:2",
         "a.tfvars.example:1",
         "game/enemy.gd:1",
+        "guide.md:1",
         "keys.md:1",
         "notes.txt:1",
         "pom.xml:2",
@@ -163,6 +169,28 @@ async fn an_answer_of_nothing_says_what_was_not_looked_at() {
         (
             "infra/robot.json",
             b"{\"key\": \"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0NEEDLE\"}\n",
+        ),
+        // The mark has something in front of it, and the key starts on the next line.
+        (
+            "infra/values.yaml",
+            b"key: \"-----BEGIN PRIVATE KEY-----\n  MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\n  NEEDLE\"\n",
+        ),
+        (
+            "infra/values.toml",
+            b"key = \"\"\"-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIIrYSSNQFaA2Hwf1duRSxKtLYX5CB04fSeQ6tF1aY/PuoAoGCCqGSM49\nNEEDLE\n\"\"\"\n",
+        ),
+        (
+            "add-key.patch",
+            b"+-----BEGIN PRIVATE KEY-----\r\n+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\r\n+NEEDLE\r\n",
+        ),
+        // It has headers before the key, all in one line.
+        (
+            "infra/locked.json",
+            b"{\"key\": \"-----BEGIN RSA PRIVATE KEY-----\\nProc-Type: 4,ENCRYPTED\\nDEK-Info: AES-128-CBC,8D969EEF6ECAD3C29A3A629280E686CF\\n\\nq3k1TzVnYx0b8JmWcR5uHfLpE2sGoAi7DvKQyNt4XwZrB6eMhCjU9lSgPa+O/dIF\\nNEEDLE\"}\n",
+        ),
+        (
+            "infra/signer.json",
+            b"{\"key\": \"-----BEGIN PGP PRIVATE KEY BLOCK-----\\nVersion: GnuPG v2\\nComment: of the build\\n\\nlQOYBGNq3k1TzVnYx0b8JmWcR5uHfLpE2sGoAi7DvKQyNt4XwZrB6eMhCjU9lSgP\\nNEEDLE\"}\n",
         ),
         // One that no name gives away.
         (
@@ -249,11 +277,42 @@ async fn a_link_is_no_way_to_a_file_that_is_left_out() {
         ("src/gate.py", b"x = 1\n"),
         (".env", b"KEY=NEEDLE\n"),
         (".secrets/token", b"NEEDLE\n"),
+        // A scan reads these two kinds, and by the name of the link nothing said what they are.
+        (".secrets/token.json", b"{\"token\": \"NEEDLE\"}\n"),
+        (".cargo/config.toml", b"[registry]\ntoken = \"NEEDLE\"\n"),
+        (
+            "robot.json",
+            b"{\"key\": \"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0NEEDLE\"}\n",
+        ),
+        ("tool", b"def tool():\n    return 'NEEDLE'\n"),
         ("docs/a.md", b"NEEDLE\n"),
+        ("docs/a.json", b"[\"NEEDLE\"]\n"),
+        ("docs/a.py", b"NEEDLE = 1\n"),
     ]);
     link(ws.0.join(".secrets"), ws.0.join("open"));
+    link(ws.0.join(".cargo"), ws.0.join("conf"));
     link(ws.0.join("docs"), ws.0.join("more"));
+    // What has a parser for its name was read as code, so its lines were symbols as well.
     #[cfg(unix)]
-    link(ws.0.join(".env"), ws.0.join("notes.txt"));
-    assert_eq!(ws.places("NEEDLE").await, ["docs/a.md:1"]);
+    for (to, at) in [
+        (".env", "notes.txt"),
+        (".env", "settings.json"),
+        (".env", "settings.py"),
+        ("robot.json", "robot.py"),
+        ("tool", "tool.py"),
+    ] {
+        link(ws.0.join(to), ws.0.join(at));
+    }
+    // Code is there by both names.
+    let mut expected = vec!["docs/a.json:1", "docs/a.py:1", "more/a.py:1"];
+    if cfg!(unix) {
+        expected.push("tool.py:2");
+    }
+    expected.extend(["docs/a.md:1", "tool:2"]);
+    assert_eq!(ws.places("NEEDLE").await, expected);
+    assert_eq!(ws.places("KEY").await, [""; 0]);
+
+    let nothing = ws.search(json!({"query": "NOTHING"})).await;
+    let left_out = nothing["not_searched"].as_str().expect("said");
+    assert!(left_out.contains("links"), "{left_out}");
 }

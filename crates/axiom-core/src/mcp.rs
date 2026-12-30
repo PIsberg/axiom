@@ -2419,7 +2419,7 @@ impl AxiomMcpServer {
                 }
                 if found.matches.is_empty() {
                     answer["searched_files"] = json!(found.files);
-                    answer["not_searched"] = json!(AstIndex::NOT_SEARCHED);
+                    answer["not_searched"] = json!(found.not_searched);
                 }
                 if !found.too_large.is_empty() {
                     answer["too_large"] = json!(found.too_large);
