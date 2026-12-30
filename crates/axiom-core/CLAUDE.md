@@ -42,6 +42,21 @@ above it, which is why `new` goes by the git repository around that directory wh
 An index above is not used either when the directory is in a repository of its own that a scan from there does not go
 into: `workspace_around`. An agent in `.claude/worktrees/w1` found that of the main checkout, was answered from it, and
 its writes went into the files of the main checkout (#181). `axiom-cli/tests/a_worktree_is_its_own_tree.rs` pins it.
+
+**A server can be asked from another checkout than its own** (`src/checkouts.rs`, #193). A client that gives its server
+to a subagent in a worktree says nothing about it, and the write of that agent went into the main checkout. How each
+client starts its servers was not tried. So a call names its directory in `workspace`, and `execute_tool` hands it to a
+server for that checkout, which `others` keeps.
+
+- **`with_workspace` puts the argument into every schema**, with the directory of the server in it, since a subagent may
+  see the tools and not the `instructions`. A new tool gets it without being listed.
+- **What would do harm in the wrong checkout asks** (`is_sensitive`), and only when there are several and the server is in
+  the main one. A server that was started in a worktree was started for it. A new tool that writes source or gives a
+  verdict on a tree goes in there.
+- **Only a checkout of the same repository is read**, by the links that git keeps in both directions. A path in a call is
+  no reason to read any directory of the machine.
+- **The commands of the CLI go by where they are started.** Those that go through `tools/call` are none of the three.
+
 `read_unscanned` in `src/fresh.rs` reads it when the first request comes, and not at the start: a client waits
 for `initialize`, and most sessions ask nothing. On 2026-12-29 two of 34 repositories on one machine had an index,
 and 1,173 transcripts had no call of an axiom tool outside of this repository.

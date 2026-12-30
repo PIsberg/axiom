@@ -276,7 +276,9 @@ with hidden directories, `node_modules` and the like, and `build`, `dist`,
 something git ignores, generated source for example, put it back with a `!` line in
 a `.ignore` file. A link that leads out of the folder is not followed, and the
 summary names it. A git worktree below the folder is left out: an agent that works
-in one starts its server there and gets that tree, with an index of its own.
+in one starts its server there and gets that tree, with an index of its own. An agent
+that shares the server of another one names its directory in `workspace`, which every
+tool takes, and is answered from the worktree that it is in.
 
 **Scan once.** From then on every answer is about the code as it is: before each
 call the server looks for files that were edited, added or removed, and reads the

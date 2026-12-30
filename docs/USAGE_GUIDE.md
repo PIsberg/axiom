@@ -101,6 +101,25 @@ returns an `error` that says so, and never `matches_count: 0`, and a symbol that
 found comes with the same reason. In a tree with no language that axiom parses the text is
 searched, and a symbol that is not found comes with that reason.
 
+**In a git worktree, say so.** A server goes by the directory it was started in. A client can
+give a subagent the server that it has already, or move on to a worktree itself, and the server
+does not see that. So every tool takes `workspace`: the directory you work in, as an absolute
+path. The call is then about the checkout around that directory, with an index, a ledger and a
+command run of its own.
+
+```json
+{"symbol_path": "gate", "workspace": "C:/work/shop/.claude/worktrees/w1"}
+```
+
+While the repository has more than one checkout, each answer has a `workspace` with the one that
+it is about. Look at it before you act on the answer. In a server that was started in the main
+checkout, a call without `workspace` is then refused where the wrong checkout would do harm:
+`axiom_apply_mutation` with `write_source`, `axiom_run_tests` and `axiom_affected_tests`. The
+refusal has the checkouts in `workspaces`, and nothing was done. To work in the main checkout,
+name that one. A directory that is in no checkout of the repository is refused as well, and
+nothing is read there. Resources and prompts take no `workspace` and are about the checkout that
+the server was started in.
+
 ---
 
 ### 3.1 `axiom_query_symbol`

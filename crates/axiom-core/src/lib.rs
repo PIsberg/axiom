@@ -1,4 +1,5 @@
 mod affected;
+mod checkouts;
 mod clashes;
 mod commands;
 mod fresh;

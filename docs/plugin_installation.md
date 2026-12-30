@@ -118,7 +118,8 @@ In `~/.codeium/windsurf/mcp_config.json`:
 
 ## 6. Available MCP Tools Reference
 
-Once connected, your agent receives the following 9 tools:
+Once connected, your agent receives the following 9 tools. Each of them also takes `workspace`, the
+directory that the agent works in, for one that is in another git worktree than the server:
 
 | Tool | Purpose | Primary Inputs |
 | :--- | :--- | :--- |

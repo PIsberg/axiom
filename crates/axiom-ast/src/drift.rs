@@ -105,7 +105,7 @@ pub(crate) fn root_in(workspace: &Path, stored: &str) -> Option<PathBuf> {
 /// The one spelling of a directory that roots are compared and joined in. On
 /// Windows that is without the `\\?\` that resolving it adds, since agents are
 /// given these paths to open.
-pub(crate) fn real_path(path: &Path) -> PathBuf {
+pub fn real_path(path: &Path) -> PathBuf {
     path.canonicalize()
         .map_or_else(|_| path.to_path_buf(), without_prefix)
 }

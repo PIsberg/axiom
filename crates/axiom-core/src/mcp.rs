@@ -137,7 +137,7 @@ pub fn find_axiom_dir() -> PathBuf {
 /// repository, or in a clone that the repository ignores. Everything known up there is about
 /// other files, and a server in an agent's worktree that went by it wrote what the agent
 /// changed into the main checkout.
-fn workspace_around(
+pub(crate) fn workspace_around(
     here: &std::path::Path,
     is_workspace: impl Fn(&std::path::Path) -> bool,
 ) -> Option<PathBuf> {
@@ -623,6 +623,9 @@ pub struct AxiomMcpServer {
     /// The repository this was started in, when nobody has scanned it. It is read
     /// when the first question comes. See `fresh.rs`.
     pub(crate) unscanned: Option<PathBuf>,
+    /// The servers for other checkouts of the repository, by the top of each. See
+    /// `checkouts.rs`.
+    pub(crate) others: std::sync::Mutex<HashMap<PathBuf, Arc<AxiomMcpServer>>>,
 }
 
 impl AxiomMcpServer {
@@ -972,10 +975,9 @@ impl AxiomMcpServer {
     }
 }
 
-fn find_index_file() -> Option<std::path::PathBuf> {
+fn find_index_file(here: &std::path::Path) -> Option<std::path::PathBuf> {
     let index = |dir: &std::path::Path| dir.join(".axiom").join("index.json");
-    let here = std::env::current_dir().ok()?;
-    let workspace = workspace_around(&here, |dir| index(dir).exists())?;
+    let workspace = workspace_around(here, |dir| index(dir).exists())?;
     Some(index(&workspace))
 }
 
@@ -998,17 +1000,25 @@ impl AxiomMcpServer {
     /// Build a server over whichever index is above the working directory, or over the
     /// repository around it when there is none.
     pub fn new() -> Result<Self> {
-        if let Some(index) = find_index_file() {
-            return Self::with_index(Some(&index));
-        }
         let here = std::env::current_dir().unwrap_or_default();
-        let Some(repository) = repository_around(&here) else {
-            return Self::with_index(None);
+        match Self::around(&here)? {
+            Some(server) => Ok(server),
+            None => Self::with_index(None),
+        }
+    }
+
+    /// The same for the index or the repository around `here`, or nothing without either.
+    pub(crate) fn around(here: &std::path::Path) -> Result<Option<Self>> {
+        if let Some(index) = find_index_file(here) {
+            return Self::with_index(Some(&index)).map(Some);
+        }
+        let Some(repository) = repository_around(here) else {
+            return Ok(None);
         };
         // At its top, so that what is written is found from every directory in it.
         let mut server = Self::with_index(Some(&repository.join(".axiom/index.json")))?;
         server.unscanned = Some(repository);
-        Ok(server)
+        Ok(Some(server))
     }
 
     /// Build a server over an explicit index, or over an empty one when given
@@ -1053,6 +1063,7 @@ impl AxiomMcpServer {
             gone: Default::default(),
             clashes: Default::default(),
             unscanned: None,
+            others: Default::default(),
         };
         if index_path.is_none() {
             // One that is there was not asked for. One written later is.
@@ -1152,7 +1163,10 @@ impl AxiomMcpServer {
                     // The loop these tools are for, in the field MCP provides so
                     // a client can put it in front of the model without the
                     // agent having to discover the order by trial.
-                    "instructions": INSTRUCTIONS
+                    "instructions": format!(
+                        "{INSTRUCTIONS}\n\nThis server was started in {}. When you work in another git worktree of that repository, send your directory as workspace with each call.",
+                        self.workspace().to_string_lossy().replace('\\', "/")
+                    )
                 })),
                 error: None,
             },
@@ -1261,7 +1275,7 @@ impl AxiomMcpServer {
             "tools/list" => JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
                 id,
-                result: Some(json!({
+                result: Some(self.with_workspace(json!({
                     "tools": [
                         {
                             "name": "axiom_query_symbol",
@@ -1392,7 +1406,7 @@ impl AxiomMcpServer {
                             }
                         }
                     ]
-                })),
+                }))),
                 error: None,
             },
 
@@ -1786,9 +1800,30 @@ impl AxiomMcpServer {
         }
     }
 
+    /// Run a tool in the checkout that the call is about.
+    async fn execute_tool(&self, tool_name: &str, args: Value) -> Result<Value> {
+        let workspace = match args.get("workspace") {
+            None | Some(Value::Null) => None,
+            Some(_) => match required_str(&args, "workspace") {
+                Ok(workspace) => Some(workspace),
+                Err(e) => return Ok(json!({ "error": e })),
+            },
+        };
+        let place = match self.place_of(tool_name, &args, workspace) {
+            Ok(place) => place,
+            Err(refused) => return Ok(refused),
+        };
+        let server = place.server.as_deref().unwrap_or(self);
+        let mut answer = server.execute_here(tool_name, args).await?;
+        if let (Some(named), Some(answer)) = (place.named, answer.as_object_mut()) {
+            answer.insert("workspace".to_string(), json!(named));
+        }
+        Ok(answer)
+    }
+
     /// Run a tool on an index that is up to date, or with an answer that says how
     /// it is not.
-    async fn execute_tool(&self, tool_name: &str, args: Value) -> Result<Value> {
+    async fn execute_here(&self, tool_name: &str, args: Value) -> Result<Value> {
         let stale = match self.catch_up() {
             Ok(stale) => stale,
             Err(damaged) => return Ok(json!({ "error": damaged })),

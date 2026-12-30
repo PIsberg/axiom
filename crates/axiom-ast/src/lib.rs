@@ -47,8 +47,8 @@ mod trigram;
 
 pub use affected::Untested;
 pub use change::FileChange;
-pub use drift::Drift;
-use drift::{PARSERS, Source, Sources, Stamp, digest, portable_root, real_path, root_in, stamp};
+pub use drift::{Drift, real_path};
+use drift::{PARSERS, Source, Sources, Stamp, digest, portable_root, root_in, stamp};
 pub use edit::Edited;
 pub use search::Found;
 use sources::{Listing, SourceFile, files_named, inside, source_files};
