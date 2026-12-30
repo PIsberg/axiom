@@ -50,8 +50,8 @@ pub use change::FileChange;
 pub use drift::Drift;
 use drift::{PARSERS, Source, Sources, Stamp, digest, portable_root, real_path, root_in, stamp};
 pub use edit::Edited;
-pub use sources::decoded;
 use sources::{Listing, SourceFile, files_named, inside, source_files};
+pub use sources::{decoded, goes_into};
 pub use trigram::ZoektIndex;
 
 /// Hold an exclusive lock beside the index while it is read and rewritten.
@@ -112,18 +112,19 @@ impl IndexLock {
         let stop_thread = stop.clone();
         let handle = std::thread::spawn(move || {
             loop {
-                // Sleep in small steps so a drop is noticed promptly rather than
-                // after a full interval.
-                let mut waited = std::time::Duration::ZERO;
-                while waited < Self::HEARTBEAT {
-                    if stop_thread.load(Ordering::Relaxed) {
+                // Parked and not asleep, so that whoever drops the lock can wake it. It
+                // used to sleep in steps of 50 ms, and every release waited for the end
+                // of one with the lock still held.
+                let next = std::time::Instant::now() + Self::HEARTBEAT;
+                loop {
+                    if stop_thread.load(Ordering::Acquire) {
                         return;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    waited += std::time::Duration::from_millis(50);
-                }
-                if stop_thread.load(Ordering::Relaxed) {
-                    return;
+                    let left = next.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    std::thread::park_timeout(left);
                 }
                 // Refresh only if the lock is still ours. Rewriting the token
                 // updates the mtime; if the file is gone or holds someone
@@ -137,6 +138,38 @@ impl IndexLock {
             }
         });
         (stop, handle)
+    }
+
+    fn is_dead(path: &Path) -> bool {
+        let touched = std::fs::metadata(path).and_then(|m| m.modified());
+        touched.is_ok_and(|at| at.elapsed().unwrap_or_default() > Self::STALE_AFTER)
+    }
+
+    /// Remove the lock that a dead process left, if it is still there.
+    ///
+    /// All who wait find it dead at the same time. One of them removed it and made its own,
+    /// and the next one then removed that by its name, so that two held the lock. So one at a
+    /// time looks again and removes it, for which the system has a lock that does not outlive
+    /// a process. It is on a file of its own: on Windows nobody can write to one that is
+    /// locked, and by now the other can be the lock of somebody alive.
+    ///
+    /// The repository can have something in the place of that file, which may lead to another
+    /// one. A link is taken away, and nothing is ever written to what is there.
+    fn remove_dead(path: &Path) {
+        let turn = path.with_extension("lock-dead");
+        if std::fs::symlink_metadata(&turn).is_ok_and(|there| there.is_symlink()) {
+            let _ = std::fs::remove_file(&turn);
+        }
+        let mut open = std::fs::OpenOptions::new();
+        let file = open.write(true).create(true).truncate(false).open(&turn);
+        let held = file.and_then(|file| file.lock().map(|()| file));
+        if Self::is_dead(path) {
+            let _ = std::fs::remove_file(path);
+        }
+        // Whoever waits for this one finds nothing dead any more, and so does whoever makes
+        // another.
+        let _ = std::fs::remove_file(&turn);
+        drop(held);
     }
 
     pub fn acquire(index_path: &Path) -> std::io::Result<Self> {
@@ -181,15 +214,10 @@ impl IndexLock {
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let untouched_for = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .map(|t| t.elapsed().unwrap_or_default())
-                        .unwrap_or_default();
-
-                    if untouched_for > Self::STALE_AFTER {
+                    if Self::is_dead(&path) {
                         // The holder is gone or wedged. Take it over rather than
                         // wait out a process that is never coming back.
-                        let _ = std::fs::remove_file(&path);
+                        Self::remove_dead(&path);
                         continue;
                     }
 
@@ -228,8 +256,9 @@ impl Drop for IndexLock {
     fn drop(&mut self) {
         // Stop the heartbeat and wait for it to exit before touching the file,
         // or a late refresh could recreate the lock just after it is removed.
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(handle) = self.heartbeat.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
 

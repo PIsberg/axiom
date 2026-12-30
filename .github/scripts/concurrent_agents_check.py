@@ -5,7 +5,7 @@ the way an agent does, because the bugs that took longest to find in this
 repository lived between processes rather than inside one: two servers both
 wrote the index whole and the second silently dropped the first one's node.
 
-Four scenarios run here.
+Five scenarios run here.
 
 `uniform` is the original: N agents each apply one mutation. It covers the
 read-modify-write on the index and the operation log.
@@ -25,6 +25,12 @@ operation with the widest write, and it runs beside agents persisting single
 symbols. This is the shape that broke before, and the uniform scenario does not
 reach it.
 
+`clash` is agents whose changes touch different symbols and do not fit together:
+some give functions another parameter while others add calls to them. Nothing is
+refused, but whoever has to know is told, in `used_elsewhere` or
+`others_changed`. The agents here do what they are told and nothing else, so a
+call that does not fit its function in the end is one that nobody heard of.
+
 Each is repeated. A race that is lost only sometimes is missed by a single
 run: with the merge deliberately removed, one measured run in three still
 reported every symbol intact. REPEATS is what turns this from a coin flip into
@@ -32,6 +38,8 @@ a gate, and any repeat losing work fails the check.
 """
 
 import json
+import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -43,6 +51,10 @@ MUTATORS = 8
 SCANNERS = 3
 ATTESTERS = 10
 EDITORS = 8
+CLASHERS = 6
+CHANGES = 6
+FUNCTIONS = 5
+CALLERS = 6
 REPEATS = 5
 
 INIT = ('{"jsonrpc":"2.0","id":1,"method":"initialize","params":'
@@ -324,12 +336,149 @@ def edited(binary):
     return f"{len(landed)}/{EDITORS} edits in the file", problems
 
 
+class Session:
+    """An agent with a server that stays up, as a client has it."""
+
+    def __init__(self, binary, work, name):
+        self.name, self.sent = name, 1
+        self.server = subprocess.Popen([binary, "serve"], cwd=work, stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                       text=True, encoding="utf-8", errors="replace")
+        self.send(INIT)
+        self.ask()
+
+    def send(self, line):
+        self.server.stdin.write(line + "\n")
+        self.server.stdin.flush()
+        answer = self.server.stdout.readline()
+        if not answer:
+            raise RuntimeError(f"the server of {self.name} ended")
+        return answer
+
+    def call(self, tool, arguments):
+        self.sent += 1
+        return tool_result(self.send(tool_call(self.sent, tool, arguments)), self.sent)[0]
+
+    def ask(self):
+        """A question about nothing, which is answered with what there is to know."""
+        return self.call("axiom_search_regex", {"query": "nothing has this"})
+
+    def read(self, symbol):
+        return self.call("axiom_query_symbol", {"symbol_path": symbol})["source_text"]
+
+    def write(self, symbol, base, content):
+        return self.call("axiom_apply_mutation", {
+            "symbol_path": symbol, "write_source": True, "agent_identity": self.name,
+            "base_content": base, "content": content})
+
+    def close(self):
+        self.server.stdin.close()
+        self.server.wait()
+
+
+def parameters(declaration):
+    return len(re.findall(r"a\d+:", declaration.split("{")[0]))
+
+
+def call_of(name, count):
+    return f"{name}({', '.join(['1'] * count)})"
+
+
+def do_as_told(agent, answer):
+    """Make every call named in an answer fit the function as it is now."""
+    def named(answer):
+        about = [answer.get(key, {}) for key in ("used_elsewhere", "others_changed")]
+        return [(changed["symbol"], user) for one in about
+                for changed in one.get("declarations", []) for user in changed["used_in"]]
+
+    todo = named(answer)
+    while todo:
+        function, user = todo.pop()
+        name = function.rsplit("::", 1)[1]
+        text = agent.read(user)
+        fits = call_of(name, parameters(agent.read(function)))
+        changed = re.sub(rf"\b{name}\([^()]*\)", fits, text)
+        if changed != text:
+            answer = agent.write(user, text, changed)
+            todo += named(answer)
+            if answer["status"] == "CONFLICT":
+                todo.append((function, user))
+
+
+def clash(binary, attempt):
+    """Agents change functions, and add calls to them, and do what they are told."""
+    work = Path(tempfile.mkdtemp())
+    (work / "src").mkdir()
+    functions = "\n".join(f"pub fn f{i}(a0: u32) -> u32 {{\n    a0\n}}\n"
+                          for i in range(FUNCTIONS))
+    callers = "\n".join(f"pub fn u{i}() {{\n    let start = {i};\n    let end = {i};\n}}\n"
+                        for i in range(CALLERS))
+    (work / "src" / "lib.rs").write_bytes(b"mod functions;\nmod callers;\n")
+    (work / "src" / "functions.rs").write_bytes(functions.encode("utf-8"))
+    (work / "src" / "callers.rs").write_bytes(
+        f"use crate::functions::*;\n\n{callers}".encode("utf-8"))
+    run(binary, work, "scan", "--path", ".")
+
+    agents = [Session(binary, work, f"agent{i}") for i in range(CLASHERS)]
+    problems = []
+
+    def work_of(i):
+        chance, agent = random.Random(f"{attempt} {i}"), agents[i]
+        try:
+            for change in range(CHANGES):
+                function = f"src/functions.rs::f{chance.randrange(FUNCTIONS)}"
+                declaration = agent.read(function)
+                count = parameters(declaration)
+                if chance.random() < 0.4:
+                    symbol, text = function, declaration
+                    changed = text.replace("u32)", f"u32, a{count}: u32)", 1)
+                else:
+                    symbol = f"src/callers.rs::u{chance.randrange(CALLERS)}"
+                    text = agent.read(symbol)
+                    call = call_of(function.rsplit("::", 1)[1], count)
+                    changed = text.replace(
+                        "    let end", f"    let _x{i}_{change} = {call};\n    let end")
+                do_as_told(agent, agent.write(symbol, text, changed))
+        except Exception as e:
+            problems.append(f"{agent.name}: {type(e).__name__}: {e}")
+
+    threads = [threading.Thread(target=work_of, args=(i,)) for i in range(CLASHERS)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    # What the last changes mean for the others they hear with their next question.
+    told = True
+    while told and not problems:
+        told = False
+        for agent in agents:
+            answer = agent.ask()
+            told = told or "others_changed" in answer
+            do_as_told(agent, answer)
+    for agent in agents:
+        agent.close()
+
+    declared = (work / "src" / "functions.rs").read_text(encoding="utf-8")
+    takes = {name: parameters(rest) for name, rest in
+             re.findall(r"pub fn (f\d+)(\(.*)", declared)}
+    calls = re.findall(r"\b(f\d+)\(([^()]*)\)",
+                       (work / "src" / "callers.rs").read_text(encoding="utf-8"))
+    wrong = [name for name, given in calls if given.count("1") != takes[name]]
+    if wrong:
+        problems.append(f"calls that do not fit, and nobody was told: {wrong}")
+    if not calls or max(takes.values()) == 1:
+        problems.append("nothing was changed that could clash")
+    return f"{len(calls) - len(wrong)}/{len(calls)} calls fit their function", problems
+
+
 def main(binary: str) -> int:
     failures = []
     for name, scenario in (("uniform", uniform), ("edited", edited), ("mixed", mixed),
-                           ("chained", chained)):
+                           ("chained", chained), ("clash", clash)):
         for attempt in range(1, REPEATS + 1):
-            summary, problems = scenario(binary)
+            summary, problems = (scenario(binary, attempt) if scenario is clash
+                                 else scenario(binary))
             status = "ok" if not problems else "FAILED"
             print(f"{name} {attempt}/{REPEATS}: {summary} [{status}]")
             for problem in problems:

@@ -15,6 +15,8 @@ pub struct Edited {
     pub text: String,
     /// The symbols declared in the new lines, in the order they are declared.
     pub declares: Vec<AstNode>,
+    /// The symbols that were declared in the lines they replace.
+    pub replaced: Vec<AstNode>,
 }
 
 impl AstIndex {
@@ -65,19 +67,20 @@ impl AstIndex {
                 lost.join(", ")
             ));
         }
-        let replaced: BTreeSet<&str> = replaced.iter().map(|n| n.symbol_path.as_str()).collect();
+        let was_there: BTreeSet<&str> = replaced.iter().map(|n| n.symbol_path.as_str()).collect();
         if let Some(twice) = declares
             .iter()
             .map(|n| n.symbol_path.as_str())
-            .find(|key| kept.contains_key(*key) && !replaced.contains(key))
+            .find(|key| kept.contains_key(*key) && !was_there.contains(key))
         {
             return Err(format!(
-                "{file} already declares {twice} somewhere else, and was not written. An overload has to go into the text of the symbol it is an overload of"
+                "{file} already declares {twice} somewhere else, and was not written. If it was not there when you read the file, somebody else added it: read it with axiom_query_symbol and use it, or give yours another name. An overload has to go into the text of the symbol it is an overload of"
             ));
         }
         Ok(Edited {
             text: edited,
             declares,
+            replaced,
         })
     }
 

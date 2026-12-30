@@ -306,3 +306,55 @@ async fn a_symbol_deleted_since_the_tests_ran_has_not_been_tested() {
     let detail = record["verification_detail"].as_str().expect("a record");
     assert!(detail.contains("not in the index"), "{detail}");
 }
+
+/// The tests ran the code the symbol calls, too. Another agent that changes that does not stop
+/// the record, or nobody could issue one while others work, but the record says so.
+#[tokio::test]
+async fn a_record_names_what_changed_below_the_symbol_since_its_tests_ran() {
+    let (dir, _) = workspace();
+    // The directory by another name than its files are found under, which a short name of
+    // Windows is too. A record is read on other machines, and names no directory of this one.
+    let index = dir.join("src/../.axiom/index.json");
+    let server = AxiomMcpServer::with_index(Some(&index)).expect("server");
+    let write = |low: &str, beside: &str| {
+        let low = format!(
+            "pub fn low() -> u32 {{\n    {low}\n}}\n\npub fn beside() -> u32 {{\n    {beside}\n}}\n"
+        );
+        std::fs::write(dir.join("src/low.rs"), low).expect("low");
+    };
+    write("1", "1");
+    let top = "mod low;\n\npub fn top() -> u32 {\n    middle()\n}\n\nfn middle() -> u32 {\n    low::low()\n}\n";
+    std::fs::write(dir.join("src/lib.rs"), top).expect("top");
+    let named = json!({ "command": "exit 0", "symbol_path": "top" });
+    let named = call(&server, "axiom_run_tests", named).await;
+    let unnamed = call(&server, "axiom_run_tests", json!({ "command": "exit 0" })).await;
+    let detail = async |run: &Value| {
+        let record = attest(&server, "top", &run["task_id"]).await;
+        let detail = record["verification_detail"].as_str();
+        detail.unwrap_or_else(|| panic!("{record}")).to_string()
+    };
+    for run in [&named, &unnamed] {
+        let detail = detail(run).await;
+        assert!(!detail.contains("since"), "{detail}");
+    }
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    write("1", "2");
+    let beside = detail(&named).await;
+    assert!(!beside.contains("since"), "{beside}");
+
+    write("2", "2");
+    let below = detail(&named).await;
+    assert!(below.contains("changed since: src/low.rs::low"), "{below}");
+    // Without a symbol named there are only the files to compare.
+    let below = detail(&unnamed).await;
+    assert!(below.contains("changed since: src/low.rs"), "{below}");
+
+    // What is gone is in none of the files that the symbol reaches now.
+    let gone = "pub fn beside() -> u32 {\n    2\n}\n";
+    std::fs::write(dir.join("src/low.rs"), gone).expect("low");
+    for run in [&named, &unnamed] {
+        let below = detail(run).await;
+        assert!(below.contains("changed since: src/low.rs::low"), "{below}");
+    }
+}

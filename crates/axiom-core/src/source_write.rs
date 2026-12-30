@@ -12,6 +12,7 @@
 //! result and the op log orders the writes as the file did.
 
 use crate::mcp::{AxiomMcpServer, SourceWrite, append_crdt_op, append_record, optional_flag};
+use crate::names::apart;
 use axiom_ast::{Edited, SourceExtent};
 use axiom_proto::AstNode;
 use serde_json::{Value, json};
@@ -91,6 +92,11 @@ enum Refusal {
         current: String,
         preview: Option<String>,
     },
+    /// The two changes are on different lines and do not fit together, by the names in them.
+    Apart {
+        current: String,
+        why: String,
+    },
     Impossible(String),
 }
 
@@ -117,10 +123,15 @@ fn plan(edit: &SourceEdit, lines: &[&str], at: SourceExtent, file: &str) -> Resu
                     preview: Some(new),
                 });
             }
+            let merged = *base != current;
+            let ext = file.rsplit_once('.').map_or("", |(_, ext)| ext);
+            if merged && let Some(why) = apart([base, &current, content, &new], ext) {
+                return Err(Refusal::Apart { current, why });
+            }
             Ok(Plan {
                 lines: from..at.end,
                 new,
-                merged: *base != current,
+                merged,
             })
         }
         SourceEdit::InsertAfter { content } => {
@@ -198,6 +209,16 @@ impl AxiomMcpServer {
         node_id: Option<&str>,
         agent: &str,
     ) -> Result<Value, String> {
+        if let Err(refused) = self.resolve_symbol(symbol) {
+            return Ok(refused.answer());
+        }
+        let lock = axiom_ast::IndexLock::acquire(&self.axiom_dir().join("source_writes"))
+            .map_err(|e| format!("could not lock the workspace for a source write: {e}"))?;
+        // Whoever had the lock before this one wrote something, and it is not in what this
+        // request has read. The symbol may be another one now, or the only call of it new.
+        if self.is_behind_the_log() {
+            self.catch_up()?;
+        }
         let node = match self.resolve_symbol(symbol) {
             Ok(node) => node,
             Err(refused) => return Ok(refused.answer()),
@@ -206,9 +227,6 @@ impl AxiomMcpServer {
         let file = self.ast_index.file_of_symbol(canonical).ok_or_else(|| {
             format!("{canonical} was not indexed from a file, so there is nothing to write")
         })?;
-
-        let _lock = axiom_ast::IndexLock::acquire(&self.axiom_dir().join("source_writes"))
-            .map_err(|e| format!("could not lock the workspace for a source write: {e}"))?;
 
         let raw =
             std::fs::read_to_string(&file).map_err(|e| format!("could not read {file}: {e}"))?;
@@ -227,6 +245,18 @@ impl AxiomMcpServer {
         let plan = match plan(edit, &lines, at, &file) {
             Ok(plan) => plan,
             Err(Refusal::Impossible(why)) => return Err(format!("{canonical}: {why}")),
+            Err(Refusal::Apart { current, why }) => {
+                let mut answer = json!({
+                    "status": "CONFLICT",
+                    "symbol_path": canonical,
+                    "file": file,
+                    "current_content": current,
+                    "error": format!("CONFLICT: {canonical} changed since you read it. The changes are on different lines and do not fit together: {why}. {file} was not written."),
+                    "how_to_resolve": "Make your change to current_content and send it again with base_content set to current_content.",
+                });
+                self.log_source_write(&mut answer, canonical, agent, "conflict");
+                return Ok(answer);
+            }
             Err(Refusal::Conflict { current, preview }) => {
                 let mut answer = json!({
                     "status": "CONFLICT",
@@ -319,6 +349,9 @@ impl AxiomMcpServer {
         }
         if let SourceEdit::Replace { .. } = edit {
             answer["merged_with_changes_since_read"] = json!(plan.merged);
+            if plan.merged {
+                answer["merged_content"] = json!(plan.new);
+            }
             self.index_written(&mut answer, &node, &edited);
         }
         if !matches!(edit, SourceEdit::InsertAfter { .. }) {
@@ -327,6 +360,12 @@ impl AxiomMcpServer {
         }
         let outcome = if plan.merged { "merged" } else { "written" };
         self.log_source_write(&mut answer, subject, agent, outcome);
+        drop(lock);
+        if let Some(key) = self.ast_index.file_of_key(canonical)
+            && let Some(used) = self.note_written(&key, [&text, &edited.text], &edited, agent)
+        {
+            answer["used_elsewhere"] = used;
+        }
         Ok(answer)
     }
 

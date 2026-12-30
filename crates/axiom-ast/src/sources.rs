@@ -5,6 +5,7 @@ use crate::drift::{real_path, stays_below_root, without_prefix};
 use ignore::WalkState;
 use rayon::prelude::*;
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -166,11 +167,32 @@ fn is_module(root: &Path, path: &Path) -> bool {
             .any(|name| path.with_file_name(name).exists())
 }
 
+/// Whether a directory is a git worktree beside the main one. What is in it is this same
+/// repository again, at another commit, and every name would be there twice.
+///
+/// `.git` is a file there, as it is in a submodule, which is code of its own. The one says
+/// `gitdir: <main>/.git/worktrees/<name>` and the other `gitdir: <main>/.git/modules/<name>`.
+fn is_linked_worktree(path: &Path) -> bool {
+    let link = path.join(".git");
+    if !link.is_file() {
+        return false;
+    }
+    let mut start = String::new();
+    let read =
+        std::fs::File::open(link).and_then(|file| file.take(4096).read_to_string(&mut start));
+    let to = start.strip_prefix("gitdir:").map(|to| Path::new(to.trim()));
+    read.is_ok()
+        && to
+            .and_then(Path::parent)
+            .is_some_and(|above| above.file_name().is_some_and(|name| name == "worktrees"))
+}
+
 /// Whether the walk goes into a directory with this name and path.
 fn is_entered(root: &Path, name: &str, path: &Path) -> bool {
     !(name.starts_with('.')
         || AstIndex::SKIP_DIRS.contains(&name)
-        || OUTPUT_DIRS.contains(&name) && !is_module(root, path))
+        || OUTPUT_DIRS.contains(&name) && !is_module(root, path)
+        || is_linked_worktree(path))
 }
 
 /// Whether a scan of `root` would come by a file with this key, which may be gone. What a
@@ -185,12 +207,43 @@ pub(crate) fn is_on_the_way(root: &Path, key: &str) -> bool {
     directories.all(|is_entered| is_entered)
 }
 
+/// The walk of a tree, before anything is said about its links.
+fn walk_of(root: &Path) -> ignore::WalkBuilder {
+    let mut walk = ignore::WalkBuilder::new(root);
+    walk.standard_filters(false)
+        .parents(true)
+        .ignore(true)
+        .git_ignore(true)
+        .git_exclude(true)
+        .require_git(false)
+        .follow_links(true);
+    walk
+}
+
+fn is_passed_over(root: &Path, entry: &ignore::DirEntry) -> bool {
+    let name = entry.file_name().to_string_lossy();
+    entry.file_type().is_some_and(|kind| kind.is_dir()) && !is_entered(root, &name, entry.path())
+}
+
+/// Whether a scan of `root` goes into `directory`, which is somewhere below it. Found out by
+/// the same walk, along that one way.
+pub fn goes_into(root: &Path, directory: &Path) -> bool {
+    let (below, to) = (root.to_path_buf(), directory.to_path_buf());
+    let mut walk = walk_of(root);
+    walk.filter_entry(move |entry| {
+        entry.depth() == 0 || to.starts_with(entry.path()) && !is_passed_over(&below, entry)
+    });
+    walk.build()
+        .flatten()
+        .any(|entry| entry.path() == directory)
+}
+
 /// Every source file under `root`. The one walk there is: a scan,
 /// the fingerprint `axiom watch` polls and the check for a stale index have to
 /// mean the same files.
 ///
-/// `SKIP_DIRS`, `OUTPUT_DIRS`, hidden directories and whatever the project's own `.gitignore`
-/// and `.ignore` files name are left out, with `.ignore` deciding where the two
+/// `SKIP_DIRS`, `OUTPUT_DIRS`, hidden directories, linked worktrees and whatever the project's
+/// own `.gitignore` and `.ignore` files name are left out, with `.ignore` deciding where the two
 /// disagree. They hold when the tree is not a git checkout too, so that a copy
 /// of it has the same index. The user's global git excludes are not read: they
 /// are not part of the tree, and would make its index depend on the machine.
@@ -219,22 +272,9 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
         }
     };
     let below = root.to_path_buf();
-    let walk = ignore::WalkBuilder::new(root)
-        .standard_filters(false)
-        .parents(true)
-        .ignore(true)
-        .git_ignore(true)
-        .git_exclude(true)
-        .require_git(false)
-        .follow_links(true)
+    let walk = walk_of(root)
         .filter_entry(move |entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            let name = entry.file_name().to_string_lossy();
-            let skipped = entry.file_type().is_some_and(|kind| kind.is_dir())
-                && !is_entered(&below, &name, entry.path());
-            !skipped && !leads_out(entry)
+            entry.depth() == 0 || !is_passed_over(&below, entry) && !leads_out(entry)
         })
         .build_parallel();
 

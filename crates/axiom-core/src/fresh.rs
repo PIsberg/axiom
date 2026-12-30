@@ -25,6 +25,14 @@ impl AxiomMcpServer {
     /// answered from them. Otherwise what an answer has to say about how old it
     /// is, or `None` when it is about the code as it is.
     pub fn catch_up(&self) -> Result<Option<Value>, String> {
+        let stale = self.read_what_changed()?;
+        // Not before all of it is read: the index that another server saved has only the
+        // first line of what it wrote.
+        self.note_changes();
+        Ok(stale)
+    }
+
+    fn read_what_changed(&self) -> Result<Option<Value>, String> {
         self.read_workspace()?;
 
         let Some(drift) = self.ast_index.drift() else {
@@ -82,13 +90,22 @@ impl AxiomMcpServer {
         let mut replayed = self.replayed.lock().unwrap();
         self.reload_index()?;
         self.read_unscanned()?;
-        let log = std::fs::metadata(self.op_log_path()).ok();
-        let now = log.map(|m| (m.len(), m.modified().ok()));
+        let now = self.op_log_now();
         if now != *replayed {
             self.replay_op_log().map_err(|e| e.to_string())?;
             *replayed = now;
         }
         Ok(())
+    }
+
+    fn op_log_now(&self) -> Replayed {
+        let log = std::fs::metadata(self.op_log_path()).ok()?;
+        Some((log.len(), log.modified().ok()))
+    }
+
+    /// Whether somebody recorded a change since this server last looked.
+    pub(crate) fn is_behind_the_log(&self) -> bool {
+        self.op_log_now() != *self.replayed.lock().unwrap()
     }
 
     /// Read the index again when it is not the one this server last read or
@@ -156,6 +173,7 @@ impl AxiomMcpServer {
     /// symbol it no longer holds was found to be gone. A check that ran before
     /// that was not of the code as it is now.
     fn noting_what_goes(&self, update: impl FnOnce()) {
+        self.remember_declared();
         let before = self.ast_index.symbol_paths();
         update();
         let after: HashSet<String> = self.ast_index.symbol_paths().into_iter().collect();
@@ -165,6 +183,13 @@ impl AxiomMcpServer {
             .write()
             .unwrap()
             .extend(gone.map(|symbol| (symbol, now)));
+    }
+
+    /// The symbols that were found to be gone after `moment`, and can be back.
+    pub(crate) fn all_gone_since(&self, moment: SystemTime) -> Vec<String> {
+        let gone = self.gone.read().unwrap();
+        let since = gone.iter().filter(|(_, when)| **when >= moment);
+        since.map(|(key, _)| key.clone()).collect()
     }
 
     /// Whether `symbol`, which is in no file, was in one after `moment`.

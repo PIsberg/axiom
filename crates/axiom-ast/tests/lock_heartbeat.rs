@@ -76,3 +76,30 @@ fn the_heartbeat_stops_and_does_not_recreate_the_lock_after_release() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The heartbeat slept in steps of 50 ms and was waited for with the lock still held, so that
+/// every write of every agent took that long, and whoever waited did so as well.
+#[test]
+fn a_release_does_not_wait_for_the_heartbeat() {
+    let dir = tmp("prompt");
+    let index = dir.join("index.json");
+    let median = || {
+        let mut took: Vec<Duration> = (0..11)
+            .map(|_| {
+                let held = IndexLock::acquire(&index).expect("acquire");
+                // The heartbeat is asleep by now, and one that has to end its step of 50 ms
+                // has 40 of them left.
+                std::thread::sleep(Duration::from_millis(10));
+                let start = std::time::Instant::now();
+                drop(held);
+                start.elapsed()
+            })
+            .collect();
+        took.sort();
+        took[5]
+    };
+    // Again if it was slow, since the machine can have other things to do.
+    let is_quick = (0..5).any(|_| median() < Duration::from_millis(25));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(is_quick, "a release takes 25 ms or more");
+}

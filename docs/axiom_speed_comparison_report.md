@@ -53,13 +53,13 @@ Tree A unless noted.
 | `axiom swarm --agents 10 --ops 50` | 9.5 ms for 1,000 operations | Taken 2026-08-25; 24 to 39 ms on the busy machine of 2026-12-24. Zero merge conflicts, replicas converged. |
 
 Blast-radius selection across many symbols, from
-`.github/scripts/blast_radius_stats.py` at depth 1, on 2026-12-29:
+`.github/scripts/blast_radius_stats.py` at depth 1, Tree A on 2026-12-29 and Tree B on 2026-12-30:
 
-| | Tree A (sample of 60) | Tree B (all 2,244) |
+| | Tree A (sample of 60) | Tree B (all 2,359) |
 |---|---|---|
-| Source files | 3,398 | 170 |
-| Suite | 11,427 tests | 737 tests |
-| Reach at least one test | 54 of 60 asked | 560 of 2,244 |
+| Source files | 3,398 | 175 |
+| Suite | 11,427 tests | 767 tests |
+| Reach at least one test | 54 of 60 asked | 596 of 2,359 |
 | Tests selected | mean 69.7, median 7, max 1,037 | mean 6.2, median 3, max 118 |
 | Pruned | mean 99.4%, median 99.9% | mean 99.2%, median 99.6% |
 | Mean pairwise Jaccard | 0.01 | below 0.01 |

@@ -121,8 +121,8 @@ again leaves a committed index without a diff.
 **One walk decides what the source is.** `source_files` lists it for a scan and
 for the fingerprint `axiom watch` polls: every file with a source extension that
 the tree's own `.gitignore` and `.ignore` files do not name, outside hidden,
-vendored and build directories. A `src/build` with no manifest beside it is a module
-and not such a directory. The user's global git excludes are not read, since
+vendored and build directories and linked git worktrees. A `src/build` with no manifest
+beside it is a module and not such a directory. The user's global git excludes are not read, since
 they would make the index depend on the machine.
 
 $$\text{NodeHash}(N) = \text{BLAKE3}\big(\text{declaration}(N) \,\|\, \text{body}(N)\big)$$
@@ -201,7 +201,7 @@ than be silently over- or under-served.
 **What it prunes is measured, not asserted.** Run
 `.github/scripts/blast_radius_stats.py` against a scanned tree; the README quotes
 its output for two trees. The short version: on an 11,427-test Java suite a symbol
-selects a median of 7 tests, and on this 737-test repository it selects a median
+selects a median of 7 tests, and on this 767-test repository it selects a median
 of 3 (2026-12-29, depth 1). The saving scales with the suite, and no fixed percentage holds across
 repositories.
 
@@ -309,7 +309,11 @@ so replicas that received operations in different orders compute the same Merkle
 root. Measured with twelve agents mutating one workspace at once: twelve
 operations recorded, none lost or duplicated, one identical root across four
 replay orders. `axiom swarm --agents 10 --ops 50` runs 1,000 operations in about
-9.5 ms with zero conflicts.
+9.5 ms with zero conflicts, inside one process and on no source file.
+
+A source file is merged by line and not by this tree, see `source_write.rs`. What a
+merge of lines cannot see is looked for by name: inside a symbol in `names.rs`, where
+a clash is refused, and between symbols in `clashes.rs`, where each agent is told.
 
 **The root that `axiom scan` prints comes from the CRDT tree, not the AST index.**
 Keep the two apart when reading output.
@@ -410,7 +414,7 @@ never measured against anything.
 | Zero-syscall memory cycling via `MADV_DONTNEED` | Not built. There is no guest RAM to cycle. |
 | `<0.1ms` and `<15ms` sandbox latencies | A snippet is compiled and run. Rust median 220 ms on the development machine, or 125 ms when the compiled artifact is reused; `rustc` dominates. Measure with `axiom bench`. |
 | Global CAS reuse of pre-compiled bytecode for `0ms` compilation | Built differently. The compiled artifact of a snippet is kept on disk and reused for the same source under the same toolchain (`crates/axiom-vmm/src/artifact_cache.rs`). It still runs, and nothing takes 0 ms. |
-| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 7 of 11,427 on a Java tree, 3 of 737 here. Some symbols reach no test at all. |
+| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 7 of 11,427 on a Java tree, 3 of 767 here. Some symbols reach no test at all. |
 | Optimistic staging pipeline re-evaluating merged CRDT deltas | Not built. The CRDT converges; nothing type-checks the merged result. |
 | Synthetic dependency edges for `@Inject` and `@Provides` | Built for Java's annotations, read from the source like everything else (`crates/axiom-ast/tests/synthetic_di_blast_radius.rs`). |
 | SLSA Level 4+ attestation | A provenance record tying a prompt, a symbol and a check together. Not SLSA at any level. |

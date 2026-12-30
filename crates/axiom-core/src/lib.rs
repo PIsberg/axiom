@@ -1,8 +1,10 @@
 mod affected;
+mod clashes;
 mod commands;
 mod fresh;
 mod git;
 pub mod mcp;
+mod names;
 mod recording;
 pub mod resolve;
 mod services;
