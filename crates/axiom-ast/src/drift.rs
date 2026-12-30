@@ -4,7 +4,9 @@
 //! hash of every file it read, so that it can say which have changed since, and
 //! a scan of those trees is what brings it up to date.
 
-use crate::sources::{Listing, SourceFile, files_named, goes_into, source_files, source_in};
+use crate::sources::{
+    Listing, SourceFile, files_named, goes_into, is_on_the_way, source_files, source_in,
+};
 use crate::{AstIndex, write_in_key_order};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -103,7 +105,11 @@ pub(crate) fn portable_root(root: &Path, workspace: &Path) -> String {
 /// leaves out: below `.secrets` every file would look like one of its own.
 pub(crate) fn root_in(workspace: &Path, stored: &str) -> Option<PathBuf> {
     let root = stays_below_root(stored).then(|| real_path(&workspace.join(stored)))?;
-    let is_a_part = || !root.is_dir() || goes_into(workspace, &root);
+    // One that is not there can be made while a server runs, and has only its name to go by.
+    let is_a_part = || match root.is_dir() {
+        true => goes_into(workspace, &root),
+        false => is_on_the_way(workspace, &format!("{stored}/")),
+    };
     (root == workspace || root.starts_with(workspace) && is_a_part()).then_some(root)
 }
 

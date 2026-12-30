@@ -600,7 +600,8 @@ fn a_saved_index_is_not_of_a_tree_that_the_workspace_leaves_out() {
     let saved = std::fs::read_to_string(&path).expect("read");
     let saved: serde_json::Value = serde_json::from_str(&saved).expect("json");
     let mut found = Vec::new();
-    for root in [".secrets", "open", "target/generated"] {
+    let later = dir.join(".later");
+    for root in [".secrets", "open", "target/generated", ".later"] {
         for scip in [true, false] {
             let mut named = saved.clone();
             let mut tree = named["sources"]["."].clone();
@@ -609,7 +610,11 @@ fn a_saved_index_is_not_of_a_tree_that_the_workspace_leaves_out() {
             named["sources"] = serde_json::json!({ root: tree });
             std::fs::write(&path, named.to_string()).expect("write");
             let index = AstIndex::load_from_disk(&path).expect("load");
+            // Somebody makes it while the server runs.
+            std::fs::create_dir_all(&later).expect("mkdir");
+            std::fs::write(later.join("token.json"), "{\"token\": 1}\n").expect("write");
             let drift = index.drift().expect("known");
+            std::fs::remove_dir_all(&later).expect("remove");
             assert!(drift[0].unreadable.is_some(), "{root}: {drift:?}");
             found.extend(places(&index, "token"));
             found.extend(places(&index, "class Made"));
