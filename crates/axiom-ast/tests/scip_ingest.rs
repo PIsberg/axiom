@@ -589,6 +589,13 @@ fn a_saved_index_that_names_a_secret_does_not_get_it() {
     }
 }
 
+/// Add a line to the `.gitignore` of a tree.
+fn write_ignored(dir: &std::path::Path, line: &str) {
+    let path = dir.join(".gitignore");
+    let known = std::fs::read_to_string(&path).expect("read");
+    std::fs::write(path, known + line).expect("write");
+}
+
 /// Below a root that the workspace leaves out, every file would look like one of its own.
 #[test]
 fn a_saved_index_is_not_of_a_tree_that_the_workspace_leaves_out() {
@@ -600,8 +607,13 @@ fn a_saved_index_is_not_of_a_tree_that_the_workspace_leaves_out() {
     let saved = std::fs::read_to_string(&path).expect("read");
     let saved: serde_json::Value = serde_json::from_str(&saved).expect("json");
     let mut found = Vec::new();
-    let later = dir.join(".later");
-    for root in [".secrets", "open", "target/generated", ".later"] {
+    // As a repository names it, by a link or with a separator that only Windows knows.
+    write_ignored(&dir, "/ignored\n");
+    let laters = [".later", "ignored", "sub/.later", "sub\\.later"];
+    for root in [".secrets", "open", "target/generated"]
+        .into_iter()
+        .chain(laters)
+    {
         for scip in [true, false] {
             let mut named = saved.clone();
             let mut tree = named["sources"]["."].clone();
@@ -611,10 +623,15 @@ fn a_saved_index_is_not_of_a_tree_that_the_workspace_leaves_out() {
             std::fs::write(&path, named.to_string()).expect("write");
             let index = AstIndex::load_from_disk(&path).expect("load");
             // Somebody makes it while the server runs.
-            std::fs::create_dir_all(&later).expect("mkdir");
-            std::fs::write(later.join("token.json"), "{\"token\": 1}\n").expect("write");
+            let later = dir.join(root);
+            if laters.contains(&root) {
+                std::fs::create_dir_all(&later).expect("mkdir");
+                std::fs::write(later.join("token.json"), "{\"token\": 1}\n").expect("write");
+            }
             let drift = index.drift().expect("known");
-            std::fs::remove_dir_all(&later).expect("remove");
+            if laters.contains(&root) {
+                std::fs::remove_dir_all(&later).expect("remove");
+            }
             assert!(drift[0].unreadable.is_some(), "{root}: {drift:?}");
             found.extend(places(&index, "token"));
             found.extend(places(&index, "class Made"));

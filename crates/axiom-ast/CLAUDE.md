@@ -781,7 +781,8 @@ open on the way there (2026-12-30), each with a case in `axiom-core/tests/search
   that it has of it does not. `tests/scip_ingest.rs` has the names. A new way from a name in an index to a file has to
   ask it as well.
 - **The root of a tree is such a name.** An index that calls `.secrets` a tree of its own would have every file in it look
-  like source, so `root_in` takes only a directory that a scan of the workspace goes into.
+  like source, so `root_in` takes only a directory that a scan of the workspace
+  goes into. One that is missing at the load is none either, since somebody can make it while the server runs.
 - **While somebody replaces a file, Windows gives a path outside the tree for it.** `as_it_is` goes by its directory
   then, as `resolves_inside` does. The first version did not, and a symbol had no file for a moment.
 - **A key does not always start its line.** YAML, TOML and a patch have something in front of the mark and the key on the
