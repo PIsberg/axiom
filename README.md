@@ -80,15 +80,17 @@ language models).
 
 ### Code search that follows the code
 
-The server keeps an in-memory trigram index over the scanned tree. On 3,314
-source files a text search answers in a median of **0.12 s**, against 0.96 s for
-`git grep` and 1.27 s for `ripgrep` over the 3,229 of them that are Java, the
-three asked in turn for the same eight words. On this repository's 115 files it takes **8 ms**
-(measured 2026-12-24). Nearly all of that is spent looking whether a file has
+The server keeps an in-memory trigram index over the scanned tree and reads every other
+text file from disk when you search. On a Java tree of 5,064 such files, 3,415 of them
+source, a search answers in a median of **0.17 to 0.19 s**. `git grep` takes 0.36 s
+there, for the files git tracks, and 1.05 s with `--no-index`, asked in turn for the
+same eight words. On this repository it takes **9 ms** (measured 2026-12-30). Most of
+that is spent looking whether a file has
 changed, because an answer about code that is no longer there costs an agent more
 than the wait. The index is prepaid rather than free: on the Java tree a scan of
-3.7 to 6.3 s, persisted to disk, and 2.6 to 5.1 s for a server's first answer. The
-two together are repaid after 7 to 14 searches.
+3.7 to 6.3 s, persisted to disk, and 2.6 to 5.1 s for a server's first answer
+(2026-12-24). The two together are repaid after 7 to 14 searches against
+`git grep --no-index`, and after 33 to 60 against plain `git grep`.
 
 ---
 
@@ -154,7 +156,7 @@ which 10,312 are tests.
 |---|---|---|
 | `axiom scan` | 3.7 to 6.3 s | Produced a 214 MB index then, and a 42 MB one on 2026-12-27. Paid once: a running server follows later edits by itself. |
 | A server's first answer | 2.6 to 5.1 s | Loads that index and rebuilds the trigram index. Once per session. |
-| `axiom_search_regex`, warm | 127 to 166 ms median | Range across three runs, over MCP. Nearly all of it looks for edited files, which every call does first. `git grep` over the same tree: 0.96 s median. |
+| `axiom_search_regex`, warm | 171 to 192 ms median | Two runs on 2026-12-30, over MCP, on 5,064 text files. 119 to 127 ms of it looks for edited files, which every call does first. `git grep` over the same tree: 0.36 s median, and 1.05 s with `--no-index`. |
 | `axiom_query_symbol`, warm | 165 to 203 ms median | The same, and it reads the symbol's file. |
 | `axiom_get_blast_radius`, warm | 331 to 452 ms median | One in ten takes 2.6 to 3.3 s or more. |
 | `axiom bench` (Rust snippet) | 220 ms median with the compile cache off, 125 ms with it on | `rustc` dominates; a cache hit skips it and still runs the binary. 20 iterations. |
@@ -164,18 +166,18 @@ which 10,312 are tests.
 484 are tests. `axiom scan` took 77 to 236 ms, and a warm call takes a median of
 8 to 10 ms.
 
-The latencies above are from 2026-12-24. The blast-radius figures were taken again after
+The latencies above are from 2026-12-24, apart from the search. The blast-radius figures were taken again after
 the parsers had been rewritten, on newer commits of both trees: 3,398 files and 11,427
-tests in Tree A on 2026-12-29, 175 files and 767 tests in Tree B on 2026-12-30. They come from
+tests in Tree A on 2026-12-29, 178 files and 783 tests in Tree B on 2026-12-30. They come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
 which asks a running server about each non-test symbol in turn. Its output on
 this repository, at depth 1:
 
 ```text
-suite             767 tests
-non-test symbols  2359
-reach >= 1 test   596 of 2359 asked
-tests selected    mean 6.2, median 3, max 118
+suite             783 tests
+non-test symbols  2428
+reach >= 1 test   611 of 2428 asked
+tests selected    mean 6.2, median 3, max 121
 pruned            mean 99.2%, median 99.6%
 mean Jaccard      0.00
 ```
@@ -191,7 +193,7 @@ tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
 The two trees together show how the value scales: a median of 99.6% pruned on a
-767-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
+783-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -428,9 +430,9 @@ for the other.
 
 ## Running Tests
 
-The suite is 767 test functions across 106 integration test files. 43 of those
+The suite is 783 test functions across 107 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 762 of the 767: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+Windows runs 778 of the 783: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
 `execve` race that has no Windows equivalent, so its three compile to nothing there, and
 two tests about files behind a symbolic link are for Unix alone.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is

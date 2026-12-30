@@ -201,7 +201,7 @@ than be silently over- or under-served.
 **What it prunes is measured, not asserted.** Run
 `.github/scripts/blast_radius_stats.py` against a scanned tree; the README quotes
 its output for two trees. The short version: on an 11,427-test Java suite a symbol
-selects a median of 7 tests, and on this 767-test repository it selects a median
+selects a median of 7 tests, and on this 783-test repository it selects a median
 of 3 (2026-12-29, depth 1). The saving scales with the suite, and no fixed percentage holds across
 repositories.
 
@@ -259,14 +259,14 @@ flowchart LR
 An in-memory trigram index, from each three bytes to the files that hold them,
 built at server startup alongside the AST graph, answering literal and regex queries without
 reading the files again. The search itself takes about a millisecond; what a caller
-waits for is the look for edited files in front of it, 130 to 170 ms on a tree of
-3,314 files, where `git grep` takes about a second. The scan and the startup
+waits for is the look for edited files in front of it, about 120 ms on a tree of
+3,415 source files (2026-12-30), where `git grep` takes 0.36 s and 1.05 s with `--no-index`. The scan and the startup
 before the first search cost six to eleven seconds there. Figures in
 [axiom_speed_comparison_report.md](axiom_speed_comparison_report.md).
 
 The index holds the files a scan reads. All other text files of the tree, `pom.xml` or a
 workflow, are read from disk by each search that has not found enough before it gets to
-them. An answer without a match names what was not searched. Until 2026-12-30 those files
+them, which took 70 ms for 1,649 of them. An answer without a match names what was not searched. Until 2026-12-30 those files
 were passed over without a word, and `maven-surefire-plugin` had 0 matches in a Maven
 project (#148).
 
@@ -421,7 +421,7 @@ never measured against anything.
 | Zero-syscall memory cycling via `MADV_DONTNEED` | Not built. There is no guest RAM to cycle. |
 | `<0.1ms` and `<15ms` sandbox latencies | A snippet is compiled and run. Rust median 220 ms on the development machine, or 125 ms when the compiled artifact is reused; `rustc` dominates. Measure with `axiom bench`. |
 | Global CAS reuse of pre-compiled bytecode for `0ms` compilation | Built differently. The compiled artifact of a snippet is kept on disk and reused for the same source under the same toolchain (`crates/axiom-vmm/src/artifact_cache.rs`). It still runs, and nothing takes 0 ms. |
-| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 7 of 11,427 on a Java tree, 3 of 767 here. Some symbols reach no test at all. |
+| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 7 of 11,427 on a Java tree, 3 of 783 here. Some symbols reach no test at all. |
 | Optimistic staging pipeline re-evaluating merged CRDT deltas | Not built. The CRDT converges; nothing type-checks the merged result. |
 | Synthetic dependency edges for `@Inject` and `@Provides` | Built for Java's annotations, read from the source like everything else (`crates/axiom-ast/tests/synthetic_di_blast_radius.rs`). |
 | SLSA Level 4+ attestation | A provenance record tying a prompt, a symbol and a check together. Not SLSA at any level. |

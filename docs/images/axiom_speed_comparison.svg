@@ -2,7 +2,7 @@
 <rect width="1040" height="600" fill="#ffffff"/>
 <text x="40" y="48" font-size="22" font-weight="600" fill="#1b1b1b">Where the time goes, per operation</text>
 <text x="40" y="74" font-size="13.5" fill="#555555">Measured on one Windows machine, release build, against a Java tree of 3,314 files and 35,452 symbols.</text>
-<text x="40" y="93" font-size="13.5" fill="#555555">Taken 2026-12-24 on a busy machine. The evaluation bars are from 2026-09-01, the swarm bar from 2026-08-25.</text>
+<text x="40" y="93" font-size="13.5" fill="#555555">Taken 2026-12-24 on a busy machine. Search and git grep are from 2026-12-30, evaluation from 2026-09-01, the swarm from 2026-08-25.</text>
 <text x="40" y="112" font-size="13.5" fill="#555555">Log scale. Every bar is a number in docs/axiom_speed_comparison_report.md, which carries the commands to reproduce it.</text>
 <line x1="270.0" y1="122" x2="270.0" y2="456" stroke="#e2e2e2" stroke-width="1"/>
 <text x="270.0" y="474" font-size="12" fill="#777777" text-anchor="middle">1 ms</text>
@@ -21,8 +21,8 @@
 <rect x="250" y="168" width="313.6" height="24" fill="#2f6fb3" rx="2"/>
 <text x="573.6" y="184.5" font-size="12" fill="#555555">125 ms median, artifact cache on</text>
 <text x="238" y="220.5" font-size="13" fill="#1b1b1b" text-anchor="end">axiom_search_regex, warm</text>
-<rect x="250" y="204" width="323.0" height="24" fill="#2f6fb3" rx="2"/>
-<text x="583.0" y="220.5" font-size="12" fill="#555555">127 to 166 ms median</text>
+<rect x="250" y="204" width="336.2" height="24" fill="#2f6fb3" rx="2"/>
+<text x="596.2" y="220.5" font-size="12" fill="#555555">171 to 192 ms median</text>
 <text x="238" y="256.5" font-size="13" fill="#1b1b1b" text-anchor="end">axiom_query_symbol, warm</text>
 <rect x="250" y="240" width="337.1" height="24" fill="#2f6fb3" rx="2"/>
 <text x="597.1" y="256.5" font-size="12" fill="#555555">165 to 203 ms median</text>
@@ -33,8 +33,8 @@
 <rect x="250" y="312" width="382.9" height="24" fill="#2f6fb3" rx="2"/>
 <text x="642.9" y="328.5" font-size="12" fill="#555555">331 to 452 ms median</text>
 <text x="238" y="364.5" font-size="13" fill="#1b1b1b" text-anchor="end">git grep over the same tree</text>
-<rect x="250" y="348" width="437.8" height="24" fill="#8c8c8c" rx="2"/>
-<text x="697.8" y="364.5" font-size="12" fill="#555555">0.96 s median, for comparison with search</text>
+<rect x="250" y="348" width="442.8" height="24" fill="#8c8c8c" rx="2"/>
+<text x="702.8" y="364.5" font-size="12" fill="#555555">1.05 s median, 0.36 s for tracked files alone</text>
 <text x="238" y="400.5" font-size="13" fill="#1b1b1b" text-anchor="end">First answer of a server</text>
 <rect x="250" y="384" width="522.0" height="24" fill="#7fa8d4" rx="2"/>
 <text x="782.0" y="400.5" font-size="12" fill="#555555">2.6 to 5.1 s, once per session</text>
