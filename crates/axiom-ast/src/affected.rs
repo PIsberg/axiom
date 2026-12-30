@@ -510,8 +510,16 @@ impl AstIndex {
         symbols
     }
 
+    /// The symbols that the graph has as users of one of these names, or keys, as it is. Which
+    /// of them mean it takes a look at their text.
+    pub fn users_of_names<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+        let rev = self.reverse_deps.read().unwrap();
+        let users = names.into_iter().filter_map(|name| rev.get(name)).flatten();
+        users.map(|user| user.to_string()).collect()
+    }
+
     /// The text of a file of the tree that was scanned last.
-    fn text_of(&self, file: &str) -> Option<String> {
+    pub fn text_of(&self, file: &str) -> Option<String> {
         let root = self.scan_root.read().unwrap().clone()?;
         crate::sources::source_in(&crate::sources::inside(&root, file)?)
     }

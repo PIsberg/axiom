@@ -101,6 +101,25 @@ fn what_the_project_ignores_is_not_indexed() {
 
 /// `build` in `src` is a module or a package. What a tool writes there is beside the file
 /// that it was told by.
+/// Where agents have a worktree each below the repository, every name was there once for each
+/// of them, and none was unambiguous any more. A submodule has a `.git` file as well.
+#[test]
+fn a_worktree_of_the_same_repository_is_not_indexed_and_a_submodule_is() {
+    let root = tmp("worktree");
+    write(&root, "src/lib.rs", "pub fn mine() {}\n");
+    write(&root, "trees/one/src/lib.rs", "pub fn mine() {}\n");
+    write(
+        &root,
+        "trees/one/.git",
+        "gitdir: /repo/.git/worktrees/one\n",
+    );
+    write(&root, "sub/src/lib.rs", "pub fn of_the_submodule() {}\n");
+    write(&root, "sub/.git", "gitdir: ../.git/modules/sub\n");
+    let symbols = found(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(symbols, ["mine", "of_the_submodule"]);
+}
+
 #[test]
 fn a_source_directory_can_have_the_name_of_an_output_directory() {
     let root = tmp("named");

@@ -39,6 +39,9 @@ ambiguous name and a missing one alike. `tests/scip_symbols_are_reachable.rs` pi
 inherits its client's working directory, which is the agent's project, not this repo. A server
 that appears to know nothing about the codebase is usually one started somewhere with no index
 above it, which is why `new` goes by the git repository around that directory when there is no index.
+An index above is not used either when the directory is in a repository of its own that a scan from there does not go
+into: `workspace_around`. An agent in `.claude/worktrees/w1` found that of the main checkout, was answered from it, and
+its writes went into the files of the main checkout (#181). `axiom-cli/tests/a_worktree_is_its_own_tree.rs` pins it.
 `read_unscanned` in `src/fresh.rs` reads it when the first request comes, and not at the start: a client waits
 for `initialize`, and most sessions ask nothing. On 2026-12-29 two of 34 repositories on one machine had an index,
 and 1,173 transcripts had no call of an axiom tool outside of this repository.
@@ -245,6 +248,36 @@ lock, with the caller's `agent_identity` run through `agent_identity_of`: it is 
 `axiom dashboard` prints it, so the control-character rule below applies. A refusal changes no
 file, index or op log, so without this log a collision is seen by one agent and nobody else.
 
+**What the request read before it had the lock may be old by then.** Whoever had the lock before wrote something, so
+`write_source` asks `is_behind_the_log` and catches up again under it. Without that both of two agents, one with a new
+parameter for a function and one with a call to it, heard nothing of each other.
+
+## Changes that merge and do not fit together
+
+Found on 2026-12-29 with two servers in one workspace: in six cases of six both agents were told `WRITTEN`, and what
+they left did not compile. There are two answers to it, and `tests/agents_that_clash.rs` has the cases.
+
+- **Inside of one symbol it is a `CONFLICT`** (`names.rs`, `apart`). One takes a name away that the other uses, or both
+  declare one in the same block. It reads words and no grammar, so that it works for every language, and it is made to
+  say too little: over the last 150 commits of 15 repositories, each change of a symbol split between two agents, it
+  refused 6 of 9,846 merges. A refusal costs an agent one more write.
+- **Between symbols nobody is refused, and everybody is told** (`clashes.rs`). To change a function and then its callers
+  is how it is done, and refusing the first half would stop it. `used_elsewhere` goes to who changed a declaration,
+  `others_changed` to whoever wrote something that uses it, once each.
+
+What holds the second one together:
+
+- **Compare after everything is read, once per request.** `index_written` puts a symbol in the index with the first
+  line of its declaration, and a neighbour that saw that heard of a change to the type with every write.
+- **What the agent did itself is no news to it**, whether the index says so now or after the next `catch_up`: `written`
+  and `wrote` hold what this server wrote.
+- **A declaration is compared as it is promised** (`promised`): without its body, its value or its layout. An answer
+  that names something with every write is one that no agent reads.
+- **Agents that share a server are one agent unless they give an `agent_identity`.**
+
+Not seen: another meaning under the same declaration, the fields of a class in Java or Python, and a Go function that is
+added twice in two files of a package. An agent that makes no more calls hears nothing.
+
 The op log is replayed before the write's operation is stamped, so its Lamport time is later than
 every recorded one and last-writer-wins agrees with the file. The saved index keeps the old positions
 of the other symbols in a written file; `catch_up` reads that file again before the next answer.
@@ -285,7 +318,9 @@ not support it. Four rules came out of them:
   edit elsewhere in the file does not void it, and with the attributes above the declaration, where a
   `#[cfg]` or `#[ignore]` goes (`AstIndex::source_extent`). Where the run held no text to compare, an edit to the file since it
   started is enough, and for a symbol with no file the record says nothing was compared. The record
-  holds the resolved key, never the caller's short name.
+  holds the resolved key, never the caller's short name. What the symbol calls was tested as well, and another agent
+  may have changed that since. It is no refusal, or nobody could issue a record while others work, but
+  `verification_detail` names it (`changed_below`): by symbol where the run named one, else by file.
 - **What a caller sends is one line in a record.** `required_line` refuses control characters in names
   and ids; `on_one_line` escapes them in a command, since a command of several lines is valid.
 

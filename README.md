@@ -65,7 +65,18 @@ order their work lands in, with no locks and no merge conflicts. Measured on
 2026-08-31: ten agents applying 1,000 operations concurrently completed in
 **9.1 ms** with **zero merge conflicts** and one identical Merkle root across
 every replica. The end-to-end suite pins the same property at larger scale:
-50 agents, 2,000 operations, replicas converged.
+50 agents, 2,000 operations, replicas converged. That is a simulation of the log
+inside one process, and says nothing about whether the code fits together.
+
+Source files are another matter, and there agents do collide. `write_source`
+merges changes to different lines of a symbol and refuses the rest. Where one
+agent changes a function and another calls it as it was, both hear of it with
+their next answer. Six agents did that to each other at once, each with a server
+of its own, and did only what they were told: all of 81 calls fitted their
+function in the end, over five runs. With the version before that, 14 of 53 did,
+over three (measured 2026-12-29 by the `clash` scenario of
+`.github/scripts/concurrent_agents_check.py`, with scripts for agents and not
+language models).
 
 ### Code search that follows the code
 
@@ -152,17 +163,17 @@ which 10,312 are tests.
 484 are tests. `axiom scan` took 77 to 236 ms, and a warm call takes a median of
 8 to 10 ms.
 
-The latencies above are from 2026-12-24. The blast-radius figures were taken again on
-2026-12-29, after the parsers had been rewritten, on newer commits of both trees: 3,398
-files and 11,427 tests in Tree A, 170 files and 737 tests in Tree B. They come from
+The latencies above are from 2026-12-24. The blast-radius figures were taken again after
+the parsers had been rewritten, on newer commits of both trees: 3,398 files and 11,427
+tests in Tree A on 2026-12-29, 175 files and 766 tests in Tree B on 2026-12-30. They come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
 which asks a running server about each non-test symbol in turn. Its output on
 this repository, at depth 1:
 
 ```text
-suite             737 tests
-non-test symbols  2244
-reach >= 1 test   560 of 2244 asked
+suite             766 tests
+non-test symbols  2359
+reach >= 1 test   596 of 2359 asked
 tests selected    mean 6.2, median 3, max 118
 pruned            mean 99.2%, median 99.6%
 mean Jaccard      0.00
@@ -179,7 +190,7 @@ tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
 The two trees together show how the value scales: a median of 99.6% pruned on a
-737-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
+766-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -263,7 +274,8 @@ with hidden directories, `node_modules` and the like, and `build`, `dist`,
 `target` and `vendor` unless they are a module in `src` or `tests`. To index
 something git ignores, generated source for example, put it back with a `!` line in
 a `.ignore` file. A link that leads out of the folder is not followed, and the
-summary names it.
+summary names it. A git worktree below the folder is left out: an agent that works
+in one starts its server there and gets that tree, with an index of its own.
 
 **Scan once.** From then on every answer is about the code as it is: before each
 call the server looks for files that were edited, added or removed, and reads the
@@ -366,7 +378,7 @@ For Claude Code, Cursor and custom agents:
 | `axiom_get_blast_radius` | The tests that can reach a symbol, with deeper layers surveyed and reported separately |
 | `axiom_affected_tests` | Every test that the change since a git revision can make fail, with the commands that run them. When that cannot be told it says `run_everything` and why |
 | `axiom_eval_patch` | Compiles and runs a snippet in the symbol's own language and reports the real outcome |
-| `axiom_apply_mutation` | Records a mutation to the shared, commutative operation log. With `write_source` it also changes the symbol's file: `edit` replaces a symbol, adds one after it or deletes it. Other agents' edits are kept, and two changes to the same lines are refused as `CONFLICT` |
+| `axiom_apply_mutation` | Records a mutation to the shared, commutative operation log. With `write_source` it also changes the symbol's file: `edit` replaces a symbol, adds one after it or deletes it. Other agents' edits are kept, and two changes to the same lines, or that do not fit together by the names in them, are refused as `CONFLICT`. Who else uses what was changed is in `used_elsewhere`, and what others changed under an agent's own code in `others_changed` |
 | `axiom_run_tests` | Runs the project's own test command and records the outcome as an `executed` verification, or `NO_TESTS_RAN` when it ran none |
 | `axiom_record_verification` | Records a check an agent ran elsewhere, as a `reported` verification |
 | `axiom_attest_commit` | Writes a sealed, chained provenance record against a check that passed |
@@ -412,9 +424,9 @@ for the other.
 
 ## Running Tests
 
-The suite is 737 test functions across 103 integration test files. 43 of those
+The suite is 766 test functions across 106 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 732 of the 737: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+Windows runs 761 of the 766: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
 `execve` race that has no Windows equivalent, so its three compile to nothing there, and
 two tests about files behind a symbolic link are for Unix alone.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is

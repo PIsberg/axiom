@@ -41,7 +41,19 @@ its mark, which is what PowerShell writes. What has no parser is only searched, 
 text is replaced. One JSON fixture in UTF-16 was a file that could not be read, and that was a reason to run
 all 2,108 tests of a project after every change. `build`, `dist`, `target` and `vendor` are left out by their names,
 and that hid `src/build/elf.rs` of the `object` crate and would hide a Java package `com.dist`. In `src` or
-`tests` one is source unless a manifest is beside it. `tests/scan_skips_vendor_dirs.rs` pins all of it.
+`tests` one is source unless a manifest is beside it. A linked worktree is the same repository again, and with a
+few of them below the main one no name was unambiguous (#181); its `.git` is a file that leads to `worktrees`, and
+that of a submodule, which is source, to `modules`. `tests/scan_skips_vendor_dirs.rs` pins all of it.
+`goes_into` asks the same walk whether it gets to one directory, for the discovery of an index in axiom-core.
+
+### A lock is taken over by one, and given back at once
+
+`IndexLock` is a file with a heartbeat, and one that nobody touched for 2 s is dead. Two things were wrong with it
+until 2026-12-29. Everybody who waits finds it dead at the same time, and each removed it by its name, so that the
+second one removed the new lock of the first and both had it: `remove_dead` looks again under a lock of the system.
+And the heartbeat slept in steps of 50 ms, which each release waited for with the lock still held: a write to a small
+file took 159 ms, and takes 29 to 40. `tests/lock_of_a_dead_agent.rs` and `tests/lock_heartbeat.rs` pin them. The first
+needs bad luck to fail: with the old code 2 of 4 runs did.
 
 **Nothing outside the tree is read.** A repository can hold a link to anywhere on the machine it is
 cloned to, and an agent that may not open `~/.ssh` may still search the index. The walk follows a link to

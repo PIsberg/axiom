@@ -9,7 +9,7 @@ use axiom_vmm::{SandboxEngine, WasiEngine};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -69,6 +69,9 @@ happened and passed, and says whether axiom ran it or an agent reported it.
 
 axiom_apply_mutation records a Tree-CRDT change. With write_source it changes, adds \
 or deletes a symbol in its file, and keeps what other agents wrote there meanwhile. \
+used_elsewhere in its answer names who uses what you changed. others_changed, in any \
+answer, names what somebody else changed under code you wrote: look at each symbol in \
+used_in, and ask once more before you say that you are done. \
 axiom_search_regex searches source text.
 
 Before a change is finished, axiom_affected_tests names every test that the whole diff \
@@ -122,30 +125,37 @@ fn agent_identity_of(args: &Value) -> Result<String, String> {
 /// writes. Falls back to `<cwd>/.axiom` when none is found, which is where a
 /// first `axiom scan` will create one.
 pub fn find_axiom_dir() -> PathBuf {
-    if let Ok(mut curr) = std::env::current_dir() {
-        loop {
-            let candidate = curr.join(".axiom");
-            if candidate.is_dir() {
-                return candidate;
-            }
-            if !curr.pop() {
-                break;
-            }
-        }
-    }
-    PathBuf::from(".axiom")
+    let here = std::env::current_dir().unwrap_or_default();
+    let nearest = workspace_around(&here, |dir| dir.join(".axiom").is_dir());
+    nearest.unwrap_or_default().join(".axiom")
+}
+
+/// The nearest directory from `here` upwards that `is_workspace`, if it is one for `here`.
+///
+/// It is not where a scan of it does not come by: in a git worktree in a directory of the
+/// repository, or in a clone that the repository ignores. Everything known up there is about
+/// other files, and a server in an agent's worktree that went by it wrote what the agent
+/// changed into the main checkout.
+fn workspace_around(
+    here: &std::path::Path,
+    is_workspace: impl Fn(&std::path::Path) -> bool,
+) -> Option<PathBuf> {
+    let found = here.ancestors().find(|dir| is_workspace(dir))?;
+    let own = here.ancestors().find(|dir| dir.join(".git").exists());
+    let is_for_here =
+        own.is_none_or(|own| found.starts_with(own) || axiom_ast::goes_into(found, own));
+    is_for_here.then(|| found.to_path_buf())
 }
 
 /// The ledger of the workspace around the working directory: the nearest `.axiom` with a
 /// ledger or an index in it. One with an index and no ledger has attested nothing, and the
 /// ledger of a directory further out does not speak for it.
 pub fn attestation_ledger_path() -> PathBuf {
-    let is_workspace = |dir: &&std::path::Path| {
+    let here = std::env::current_dir().unwrap_or_default();
+    let nearest = workspace_around(&here, |dir| {
         let holds = |name: &str| dir.join(name).is_file();
         holds(".axiom/attestations.json") || holds(".axiom/index.json")
-    };
-    let here = std::env::current_dir().unwrap_or_default();
-    let nearest = here.ancestors().find(is_workspace);
+    });
     let dir = nearest.map_or_else(find_axiom_dir, |dir| dir.join(".axiom"));
     dir.join("attestations.json")
 }
@@ -532,6 +542,8 @@ pub struct Verification {
     /// check on it, so a record issued later can tell whether the code is still
     /// the code that was checked.
     pub source: Option<(String, String)>,
+    /// The symbols that one reached when axiom ran the check on it, with the hash of each.
+    pub reached: Option<BTreeMap<String, String>>,
     /// When the project's tests started, for the code they were run on.
     pub started: Option<std::time::SystemTime>,
 }
@@ -605,6 +617,8 @@ pub struct AxiomMcpServer {
     pub(crate) replayed: std::sync::Mutex<crate::fresh::Replayed>,
     /// The symbols that have left the index while this was running, and when.
     pub(crate) gone: RwLock<HashMap<String, std::time::SystemTime>>,
+    /// What agents changed for each other. See `clashes.rs`.
+    pub(crate) clashes: std::sync::Mutex<crate::clashes::Clashes>,
     /// The repository this was started in, when nobody has scanned it. It is read
     /// when the first question comes. See `fresh.rs`.
     pub(crate) unscanned: Option<PathBuf>,
@@ -781,6 +795,71 @@ impl AxiomMcpServer {
         Ok(())
     }
 
+    /// What `symbol` reaches, itself not included, with the hash of each.
+    fn reached_from(&self, symbol: &str) -> BTreeMap<String, String> {
+        let closure = self
+            .ast_index
+            .forward_closure(symbol, AstIndex::CLOSURE_DEPTH);
+        let reached = closure.map(|closure| closure.reachable).unwrap_or_default();
+        let others = reached.into_iter().filter(|key| key != symbol);
+        others
+            .filter_map(|key| {
+                let hash = self.ast_index.get_symbol(&key)?.hash;
+                Some((key, hash))
+            })
+            .collect()
+    }
+
+    /// What the tests also ran and is not as it was then, as the end of the line that a record
+    /// has about its check. Not a refusal: with others at work there is always something, and
+    /// nobody could issue a record. By symbol where the run named one, else by file.
+    fn changed_below(&self, check: &Verification, symbol: &str) -> String {
+        const NAMED: usize = 5;
+        let Some(started) = check.started else {
+            return String::new();
+        };
+        let now = self.reached_from(symbol);
+        let changed: BTreeSet<String> = match &check.reached {
+            Some(then) => {
+                let keys = then.keys().chain(now.keys());
+                let changed = keys.filter(|key| then.get(*key) != now.get(*key));
+                changed.cloned().collect()
+            }
+            None => {
+                let own = self.ast_index.file_of_symbol(symbol);
+                let files = now
+                    .keys()
+                    .filter_map(|key| self.ast_index.file_of_symbol(key));
+                let files: BTreeSet<String> =
+                    files.filter(|file| Some(file) != own.as_ref()).collect();
+                let changed = files
+                    .into_iter()
+                    .filter(|file| changed_after(file, started));
+                changed.map(|file| self.in_the_workspace(&file)).collect()
+            }
+        };
+        if changed.is_empty() {
+            return String::new();
+        }
+        let named: Vec<&str> = changed.iter().take(NAMED).map(String::as_str).collect();
+        let more = match changed.len() - named.len() {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        let named = on_one_line(&named.join(", "));
+        format!("; what the symbol uses has changed since: {named}{more}")
+    }
+
+    /// A file by its path from the workspace, or as it is when it is not in there.
+    fn in_the_workspace(&self, file: &str) -> String {
+        let path = std::path::Path::new(file);
+        let inside = self
+            .axiom_dir
+            .parent()
+            .and_then(|root| path.strip_prefix(root).ok());
+        inside.unwrap_or(path).to_string_lossy().replace('\\', "/")
+    }
+
     /// Catch up with what other agents recorded, so the next operation's Lamport
     /// stamp is later than theirs and last-writer-wins agrees with the order the
     /// changes were made in.
@@ -893,18 +972,10 @@ impl AxiomMcpServer {
 }
 
 fn find_index_file() -> Option<std::path::PathBuf> {
-    if let Ok(mut curr) = std::env::current_dir() {
-        loop {
-            let candidate = curr.join(".axiom").join("index.json");
-            if candidate.exists() {
-                return Some(candidate);
-            }
-            if !curr.pop() {
-                break;
-            }
-        }
-    }
-    None
+    let index = |dir: &std::path::Path| dir.join(".axiom").join("index.json");
+    let here = std::env::current_dir().ok()?;
+    let workspace = workspace_around(&here, |dir| index(dir).exists())?;
+    Some(index(&workspace))
 }
 
 /// The top of the repository that `dir` is in, which is what to read when nobody has scanned
@@ -979,6 +1050,7 @@ impl AxiomMcpServer {
             axiom_dir,
             replayed: Default::default(),
             gone: Default::default(),
+            clashes: Default::default(),
             unscanned: None,
         };
         if index_path.is_none() {
@@ -1255,7 +1327,7 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_apply_mutation",
-                            "description": "Apply a Tree-CRDT mutation to one symbol and persist it, or stage/commit/rollback speculative in-memory mutations. Only that symbol is written, so a concurrent agent sharing the workspace does not lose its work. With write_source, the symbol's source file is changed too, and edit says how: replace writes the symbol's new text, merged with whatever other agents changed in it since you read it; insert_after adds a new symbol below it; delete takes it out. Two changes to the same lines are refused as CONFLICT, and so is text that would change what the rest of the file declares, with the file untouched.",
+                            "description": "Apply a Tree-CRDT mutation to one symbol and persist it, or stage/commit/rollback speculative in-memory mutations. Only that symbol is written, so a concurrent agent sharing the workspace does not lose its work. With write_source, the symbol's source file is changed too, and edit says how: replace writes the symbol's new text, merged with whatever other agents changed in it since you read it; insert_after adds a new symbol below it; delete takes it out. Two changes to the same lines are refused as CONFLICT, and so are two that do not fit together, as when one renames a variable that the other uses, and text that would change what the rest of the file declares, with the file untouched. used_elsewhere in the answer names the code that uses a declaration you changed or deleted: it is not changed with it. merged_content is the symbol as it reads now when somebody else had changed it.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -1266,7 +1338,7 @@ impl AxiomMcpServer {
                                     "edit": { "type": "string", "enum": SourceEdit::KINDS, "default": SourceEdit::KINDS[0], "description": "With write_source. replace: content is the symbol's new text, from its declaration line to the end of its body, and is merged with changes made there since base_content was read. insert_after: content is added below the symbol, which stays as it is; no base_content. delete: the symbol goes, with its attributes and doc comment; base_content is what you read with with_attributes set, and no content." },
                                     "with_attributes": { "type": "boolean", "description": "With write_source and edit replace: base_content and content start at the attributes, decorators and doc comment above the declaration, as axiom_query_symbol returns them when with_attributes is set there too." },
                                     "base_content": { "type": "string", "description": "With write_source: the symbol's text as you read it, the source_text returned by axiom_query_symbol. On CONFLICT, resend with the current_content the refusal returned." },
-                                    "agent_identity": { "type": "string", "description": "With write_source: who is writing, recorded in .axiom/source_writes.jsonl beside the outcome so axiom dashboard can show which agents collided. Omit to be recorded as unattributed." },
+                                    "agent_identity": { "type": "string", "description": "With write_source: who is writing, recorded in .axiom/source_writes.jsonl beside the outcome so axiom dashboard can show which agents collided. Agents that share one server are told what the others changed only if each gives its own. Omit to be recorded as unattributed." },
                                     "speculative": { "type": "boolean", "description": "If true, stage mutation in memory without persisting to disk or CRDT log" },
                                     "commit_staged": { "type": "boolean", "description": "If true, commit a previously staged speculative mutation" },
                                     "rollback_staged": { "type": "boolean", "description": "If true, discard a staged speculative mutation and restore previous AST state" }
@@ -1720,9 +1792,20 @@ impl AxiomMcpServer {
             Ok(stale) => stale,
             Err(damaged) => return Ok(json!({ "error": damaged })),
         };
+        self.was_asked();
+        let asking = args
+            .get("agent_identity")
+            .is_some_and(|name| !name.is_null());
+        let asking = asking.then(|| agent_identity_of(&args).ok()).flatten();
         let mut answer = self.run_tool(tool_name, args).await?;
-        if let (Some(stale), Some(answer)) = (stale, answer.as_object_mut()) {
-            answer.insert("index_stale".to_string(), stale);
+        if let Some(answer) = answer.as_object_mut() {
+            // Afterwards, so that what was written just now is looked at too.
+            let others = self.others_changed(asking.as_deref());
+            let about = [("index_stale", stale), ("others_changed", others)];
+            let about = about
+                .into_iter()
+                .filter_map(|(name, what)| Some((name.to_string(), what?)));
+            answer.extend(about);
         }
         Ok(answer)
     }
@@ -1902,6 +1985,7 @@ impl AxiomMcpServer {
                         // The snippet was run, not the file, so a change to the
                         // file since does not make this check any less true.
                         source: None,
+                        reached: None,
                         started: None,
                     },
                 );
@@ -1972,6 +2056,7 @@ impl AxiomMcpServer {
                         "; the symbol is not in the index, so whether it changed since is unknown",
                     );
                 }
+                detail.push_str(&self.changed_below(&verification, symbol));
 
                 let root = self.tree_crdt.compute_tree_merkle_root();
 
@@ -2235,6 +2320,7 @@ impl AxiomMcpServer {
                         detail: on_one_line(command),
                         symbol: None,
                         source: None,
+                        reached: None,
                         started: None,
                     },
                 );
@@ -2336,6 +2422,7 @@ impl AxiomMcpServer {
                 let source = symbol
                     .as_deref()
                     .and_then(|s| self.source_and_what_is_above(s).ok());
+                let reached = symbol.as_deref().map(|s| self.reached_from(s));
 
                 let started = std::time::SystemTime::now();
 
@@ -2348,6 +2435,7 @@ impl AxiomMcpServer {
                     detail,
                     symbol: symbol.clone(),
                     source: source.clone(),
+                    reached: reached.clone(),
                     started: Some(started),
                 };
                 let record = |outcome: Verification| {

@@ -245,11 +245,11 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 `com.example.GateTest::opens when it is deep`, and a ScalaTest or Kotest spec is one
 test, its class.
 
-Measured on this repository on 2026-12-29 with
-`.github/scripts/blast_radius_stats.py`, 2244 non-test symbols against 737 tests at
-depth 1: 560 symbols reach at least one test, and those select a mean of 6.2 and
+Measured on this repository on 2026-12-30 with
+`.github/scripts/blast_radius_stats.py`, 2359 non-test symbols against 766 tests at
+depth 1: 596 symbols reach at least one test, and those select a mean of 6.2 and
 a median of 3, pruning a mean of 99.2% and a median of 99.6%. Mean pairwise
-Jaccard overlap between two symbols' answers is below 0.01. The 1,684 symbols that reach
+Jaccard overlap between two symbols' answers is below 0.01. The 1,763 symbols that reach
 no test are the honest answer for what nothing exercises directly, not a claim that
 changing one is safe.
 
@@ -480,7 +480,17 @@ edits to the same lines, or an insertion touching another agent's edit, are
 refused with the file untouched. Writing `content` as sent would put back every
 line another agent changed in between, which is the loss this exists to
 prevent. On `CONFLICT`, make your change to `current_content` and send it again
-with `current_content` as the new `base_content`.
+with `current_content` as the new `base_content`. A write that was merged has
+the symbol as it reads now in `merged_content`.
+
+Changes to different lines can still not belong together, and those are a
+`CONFLICT` too, with the name it is about in `error`:
+
+- one renames or removes a variable or a parameter, and the other adds a line
+  that uses it
+- both declare a variable of the same name in one block. Where the language
+  allows a second one, as Rust and Python do, only if a line of the one would
+  get the value of the other
 
 To change what is written above the declaration, set `with_attributes` on the
 query and on the write. Both texts then start at the attributes, decorators and
@@ -496,7 +506,8 @@ left to ask about.
 `insert_after` adds `content` as you indent it, and answers with the new symbol's
 key as `symbol_path`. Two agents adding different symbols in the same place both
 get theirs in. A symbol the file already declares is refused, so a request sent
-twice adds it once.
+twice adds it once. If somebody else added one of that name meanwhile, use
+theirs or give yours another name.
 
 No edit may change what the rest of the file declares. Text whose brackets do
 not close each other, whose comment runs on, or that takes a neighbour out of its
@@ -509,6 +520,52 @@ merges against the first one's result. Every outcome, `CONFLICT` included, is
 appended to `.axiom/source_writes.jsonl` with the caller's `agent_identity`
 (checked where it enters, as for attestations), which is what `axiom dashboard`
 shows. The file keeps its line endings. `write_source` cannot be combined with `speculative`, `commit_staged` or `rollback_staged`.
+
+#### What other agents hear
+
+One agent gives a function another parameter while another adds a call to it as
+it was. These are two symbols, so nothing is merged and nothing refused: whoever
+changes a function often means to change its callers next. Both are told instead,
+once, each what it cannot know:
+
+| In the answer | Of | Says |
+|---|---|---|
+| `used_elsewhere` | the write that changed or deleted a declaration | who uses it, and was not changed with it |
+| `others_changed` | any tool, to an agent that wrote something with `write_source` | what its code uses and somebody else has changed |
+
+```json
+{
+  "status": "WRITTEN",
+  "others_changed": {
+    "why": "Somebody else changed what code of yours goes by. ...",
+    "count": 1,
+    "declarations": [{
+      "symbol": "src/lib.rs::helper",
+      "was": "pub fn helper(n: u32) -> u32",
+      "now": "pub fn helper(n: u32, by: u32) -> u32",
+      "used_in": ["src/lib.rs::cart"]
+    }]
+  }
+}
+```
+
+`now` is `null` for what was deleted, with `moved_to` when the same declaration
+turned up elsewhere, and `changed` says when it is what is inside of a type.
+`undone` names what an agent wrote and somebody else has put back as it was. A
+change that an editor made counts as well. An answer names 20 of them; `count` is
+how many there are.
+
+What to know about it:
+
+- The code does not fit together until somebody acts on it. Look at what
+  `used_in` names, and change what does not fit any more.
+- An agent hears it with its next call. One that makes no more calls hears
+  nothing, so make one before you say that you are done.
+- Agents that share a server are told apart by `agent_identity` only. Give one
+  with every write.
+- It goes by declarations. A function that does something else under the same
+  declaration is not told, and neither are the fields of a class.
+- It is kept in memory, for as long as the server runs.
 
 ---
 
@@ -561,6 +618,12 @@ a test run whose symbol has been edited since: the code as it is now is not the
 code those tests saw. The attributes or annotations above it count as part of it. For a run that named no symbol, an edit anywhere in the symbol's file since
 it started counts. A symbol the index does not hold has no file to compare, and its
 `verification_detail` says so.
+
+What the symbol calls was tested along with it. When that is not what it was when
+the run started, because another agent changed it for instance, the record is
+issued and `verification_detail` ends in `what the symbol uses has changed since`
+with what it was. Run the tests again if the record is to be about the code as it
+is now.
 
 `symbol_path` in the record is the symbol's full key, whatever shorter name the
 request used. `axiom verify` takes either, and refuses a shorter name that several
@@ -856,7 +919,7 @@ only one of them (2026-12-27).
 | `axiom keygen --out <PATH>` | Generates an Ed25519 keypair for signing provenance records. Keep the private key outside any workspace you index |
 | `axiom git-hook --verify [--strict] [--trusted-key K] [--since REV] [--expect-head SEAL] [--slsa FILE]` | Checks every seal, link and signature in the ledger of the nearest workspace and prints which file that was. Fails when a record that `HEAD` (or `--since`) has, or the record with the seal of `--expect-head`, is gone |
 | `axiom mcp-config` | Outputs ready-to-copy JSON configuration for AI IDEs |
-| `axiom scan --path <DIR>` | Scans and indexes a real codebase into the Merkle AST store. Follows the tree's `.gitignore` files; a `.ignore` file overrides them |
+| `axiom scan --path <DIR>` | Scans and indexes a real codebase into the Merkle AST store. Follows the tree's `.gitignore` files; a `.ignore` file overrides them. A linked git worktree below the tree is left out |
 | `axiom scan --scip <FILE> --path <DIR>` | Ingests a precise SCIP index instead of the heuristic scan |
 | `axiom search --query <STR> [--mode literal\|regex\|auto]` | Trigram text search across the repository. Literal by default |
 | `axiom watch --path <DIR> [--interval-ms N] [--once]` | Re-indexes the tree when it changes, polling a cheap fingerprint between scans |
