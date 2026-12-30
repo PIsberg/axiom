@@ -53,3 +53,26 @@ fn only_one_takes_it_over_at_a_time() {
     assert!(left.is_empty(), "{left:?}");
     assert_eq!(most, Some(Some(1)));
 }
+
+/// The file that says whose turn it is can be there already, put there by whoever made the
+/// repository, and lead to another one.
+#[test]
+fn what_the_repository_has_in_its_place_is_left_alone() {
+    let dir = std::env::temp_dir().join(format!("axiom-turn-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (guarded, turn) = (dir.join("a.json"), dir.join("a.lock-dead"));
+    let other = dir.join("other");
+    std::fs::write(&other, "of somebody").unwrap();
+
+    std::fs::hard_link(&other, &turn).unwrap();
+    holders_of_a_dead_lock(&guarded);
+    let left = std::fs::read_to_string(&other).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.join("not-there"), &turn).unwrap();
+        holders_of_a_dead_lock(&guarded);
+        assert!(!dir.join("not-there").exists());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(left, "of somebody");
+}

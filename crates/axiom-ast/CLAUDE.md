@@ -51,6 +51,7 @@ that of a submodule, which is source, to `modules`. `tests/scan_skips_vendor_dir
 `IndexLock` is a file with a heartbeat, and one that nobody touched for 2 s is dead. Two things were wrong with it
 until 2026-12-29. Everybody who waits finds it dead at the same time, and each removed it by its name, so that the
 second one removed the new lock of the first and both had it: `remove_dead` looks again under a lock of the system.
+The file for that can be a link that came with the repository, so it is never truncated and a link is not followed.
 And the heartbeat slept in steps of 50 ms, which each release waited for with the lock still held: a write to a small
 file took 159 ms, and takes 29 to 40. `tests/lock_of_a_dead_agent.rs` and `tests/lock_heartbeat.rs` pin them. The first
 needs bad luck to fail: with the old code 2 of 4 runs did.

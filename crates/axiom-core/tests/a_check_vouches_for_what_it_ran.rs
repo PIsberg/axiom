@@ -311,7 +311,11 @@ async fn a_symbol_deleted_since_the_tests_ran_has_not_been_tested() {
 /// the record, or nobody could issue one while others work, but the record says so.
 #[tokio::test]
 async fn a_record_names_what_changed_below_the_symbol_since_its_tests_ran() {
-    let (dir, server) = workspace();
+    let (dir, _) = workspace();
+    // The directory by another name than its files are found under, which a short name of
+    // Windows is too. A record is read on other machines, and names no directory of this one.
+    let index = dir.join("src/../.axiom/index.json");
+    let server = AxiomMcpServer::with_index(Some(&index)).expect("server");
     let write = |low: &str, beside: &str| {
         let low = format!(
             "pub fn low() -> u32 {{\n    {low}\n}}\n\npub fn beside() -> u32 {{\n    {beside}\n}}\n"
@@ -345,4 +349,12 @@ async fn a_record_names_what_changed_below_the_symbol_since_its_tests_ran() {
     // Without a symbol named there are only the files to compare.
     let below = detail(&unnamed).await;
     assert!(below.contains("changed since: src/low.rs"), "{below}");
+
+    // What is gone is in none of the files that the symbol reaches now.
+    let gone = "pub fn beside() -> u32 {\n    2\n}\n";
+    std::fs::write(dir.join("src/low.rs"), gone).expect("low");
+    for run in [&named, &unnamed] {
+        let below = detail(run).await;
+        assert!(below.contains("changed since: src/low.rs::low"), "{below}");
+    }
 }

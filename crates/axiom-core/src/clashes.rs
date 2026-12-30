@@ -170,7 +170,7 @@ impl Clashes {
 
 /// The name that code has for a symbol: the last part of its key, or that of its type for what
 /// makes one.
-fn last_name(key: &str) -> &str {
+pub(crate) fn last_name(key: &str) -> &str {
     let (of, last) = key.rsplit_once("::").unwrap_or(("", key));
     let last = match last {
         "constructor" | "__init__" if !of.is_empty() => of.rsplit("::").next().unwrap_or(of),

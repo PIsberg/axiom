@@ -16,7 +16,7 @@ answer rather than about coverage.
 
 ```bash
 cargo build --release --bin axiom     # Windows needs the MSVC env loaded first, see below
-cargo test --release --all-targets    # 766 tests over 112 binaries; 761 run on Windows, see README
+cargo test --release --all-targets    # 767 tests over 112 binaries; 762 run on Windows, see README
 cargo test --test e2e_test            # one test file
 cargo test test_e2e_same_package      # one test by name substring
 ```
@@ -83,8 +83,8 @@ axiom-core  ──► cli            the MCP server: tool schemas and dispatch
 axiom-cli                      clap subcommands, all of which drive AxiomMcpServer
 ```
 
-Source is 43,623 lines over 59 files as of 2026-12-30. The largest are `axiom-ast/src/lib.rs` (3,852),
-`axiom-core/src/mcp.rs` (2,564), `axiom-ast/src/rust.rs` (2,283), `axiom-vmm/src/native.rs` (2,073) and
+Source is 43,639 lines over 59 files as of 2026-12-30. The largest are `axiom-ast/src/lib.rs` (3,860),
+`axiom-core/src/mcp.rs` (2,565), `axiom-ast/src/rust.rs` (2,283), `axiom-vmm/src/native.rs` (2,073) and
 `axiom-cli/src/main.rs` (1,914). Every other file has one subject. In axiom-ast there is one for each family of
 languages (`rust.rs`, `go.rs`, `script.rs`, `python.rs`, `jvm.rs`, `c_family.rs`), `affected.rs` and `change.rs` for
 what a diff reaches, `loads.rs` for what runs without a call, `loads/modules.rs` for which tests of JavaScript and TypeScript can load a

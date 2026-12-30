@@ -320,7 +320,8 @@ not support it. Four rules came out of them:
   started is enough, and for a symbol with no file the record says nothing was compared. The record
   holds the resolved key, never the caller's short name. What the symbol calls was tested as well, and another agent
   may have changed that since. It is no refusal, or nobody could issue a record while others work, but
-  `verification_detail` names it (`changed_below`): by symbol where the run named one, else by file.
+  `verification_detail` names it (`changed_below`): by symbol where the run named one, else by file, and what is gone
+  by its key. A file is named by its path from the root, never by one of this machine.
 - **What a caller sends is one line in a record.** `required_line` refuses control characters in names
   and ids; `on_one_line` escapes them in a command, since a command of several lines is valid.
 

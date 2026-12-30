@@ -185,6 +185,13 @@ impl AxiomMcpServer {
             .extend(gone.map(|symbol| (symbol, now)));
     }
 
+    /// The symbols that were found to be gone after `moment`, and can be back.
+    pub(crate) fn all_gone_since(&self, moment: SystemTime) -> Vec<String> {
+        let gone = self.gone.read().unwrap();
+        let since = gone.iter().filter(|(_, when)| **when >= moment);
+        since.map(|(key, _)| key.clone()).collect()
+    }
+
     /// Whether `symbol`, which is in no file, was in one after `moment`.
     pub(crate) fn gone_since(&self, symbol: &str, moment: SystemTime) -> bool {
         self.gone.read().unwrap().iter().any(|(key, when)| {

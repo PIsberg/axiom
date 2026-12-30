@@ -152,9 +152,17 @@ impl IndexLock {
     /// time looks again and removes it, for which the system has a lock that does not outlive
     /// a process. It is on a file of its own: on Windows nobody can write to one that is
     /// locked, and by now the other can be the lock of somebody alive.
+    ///
+    /// The repository can have something in the place of that file, which may lead to another
+    /// one. A link is taken away, and nothing is ever written to what is there.
     fn remove_dead(path: &Path) {
         let turn = path.with_extension("lock-dead");
-        let held = std::fs::File::create(&turn).and_then(|file| file.lock().map(|()| file));
+        if std::fs::symlink_metadata(&turn).is_ok_and(|there| there.is_symlink()) {
+            let _ = std::fs::remove_file(&turn);
+        }
+        let mut open = std::fs::OpenOptions::new();
+        let file = open.write(true).create(true).truncate(false).open(&turn);
+        let held = file.and_then(|file| file.lock().map(|()| file));
         if Self::is_dead(path) {
             let _ = std::fs::remove_file(path);
         }

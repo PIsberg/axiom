@@ -1,3 +1,4 @@
+use crate::clashes::last_name;
 use crate::resolve::Unresolved;
 use crate::source_write::SourceEdit;
 use anyhow::Result;
@@ -826,16 +827,26 @@ impl AxiomMcpServer {
                 changed.cloned().collect()
             }
             None => {
-                let own = self.ast_index.file_of_symbol(symbol);
-                let files = now
-                    .keys()
-                    .filter_map(|key| self.ast_index.file_of_symbol(key));
-                let files: BTreeSet<String> =
-                    files.filter(|file| Some(file) != own.as_ref()).collect();
-                let changed = files
-                    .into_iter()
-                    .filter(|file| changed_after(file, started));
-                changed.map(|file| self.in_the_workspace(&file)).collect()
+                // As the index has them, by their path from the root: a record is read on other
+                // machines.
+                let own = self.ast_index.file_of_key(symbol);
+                let changed = now.keys().filter_map(|key| {
+                    let changed = changed_after(&self.ast_index.file_of_symbol(key)?, started);
+                    let file = self.ast_index.file_of_key(key)?;
+                    (changed && Some(&file) != own.as_ref()).then_some(file)
+                });
+                // What is gone is reached no more, and is still called by its name.
+                let nodes = now.keys().map(String::as_str).chain([symbol]);
+                let nodes = nodes.filter_map(|key| self.ast_index.get_symbol(key));
+                let calls: BTreeSet<String> = nodes
+                    .flat_map(|node| node.dependencies)
+                    .map(|name| last_name(&name).to_string())
+                    .collect();
+                let gone = self.all_gone_since(started).into_iter();
+                let gone = gone.filter(|key| {
+                    calls.contains(last_name(key)) && self.ast_index.get_symbol(key).is_none()
+                });
+                changed.chain(gone).collect()
             }
         };
         if changed.is_empty() {
@@ -848,16 +859,6 @@ impl AxiomMcpServer {
         };
         let named = on_one_line(&named.join(", "));
         format!("; what the symbol uses has changed since: {named}{more}")
-    }
-
-    /// A file by its path from the workspace, or as it is when it is not in there.
-    fn in_the_workspace(&self, file: &str) -> String {
-        let path = std::path::Path::new(file);
-        let inside = self
-            .axiom_dir
-            .parent()
-            .and_then(|root| path.strip_prefix(root).ok());
-        inside.unwrap_or(path).to_string_lossy().replace('\\', "/")
     }
 
     /// Catch up with what other agents recorded, so the next operation's Lamport
