@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+# The code of a pull request runs here. It gets a token that can read and nothing more,
+# whatever the settings of the repository give by default.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   # A cold JVM toolchain fetches its compiler on first use. Measured on a fresh
