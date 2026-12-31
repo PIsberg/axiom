@@ -63,7 +63,7 @@ impl AstIndex {
             let trees = || sources.iter().flat_map(|trees| trees.values());
             // The index can have an old text of one that could not be read again.
             let left_out = trees()
-                .flat_map(|tree| tree.rest.not_searched.iter().chain(tree.unread()))
+                .flat_map(|tree| tree.rest.not_searched.iter().chain(&tree.rest.unread))
                 .cloned()
                 .collect();
             let is_listed = sources.is_some() && trees().all(|tree| !tree.outside);
@@ -182,7 +182,7 @@ impl AstIndex {
             // It can have read one that there is no parser for here.
             let others = rest.others.iter().chain(source);
             let others = others.filter(|key| !tree.scip || indexed.text_of(key).is_none());
-            let others = others.chain(tree.unread());
+            let others = others.chain(&rest.unread);
             (found.files).extend(others.map(|key| (key.clone(), root.join(key))));
             found.secrets.extend_from_slice(&rest.secrets);
             for (name, times) in &rest.passed_over {

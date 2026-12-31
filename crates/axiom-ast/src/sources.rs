@@ -37,6 +37,8 @@ pub struct Rest {
     pub others: Vec<String>,
     /// The source files that a search passes over: a link leads to them, and they are no code.
     pub not_searched: BTreeSet<String>,
+    /// The keys of the source files that no parser could read, since their text is not UTF-8.
+    pub unread: Vec<String>,
     /// The directories that the walk passes over for what they are called, by name and with how
     /// many there are. What `.gitignore` names is no part of the tree, and not in here.
     pub passed_over: BTreeMap<String, usize>,
@@ -650,6 +652,8 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
         rest: Rest {
             others,
             not_searched,
+            // It takes an index to know which.
+            unread: Vec::new(),
             passed_over,
             secrets,
         },
