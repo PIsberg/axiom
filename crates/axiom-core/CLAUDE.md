@@ -1,6 +1,6 @@
 # axiom-core
 
-The MCP server. `src/mcp.rs` (2,476 lines) declares and dispatches every surface the agent sees:
+The MCP server. `src/mcp.rs` (2,615 lines) declares and dispatches every surface the agent sees:
 9 tools, 3 prompts, 3 resources. The CLI is not a separate code path; every subcommand constructs
 an `AxiomMcpServer` and calls these same functions, so a bug reproduced through
 `axiom blast-radius` is the bug an agent sees through `axiom_get_blast_radius`.
@@ -42,6 +42,28 @@ above it, which is why `new` goes by the git repository around that directory wh
 An index above is not used either when the directory is in a repository of its own that a scan from there does not go
 into: `workspace_around`. An agent in `.claude/worktrees/w1` found that of the main checkout, was answered from it, and
 its writes went into the files of the main checkout (#181). `axiom-cli/tests/a_worktree_is_its_own_tree.rs` pins it.
+
+**A server can be asked from another checkout than its own** (`src/checkouts.rs`, #193). A client that gives its server
+to a subagent in a worktree says nothing about it, and the write of that agent went into the main checkout. How each
+client starts its servers was not tried. So a call names its directory in `workspace`, and `execute_tool` hands it to a
+server for that checkout, which `others` keeps.
+
+- **`with_workspace` puts the argument into every schema**, with the directory of the server in it, since a subagent may
+  see the tools and not the `instructions`. A new tool gets it without being listed.
+- **What would do harm in the wrong checkout asks** (`is_sensitive`), and only when there are several and the server is in
+  the main one. A server that was started in a worktree was started for it. A new tool that writes source or gives a
+  verdict on a tree goes in there.
+- **Only a checkout of the same repository is read**, by the links that git keeps in both directions. A path in a call is
+  no reason to read any directory of the machine.
+- **What the `.git` of a directory says about itself proves nothing.** It can have come with an archive. A `.git` file
+  that named another repository of the machine, a `commondir` in it, or a link in place of `worktrees` made the checkouts
+  of that one ours: they were listed, and read when a call named them. `shared_by` takes only what git's own directory
+  confirms: the `gitdir` that it keeps for a worktree, or `core.worktree` of a submodule. Where nothing does, as after
+  `git init --separate-git-dir`, the directory is the only checkout.
+- **A path on another machine is refused before the disk is asked** (`may_be_looked_at`). Windows logs the user in to
+  `\\host\share` as soon as somebody looks whether it is there, and both a call and a `.git` file can name one.
+- **The commands of the CLI go by where they are started.** Those that go through `tools/call` are none of the three.
+
 `read_unscanned` in `src/fresh.rs` reads it when the first request comes, and not at the start: a client waits
 for `initialize`, and most sessions ask nothing. On 2026-12-29 two of 34 repositories on one machine had an index,
 and 1,173 transcripts had no call of an axiom tool outside of this repository.
@@ -52,7 +74,8 @@ and 1,173 transcripts had no call of an axiom tool outside of this repository.
   scans for it again: with its one symbol alone the next server took that for the whole repository, and what is in
   memory can have changes that are only staged.
 - **An index of nothing is not answered from.** `nothing_to_go_by` has the reason, for a search, for a name that is not
-  found and in `index_stale`. `matches_count: 0` is an answer about code that was read.
+  found and in `index_stale`. `matches_count: 0` is an answer about text that was read. A tree without a parser for any
+  of it still has text, so a search refuses only when it read no file at all.
 
 `axiom-cli/tests/a_repository_nobody_scanned.rs` pins these on the real process.
 
@@ -98,7 +121,12 @@ server went on answering with a function that had been deleted, with nothing to 
   a reason to change it. Mutations and `axiom scan` write it.
 - **An answer it could not bring up to date says so**, in `index_stale` with a reason and the changed
   files: a tree a SCIP indexer read (a scan would replace what the compiler resolved), one that cannot
-  be read, `AXIOM_AUTO_REFRESH=off`, or an index from before the files it was made from were recorded.
+  be read, `AXIOM_AUTO_REFRESH=off`, or an index from before the files it was made from were recorded
+  that is in no repository.
+- **An index that does not say what it was made from is made again**, in memory (`read_in_place_of_an_old_index`). It
+  was answered from with `index_stale` and the advice to run `axiom scan`, which no tool does. The index of
+  async-test-lib was of August until 2026-12-30, and so was each answer about it. `persist_symbol` replaces such a file
+  as a whole: with one symbol added to it, it would go on not saying it.
 - **A symbol that is gone is not one nobody had heard of.** `gone` remembers when each symbol left the
   index, so a test run from before that does not attest it.
 - **Staged changes come off before a scan and go back on after**, or a rollback would restore the text

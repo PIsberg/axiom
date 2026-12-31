@@ -86,17 +86,43 @@ from before the change, and carries a field that says so:
 Treat anything such an answer says about a file it names as unknown. The other
 reasons are that nothing is indexed, `AXIOM_AUTO_REFRESH=off`, a tree that cannot be read, an index that
 was scanned from a directory outside its workspace, which is not read again, and
-an index written by an axiom from before this was recorded, which one
-`axiom scan` settles.
+an index written by an axiom from before this was recorded, where the repository could
+not be read in its place. That one is in no git repository, or came from a SCIP file, and
+one `axiom scan` settles it. In a git repository such an old index is not answered from:
+the repository is read again, in memory, and the first change you record replaces the file.
 
 **You need not scan first.** Started in a git repository that has no index, the
 server reads the repository when the first question comes and keeps the result in
 memory. The first change that you record writes `.axiom/index.json` at the top of
 the repository, with all of it in there. Some servers have nothing to read: one that was
-started outside of a repository, or in one that has the home directory in it, or in a tree with no
-language that axiom parses, or with `AXIOM_AUTO_REFRESH=off`. Their `axiom_search_regex`
+started outside of a repository, or in one that has the home directory in it, or with
+`AXIOM_AUTO_REFRESH=off`. Their `axiom_search_regex`
 returns an `error` that says so, and never `matches_count: 0`, and a symbol that is not
-found comes with the same reason.
+found comes with the same reason. In a tree with no language that axiom parses the text is
+searched, and a symbol that is not found comes with that reason.
+
+**In a git worktree, say so.** A server goes by the directory it was started in. A client can
+give a subagent the server that it has already, or move on to a worktree itself, and the server
+does not see that. So every tool takes `workspace`: the directory you work in, as an absolute
+path. The call is then about the checkout around that directory, with an index, a ledger and a
+command run of its own.
+
+```json
+{"symbol_path": "gate", "workspace": "C:/work/shop/.claude/worktrees/w1"}
+```
+
+While the repository has more than one checkout, each answer has a `workspace` with the one that
+it is about. Look at it before you act on the answer. In a server that was started in the main
+checkout, a call without `workspace` is then refused where the wrong checkout would do harm:
+`axiom_apply_mutation` with `write_source`, `axiom_run_tests` and `axiom_affected_tests`. The
+refusal has the checkouts in `workspaces`, and nothing was done. To work in the main checkout,
+name that one. A directory that is in no checkout of the repository is refused as well, and
+nothing is read there. What counts is what git keeps of the checkouts, and not what the `.git`
+of a directory says about itself. So one that was made with `git init --separate-git-dir` is
+taken to be the only checkout. On Windows a path that is not on a drive, such as
+`\\host\share\shop`, is refused before anything looks at it, because that would log you in
+there. The share that the server was started on is allowed. Resources and prompts take no `workspace` and are about the checkout that
+the server was started in.
 
 ---
 
@@ -246,10 +272,10 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 test, its class.
 
 Measured on this repository on 2026-12-30 with
-`.github/scripts/blast_radius_stats.py`, 2359 non-test symbols against 767 tests at
-depth 1: 596 symbols reach at least one test, and those select a mean of 6.2 and
+`.github/scripts/blast_radius_stats.py`, 2439 non-test symbols against 786 tests at
+depth 1: 615 symbols reach at least one test, and those select a mean of 6.2 and
 a median of 3, pruning a mean of 99.2% and a median of 99.6%. Mean pairwise
-Jaccard overlap between two symbols' answers is below 0.01. The 1,763 symbols that reach
+Jaccard overlap between two symbols' answers is below 0.01. The 1,824 symbols that reach
 no test are the honest answer for what nothing exercises directly, not a claim that
 changing one is safe.
 
@@ -655,7 +681,9 @@ first: axiom vouches for what it ran and is repeating what it was told.
 
 ### 3.7 `axiom_search_regex`
 
-Search source text, falling back to symbol names.
+Search the text of every file in the tree, falling back to symbol names. That includes
+files no parser here reads, such as `pom.xml`, a workflow, a `Dockerfile`, Markdown or
+GDScript. Matches in indexed source come first, then the others by path.
 
 * **Request**: `{"query": "new CyclicBarrier", "mode": "literal", "max_results": 20}`
 * **Response**:
@@ -670,9 +698,25 @@ Search source text, falling back to symbol names.
       "file_path": "C:/work/src/test/java/DetectorRegistrationRaceTest.java",
       "line_number": 163,
       "line_content": "CyclicBarrier barrier = new CyclicBarrier(2);"
-    }]
+    }],
+    "more_matches": true
   }
   ```
+
+`more_matches` is there when more lines match than `max_results`. A line of more than
+300 characters is cut around the match, with `…` where something is missing.
+
+An answer with no match says how much was looked at: `searched_files` is the number of
+files, and `not_searched` names what is left out. That is what `.gitignore` names,
+hidden directories except `.github`, `.gitlab`, `.circleci`, `.cargo` and `.mvn`,
+directories of dependencies and build output, binary files, links to files that are no
+source code, and files that are there to hold a secret (such as `.env`, `.npmrc`,
+`credentials.json`, `.tfstate` and `.pem`) or have a private key in them. What a link leads
+to is searched under its own name, if it is searched at all. Source code is searched under the
+name of the link as well, and a link that gives a file with a secret the name of source code
+is not read. With an index that does not say which other files there are,
+`not_searched` names those too. `too_large` names each text file of more than 8 MB that was
+not read. Use another tool for those before you conclude that a text is nowhere.
 
 `mode` is `literal` by default, so `.` and `(` match themselves. `regex` compiles
 the query as a pattern; `auto` uses regex only for a query containing something
@@ -921,7 +965,7 @@ only one of them (2026-12-27).
 | `axiom mcp-config` | Outputs ready-to-copy JSON configuration for AI IDEs |
 | `axiom scan --path <DIR>` | Scans and indexes a real codebase into the Merkle AST store. Follows the tree's `.gitignore` files; a `.ignore` file overrides them. A linked git worktree below the tree is left out |
 | `axiom scan --scip <FILE> --path <DIR>` | Ingests a precise SCIP index instead of the heuristic scan |
-| `axiom search --query <STR> [--mode literal\|regex\|auto]` | Trigram text search across the repository. Literal by default |
+| `axiom search --query <STR> [--mode literal\|regex\|auto]` | Text search across the repository, files without a parser included. Literal by default |
 | `axiom watch --path <DIR> [--interval-ms N] [--once]` | Re-indexes the tree when it changes, polling a cheap fingerprint between scans |
 | `axiom git-export` | Writes .axiom/export.md summarising the index. It does not touch git |
 | `axiom dashboard [--symbol <SYM>] [--depth N] [--once] [--color auto\|always\|never]` | Agents' source writes and where they collided, the provenance ledger's chain, and with `--symbol` the paths from that symbol to each test it reaches. Live in a terminal, one frame in a pipe; see [the dashboard](#the-dashboard) |

@@ -1156,6 +1156,19 @@ async fn main() -> Result<()> {
                     summary.unread.join(", ")
                 );
             }
+            if !summary.without_parser.is_empty() {
+                let kinds = summary.without_parser.iter();
+                let named: Vec<String> = kinds
+                    .take(5)
+                    .map(|(kind, files)| format!("{files} {kind}"))
+                    .collect();
+                let more = summary.without_parser.len().saturating_sub(named.len());
+                let more = match more {
+                    0 => String::new(),
+                    more => format!(" and {more} more kinds"),
+                };
+                println!(" Searched, With No Symbols:  {}{more}", named.join(", "));
+            }
             println!(" AST Nodes Extracted:        {}", summary.nodes_indexed);
             println!(" Total Symbols in Merkle CAS:{}", summary.total_symbols);
             println!(
@@ -1380,7 +1393,7 @@ async fn main() -> Result<()> {
                     std::process::exit(2);
                 }
             };
-            let (applied, matches) = match index_now(&server).search(&query, parsed, max) {
+            let found = match index_now(&server).search_tree(&query, parsed, max) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -1388,12 +1401,24 @@ async fn main() -> Result<()> {
                 }
             };
             println!(
-                "🔍 Search for '{}' [{}] (Found {} matches):",
+                "🔍 Search for '{}' [{}] (Found {} matches{}):",
                 query,
-                applied.as_str(),
-                matches.len()
+                found.mode.as_str(),
+                found.matches.len(),
+                if found.more {
+                    ", and there are more: --max shows them"
+                } else {
+                    ""
+                }
             );
-            for m in matches {
+            if found.matches.is_empty() {
+                println!("  {} files were searched.", found.files);
+                println!("  Not searched: {}.", found.not_searched);
+            }
+            if !found.too_large.is_empty() {
+                println!("  Too large to be read: {}", found.too_large.join(", "));
+            }
+            for m in found.matches {
                 match m.line_number {
                     Some(line) => println!("  {}:{} | {}", m.file_path, line, m.line_content),
                     // A symbol-name hit has no line; printing one would invite a

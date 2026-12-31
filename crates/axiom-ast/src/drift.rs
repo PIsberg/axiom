@@ -4,10 +4,10 @@
 //! hash of every file it read, so that it can say which have changed since, and
 //! a scan of those trees is what brings it up to date.
 
-use crate::sources::{SourceFile, files_named, source_files, source_in};
+use crate::sources::{Listing, SourceFile, files_named, goes_into, source_files, source_in};
 use crate::{AstIndex, write_in_key_order};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -30,6 +30,13 @@ pub(crate) struct Source {
     /// compared, which is what makes asking again cheap.
     #[serde(skip)]
     pub seen: Vec<SourceFile>,
+    /// The keys of what else there was in the tree at the last look, which is searched and
+    /// not indexed.
+    #[serde(skip)]
+    pub others: Vec<String>,
+    /// The keys of those files that a search passes over, at the last look.
+    #[serde(skip)]
+    pub not_searched: BTreeSet<String>,
     /// Whether a saved index named a tree outside the workspace it is in.
     #[serde(skip)]
     pub outside: bool,
@@ -92,16 +99,20 @@ pub(crate) fn portable_root(root: &Path, workspace: &Path) -> String {
 
 /// The path a stored root stands for, if that is in the workspace. An index can
 /// come with a clone, and one that names another directory is not a reason to
-/// read what is there.
+/// read what is there. Nor is one that names a directory which a scan of the workspace
+/// leaves out: below `.secrets` every file would look like one of its own.
 pub(crate) fn root_in(workspace: &Path, stored: &str) -> Option<PathBuf> {
     let root = stays_below_root(stored).then(|| real_path(&workspace.join(stored)))?;
-    root.starts_with(workspace).then_some(root)
+    // One that is not there is none. Somebody could make it, or a link in its place, while a
+    // server runs.
+    let is_a_part = || root.starts_with(workspace) && goes_into(workspace, &root);
+    (root == workspace || is_a_part()).then_some(root)
 }
 
 /// The one spelling of a directory that roots are compared and joined in. On
 /// Windows that is without the `\\?\` that resolving it adds, since agents are
 /// given these paths to open.
-pub(crate) fn real_path(path: &Path) -> PathBuf {
+pub fn real_path(path: &Path) -> PathBuf {
     path.canonicalize()
         .map_or_else(|_| path.to_path_buf(), without_prefix)
 }
@@ -205,6 +216,16 @@ impl AstIndex {
         Ok(())
     }
 
+    /// Become the index of the tree at `root`, with nothing left of what this one held.
+    pub fn read_anew(&self, root: &Path) -> std::io::Result<()> {
+        let fresh = Self::new();
+        fresh.scan_directory(root)?;
+        // The file is the one that was read, and no news.
+        *fresh.saved_as.write().unwrap() = *self.saved_as.read().unwrap();
+        self.replace_with(fresh);
+        Ok(())
+    }
+
     /// Take the index at `path` as known without reading it, so that only what
     /// is written there from now on is news.
     pub fn disregard(&self, path: &Path) {
@@ -276,25 +297,36 @@ impl AstIndex {
 
 impl Source {
     /// The files of this tree as they are now.
-    pub fn list(&self, root: &Path) -> std::io::Result<Vec<SourceFile>> {
+    pub fn list(&self, root: &Path) -> std::io::Result<Listing> {
         if self.scip {
             // What else is in the tree is not something the indexer had read,
             // and what it had read need not be in a language there is a parser
             // for here.
             std::fs::metadata(root)?;
-            return Ok(files_named(root, self.files.par_iter().map(|(key, _)| key)));
+            let files = files_named(root, self.files.par_iter().map(|(key, _)| key));
+            return Ok(Listing {
+                files,
+                ..Default::default()
+            });
         }
-        Ok(source_files(root)?.files)
+        source_files(root)
     }
 
     /// The keys of the files whose text is not what it was, sorted.
     fn compare(&mut self, root: &Path) -> std::io::Result<Vec<String>> {
         if self.outside {
             return Err(std::io::Error::other(
-                "it is outside the workspace, and a saved index is not a reason to read there. Run 'axiom scan' in that directory and ask from there",
+                "it is not there, outside the workspace or left out of it, and a saved index is not a reason to read there. Run 'axiom scan' in that directory and ask from there",
             ));
         }
-        let now = self.list(root)?;
+        let Listing {
+            files: now,
+            others,
+            not_searched,
+            ..
+        } = self.list(root)?;
+        self.others = others;
+        self.not_searched = not_searched;
         // All of them, since one that was gone before the index was loaded has
         // not been seen and is not there now either.
         if now == self.seen && now.len() == self.files.len() {

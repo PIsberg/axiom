@@ -1,7 +1,7 @@
 # axiom-ast
 
 The indexer: parsers, the symbol graph, blast radius, Zoekt search, disk I/O, SCIP ingestion.
-`src/lib.rs` is 3,830 lines as of 2026-12-29 and holds several indexes that must stay in
+`src/lib.rs` is 3,858 lines as of 2026-12-30 and holds several indexes that must stay in
 agreement: `nodes` (symbol to `AstNode`), `reverse_deps` (symbol to dependents), and the
 type hierarchy and injection tables. Anything that inserts into one usually has to update the others.
 What only serves to work out edges at the end of a scan (`extents`, `jvm_files`, `pending_refs`) is not saved.
@@ -43,7 +43,10 @@ all 2,108 tests of a project after every change. `build`, `dist`, `target` and `
 and that hid `src/build/elf.rs` of the `object` crate and would hide a Java package `com.dist`. In `src` or
 `tests` one is source unless a manifest is beside it. A linked worktree is the same repository again, and with a
 few of them below the main one no name was unambiguous (#181); its `.git` is a file that leads to `worktrees`, and
-that of a submodule, which is source, to `modules`. `tests/scan_skips_vendor_dirs.rs` pins all of it.
+that of a submodule, which is source, to `modules`. The walk asks no directory whether it is one: that was 140 of the
+400 ms of each request in a tree of 5,500 directories (2026-12-30). `said_worktrees` reads what the repository keeps, and
+the `.git` file of any other shows after the walk, unless the tree ignores such names. `tests/scan_skips_vendor_dirs.rs`
+pins all of it.
 `goes_into` asks the same walk whether it gets to one directory, for the discovery of an index in axiom-core.
 
 ### A lock is taken over by one, and given back at once
@@ -752,6 +755,40 @@ installs) and ingests its output, gated on `AXIOM_REQUIRE_TOOLCHAINS` so a missi
 rather than a silent skip; scip-java emits the same format and would slot in the same way.
 
 ## Text search
+
+`search_tree` in `src/search.rs` is what an agent asks, and it reads all the text of the tree. The trigram index has what
+a scan reads, and that is not `pom.xml`, `ci.yml`, a `Dockerfile` or a language without a parser: a search for
+`maven-surefire-plugin` in a Maven project answered `matches_count: 0` (#148). Those are `Listing::others`, found by
+the same walk and read from the disk by the search, so they cost a start nothing. What is still left out is
+`NOT_SEARCHED`, and an answer without a match has it. Change the two together. An index that does not say what it was
+made from has no such list, and then `Found::not_searched` says that as well.
+
+**A file with a secret is not searched, by any name.** An agent that may not open `.env` may still search. What was left
+open on the way there (2026-12-30), each with a case in `axiom-core/tests/search_reads_every_text_file.rs`:
+
+- **The name of a link says nothing about the file.** `settings.json` that leads to `.env` was searched, and the lines of
+  `settings.py` that does were symbols. A link that makes code of such a file is not listed at all (`is_a_secret`).
+  What has no parser is `Listing::not_searched` behind a link: it is in the graph's file list, where a `tsconfig.json`
+  counts, and a search passes it over.
+- **A name for what nobody reads is such a link as well.** `token.py` to `.secrets/token`, or to a file that
+  `.gitignore` names, shows no secret in the name or the text. A link that makes code of a file without a parser is read
+  only when the walk comes by that file itself.
+- **An index and a SCIP file name files too**, with no link at all, and no walk was there. `may_be_read` asks what the
+  path really is, since `.env.` and `LOCAL.TXT` are other names on Windows, and whether the walk comes by that. One
+  exception: code below `build`, `dist`, `target` or `vendor`, because an indexer reads what a tool wrote. It is asked
+  when an index is loaded, when a SCIP file is read, and by `file_of_symbol` and `text_of`, which a query gets its text
+  from. What SCIP says of a file that is not read stays in the graph, or an edge through it would be lost, and the text
+  that it has of it does not. `tests/scip_ingest.rs` has the names. A new way from a name in an index to a file has to
+  ask it as well.
+- **The root of a tree is such a name.** An index that calls `.secrets` a tree of its own would have every file in it look
+  like source, so `root_in` takes only a directory that a scan of the workspace
+  goes into. One that is missing at the load is none either, since somebody can make it while the server runs.
+- **While somebody replaces a file, Windows gives a path outside the tree for it.** `as_it_is` goes by its directory
+  then, as `resolves_inside` does. The first version did not, and a symbol had no file for a moment.
+- **A key does not always start its line.** YAML, TOML and a patch have something in front of the mark and the key on the
+  next line, and a locked key has headers before it. `has_a_key_in_it` looks for a line of a key up to the next mark: 40
+  characters with capitals, small letters and a digit. A SHA-256 has no capitals and a path hardly ever a digit.
+- **Code with a key in it is searched**, on purpose. "No match" for a function in it would be wrong.
 
 `src/trigram.rs` is rebuilt from the source on every server start, and brought up to date by every scan, so
 its cost per file is time somebody waits. A file whose text did not change is left as it is: on 3,314

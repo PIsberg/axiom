@@ -17,12 +17,13 @@
 //! over them, rest on resolved edges rather than string matches a comment or a
 //! same-named local could forge.
 
-use crate::sources::{inside, source_in};
+use crate::sources::{inside, may_be_read, source_in, walked};
 use crate::{AstIndex, ScanSummary, Source, digest};
 use protobuf::Message;
 use scip::types::Index;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::LazyLock;
 
 /// SCIP `SymbolRole` bit flags, from the protocol.
 const ROLE_DEFINITION: i32 = 1;
@@ -199,6 +200,8 @@ impl AstIndex {
         let mut nodes_indexed = 0usize;
         let mut read = HashMap::new();
         let mut unread = Vec::new();
+        let root = abs_root.clone();
+        let walked = LazyLock::new(move || walked(&root));
 
         for doc in &index.documents {
             let rel = doc.relative_path.replace('\\', "/");
@@ -212,11 +215,16 @@ impl AstIndex {
             files_scanned += 1;
             self.drop_file(&rel);
 
-            let on_disk = source_in(&path);
+            // What the indexer says of such a file is kept, or an edge through it would be lost.
+            let may = may_be_read(&abs_root, &rel, &path, |key| walked.contains(key));
+            if !may {
+                unread.push(rel.clone());
+            }
+            let on_disk = may.then(|| source_in(&path)).flatten();
             if let Some(text) = &on_disk {
                 read.insert(rel.clone(), digest(Some(text)));
             }
-            let content = if !doc.text.is_empty() {
+            let content = if may && !doc.text.is_empty() {
                 doc.text.clone()
             } else {
                 on_disk.unwrap_or_default()
@@ -258,6 +266,8 @@ impl AstIndex {
                     parsers: String::new(),
                     files: read,
                     seen: Vec::new(),
+                    others: Vec::new(),
+                    not_searched: Default::default(),
                     outside: false,
                 },
             );
@@ -267,6 +277,7 @@ impl AstIndex {
             nodes_indexed,
             total_symbols: self.nodes.read().unwrap().len(),
             unread,
+            without_parser: Vec::new(),
         })
     }
 }

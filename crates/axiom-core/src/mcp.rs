@@ -137,7 +137,7 @@ pub fn find_axiom_dir() -> PathBuf {
 /// repository, or in a clone that the repository ignores. Everything known up there is about
 /// other files, and a server in an agent's worktree that went by it wrote what the agent
 /// changed into the main checkout.
-fn workspace_around(
+pub(crate) fn workspace_around(
     here: &std::path::Path,
     is_workspace: impl Fn(&std::path::Path) -> bool,
 ) -> Option<PathBuf> {
@@ -623,6 +623,9 @@ pub struct AxiomMcpServer {
     /// The repository this was started in, when nobody has scanned it. It is read
     /// when the first question comes. See `fresh.rs`.
     pub(crate) unscanned: Option<PathBuf>,
+    /// The servers for other checkouts of the repository, by the top of each. See
+    /// `checkouts.rs`.
+    pub(crate) others: std::sync::Mutex<HashMap<PathBuf, Arc<AxiomMcpServer>>>,
 }
 
 impl AxiomMcpServer {
@@ -972,10 +975,9 @@ impl AxiomMcpServer {
     }
 }
 
-fn find_index_file() -> Option<std::path::PathBuf> {
+fn find_index_file(here: &std::path::Path) -> Option<std::path::PathBuf> {
     let index = |dir: &std::path::Path| dir.join(".axiom").join("index.json");
-    let here = std::env::current_dir().ok()?;
-    let workspace = workspace_around(&here, |dir| index(dir).exists())?;
+    let workspace = workspace_around(here, |dir| index(dir).exists())?;
     Some(index(&workspace))
 }
 
@@ -986,7 +988,7 @@ fn find_index_file() -> Option<std::path::PathBuf> {
 /// directory or at the root of a disk, and there is no telling how much is below that. The
 /// same goes for a repository with the home directory in it, or that is one, for the settings
 /// there. Where that is not known nothing is read.
-fn repository_around(dir: &std::path::Path) -> Option<PathBuf> {
+pub(crate) fn repository_around(dir: &std::path::Path) -> Option<PathBuf> {
     let top = dir.ancestors().find(|dir| dir.join(".git").exists())?;
     // Either can be named through a link, or in capitals on Windows.
     let home = std::env::home_dir()?.canonicalize().ok()?;
@@ -998,17 +1000,25 @@ impl AxiomMcpServer {
     /// Build a server over whichever index is above the working directory, or over the
     /// repository around it when there is none.
     pub fn new() -> Result<Self> {
-        if let Some(index) = find_index_file() {
-            return Self::with_index(Some(&index));
-        }
         let here = std::env::current_dir().unwrap_or_default();
-        let Some(repository) = repository_around(&here) else {
-            return Self::with_index(None);
+        match Self::around(&here)? {
+            Some(server) => Ok(server),
+            None => Self::with_index(None),
+        }
+    }
+
+    /// The same for the index or the repository around `here`, or nothing without either.
+    pub(crate) fn around(here: &std::path::Path) -> Result<Option<Self>> {
+        if let Some(index) = find_index_file(here) {
+            return Self::with_index(Some(&index)).map(Some);
+        }
+        let Some(repository) = repository_around(here) else {
+            return Ok(None);
         };
         // At its top, so that what is written is found from every directory in it.
         let mut server = Self::with_index(Some(&repository.join(".axiom/index.json")))?;
         server.unscanned = Some(repository);
-        Ok(server)
+        Ok(Some(server))
     }
 
     /// Build a server over an explicit index, or over an empty one when given
@@ -1053,6 +1063,7 @@ impl AxiomMcpServer {
             gone: Default::default(),
             clashes: Default::default(),
             unscanned: None,
+            others: Default::default(),
         };
         if index_path.is_none() {
             // One that is there was not asked for. One written later is.
@@ -1152,7 +1163,10 @@ impl AxiomMcpServer {
                     // The loop these tools are for, in the field MCP provides so
                     // a client can put it in front of the model without the
                     // agent having to discover the order by trial.
-                    "instructions": INSTRUCTIONS
+                    "instructions": format!(
+                        "{INSTRUCTIONS}\n\nThis server was started in {}. When you work in another git worktree of that repository, send your directory as workspace with each call.",
+                        self.workspace().to_string_lossy().replace('\\', "/")
+                    )
                 })),
                 error: None,
             },
@@ -1261,7 +1275,7 @@ impl AxiomMcpServer {
             "tools/list" => JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
                 id,
-                result: Some(json!({
+                result: Some(self.with_workspace(json!({
                     "tools": [
                         {
                             "name": "axiom_query_symbol",
@@ -1362,7 +1376,7 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_search_regex",
-                            "description": "Search repository source text, falling back to symbol names. Literal by default; set mode=regex for a pattern.",
+                            "description": "Search the text of every file in the repository, whatever language or format it is in, falling back to symbol names. Literal by default; set mode=regex for a pattern. more_matches says that there are more than max_results. An answer without a match says in not_searched which files were left out, such as those that .gitignore names. too_large names files of more than 8 MB that were not read. line_content is cut around the match when a line is long.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -1392,7 +1406,7 @@ impl AxiomMcpServer {
                             }
                         }
                     ]
-                })),
+                }))),
                 error: None,
             },
 
@@ -1786,9 +1800,30 @@ impl AxiomMcpServer {
         }
     }
 
+    /// Run a tool in the checkout that the call is about.
+    async fn execute_tool(&self, tool_name: &str, args: Value) -> Result<Value> {
+        let workspace = match args.get("workspace") {
+            None | Some(Value::Null) => None,
+            Some(_) => match required_str(&args, "workspace") {
+                Ok(workspace) => Some(workspace),
+                Err(e) => return Ok(json!({ "error": e })),
+            },
+        };
+        let place = match self.place_of(tool_name, &args, workspace) {
+            Ok(place) => place,
+            Err(refused) => return Ok(refused),
+        };
+        let server = place.server.as_deref().unwrap_or(self);
+        let mut answer = server.execute_here(tool_name, args).await?;
+        if let (Some(named), Some(answer)) = (place.named, answer.as_object_mut()) {
+            answer.insert("workspace".to_string(), json!(named));
+        }
+        Ok(answer)
+    }
+
     /// Run a tool on an index that is up to date, or with an answer that says how
     /// it is not.
-    async fn execute_tool(&self, tool_name: &str, args: Value) -> Result<Value> {
+    async fn execute_here(&self, tool_name: &str, args: Value) -> Result<Value> {
         let stale = match self.catch_up() {
             Ok(stale) => stale,
             Err(damaged) => return Ok(json!({ "error": damaged })),
@@ -2356,25 +2391,40 @@ impl AxiomMcpServer {
                     Err(e) => return Ok(json!({ "error": e, "query": query })),
                 };
 
-                // Nothing was found where nothing was read reads as "there is no such text".
-                if let Some(why) = self.nothing_to_go_by() {
-                    return Ok(json!({ "error": why, "query": query }));
-                }
-
                 // A pattern that does not compile is reported as such. Retrying it
                 // as a literal would answer a question the caller did not ask.
-                match self.ast_index.search(query, mode, max) {
-                    Ok((applied, matches)) => Ok(json!({
-                        "query": query,
-                        "mode_requested": requested,
-                        "mode_applied": applied.as_str(),
-                        "matches_count": matches.len(),
-                        "matches": matches
-                    })),
+                let found = match self.ast_index.search_tree(query, mode, max) {
+                    Ok(found) => found,
                     Err(e) => {
-                        Ok(json!({ "error": e, "query": query, "mode_requested": requested }))
+                        return Ok(
+                            json!({ "error": e, "query": query, "mode_requested": requested }),
+                        );
                     }
+                };
+                // Nothing was found where nothing was read reads as "there is no such text".
+                if found.files == 0
+                    && let Some(why) = self.nothing_to_go_by()
+                {
+                    return Ok(json!({ "error": why, "query": query }));
                 }
+                let mut answer = json!({
+                    "query": query,
+                    "mode_requested": requested,
+                    "mode_applied": found.mode.as_str(),
+                    "matches_count": found.matches.len(),
+                    "matches": found.matches
+                });
+                if found.more {
+                    answer["more_matches"] = json!(true);
+                }
+                if found.matches.is_empty() {
+                    answer["searched_files"] = json!(found.files);
+                    answer["not_searched"] = json!(found.not_searched);
+                }
+                if !found.too_large.is_empty() {
+                    answer["too_large"] = json!(found.too_large);
+                }
+                Ok(answer)
             }
 
             "axiom_affected_tests" => {

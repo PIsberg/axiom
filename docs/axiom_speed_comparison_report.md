@@ -11,8 +11,9 @@ and from a server that did not look whether its answers still held; they are
 superseded, and the two sets are not comparable.
 
 The blast-radius selection was measured again on 2026-12-28, after the parsers had been
-rewritten, on newer commits of both trees. Its table names their size. The latencies and
-the figure are still those of 2026-12-24. The index of Tree A is smaller since: 42 MB on
+rewritten, on newer commits of both trees. Its table names their size. Text search was measured again
+on 2026-12-30, since it reads every text file now. The other latencies are still those of
+2026-12-24. The index of Tree A is smaller since: 42 MB on
 2026-12-27, where it was 214 MB.
 
 **What was measured against.**
@@ -44,23 +45,23 @@ Tree A unless noted.
 |---|---|---|
 | Index the tree (`axiom scan`) | 3.7 s, 4.9 s, 6.3 s | Produces a 214 MB index. Paid once: a running server follows later edits by itself. Tree B: 77 to 236 ms. |
 | A server's first answer | 2.6 s, 2.8 s, 5.1 s | Loading that index and rebuilding the trigram index. Once per session. Three runs, same machine, same tree; the spread is real. Tree B: 40 ms. |
-| `axiom_search_regex`, warm | 127 to 166 ms median | Per call, in a running server, over MCP. Range of the median across three runs. Tree B: 8 ms. |
+| `axiom_search_regex`, warm | 171 to 192 ms median | Taken 2026-12-30 on a newer commit of Tree A: 5,064 text files, 3,415 of them source. Per call, in a running server, over MCP, the median of two runs. 119 to 127 ms when source alone has enough matches, 192 to 199 ms when all the other files are read as well and nothing is found. Tree B: 9 ms. |
 | `axiom_query_symbol`, warm | 165 to 203 ms median | Per call. It also reads the symbol's file. Tree B: 10 ms. |
 | `axiom_get_blast_radius`, warm | 331 to 452 ms median | Per call. One in ten takes 2.6 to 3.3 s or more. Tree B: 8 ms. |
 | The first call after an edit | 2.9 to 6.5 s | The changed file is read again and the graph worked out anew. On a TypeScript tree of 669 files: 0.2 to 0.5 s. |
-| `git grep --no-index -n` over the same tree | 0.96 s median | For comparison with search. Eight words, three times each, taken in turn with axiom (0.12 s) and `ripgrep` 1.27 s. GNU `grep -rn` from Git for Windows takes 3.0 to 4.7 s, 2.5 s of it in system calls. |
+| `git grep --no-index -n` over the same tree | 1.05 s median | For comparison with search, taken 2026-12-30: eight words, 12 times each, in random order with axiom. Plain `git grep -n`, which reads what git tracks, took 0.36 s in the other run, 8 times each. On 2026-12-24 `ripgrep` took 1.27 s, and GNU `grep -rn` from Git for Windows 3.0 to 4.7 s, 2.5 s of it in system calls. |
 | Evaluate a Rust snippet (`axiom bench`, 20 iterations) | median 220 ms, 125 ms with the artifact cache | Taken 2026-09-01; 1,084 and 159 ms on the busy machine of 2026-12-24. `rustc` dominates. With the cache on, every iteration after the first reuses the compiled binary and still runs it. |
 | `axiom swarm --agents 10 --ops 50` | 9.5 ms for 1,000 operations | Taken 2026-08-25; 24 to 39 ms on the busy machine of 2026-12-24. Zero merge conflicts, replicas converged. |
 
 Blast-radius selection across many symbols, from
 `.github/scripts/blast_radius_stats.py` at depth 1, Tree A on 2026-12-29 and Tree B on 2026-12-30:
 
-| | Tree A (sample of 60) | Tree B (all 2,359) |
+| | Tree A (sample of 60) | Tree B (all 2,439) |
 |---|---|---|
-| Source files | 3,398 | 175 |
-| Suite | 11,427 tests | 767 tests |
-| Reach at least one test | 54 of 60 asked | 596 of 2,359 |
-| Tests selected | mean 69.7, median 7, max 1,037 | mean 6.2, median 3, max 118 |
+| Source files | 3,398 | 178 |
+| Suite | 11,427 tests | 786 tests |
+| Reach at least one test | 54 of 60 asked | 615 of 2,439 |
+| Tests selected | mean 69.7, median 7, max 1,037 | mean 6.2, median 3, max 124 |
 | Pruned | mean 99.4%, median 99.9% | mean 99.2%, median 99.6% |
 | Mean pairwise Jaccard | 0.01 | below 0.01 |
 
@@ -76,17 +77,19 @@ pinned by `crates/axiom-cli/tests/docs_quote_the_real_numbers.rs`.
 
 ## What that means, stage by stage
 
-**A warm call is mostly a look at the file system.** The search itself takes about
-a millisecond. In front of it the server lists the tree and compares sizes and
+**A warm call is mostly a look at the file system.** A search of the source takes about
+a millisecond, and one that has to read the 1,649 other text files 70 ms. In front of it the server lists the tree and compares sizes and
 times with what it last read, so that an answer is never about code that has been
 changed since. The version before that check took a median of 0.7 ms for a search and
 2.7 ms for a query on the same tree. The check was added because an agent acts on
 an answer without verifying it.
 
-**Search is about 8 times faster than `git grep` once it is warm.** A session
-first pays 2.6 to 5.1 s for the first answer, on top of a scan of 3.7 to 6.3 s that
-later sessions reuse. Against `git grep` that is repaid after 3 to 6 searches with
-an index at hand and after 7 to 14 without one. On a tree where `grep` takes a few
+**Search is about twice as fast as `git grep` once it is warm, and about 5 times as fast
+as `git grep --no-index`.** This said 8 times until 2026-12-30, and was a comparison with
+the second. A session first pays 2.6 to 5.1 s for the first answer, on top of a scan of 3.7 to
+6.3 s that later sessions reuse. Against `git grep --no-index` that is repaid after 3 to 6
+searches with an index at hand and after 7 to 14 without one, and against `git grep` after 14
+to 27 and 33 to 60. On a tree where `grep` takes a few
 milliseconds it never is. An earlier claim of 3,125x compared a warm axiom query
 against a slow `grep` and omitted both fixed costs. The slow `grep` is easy to
 repeat: the one that comes with Git for Windows would have made this 25 times.
@@ -108,8 +111,8 @@ returned the same tests for every symbol would report the same pruning
 percentage and predict nothing. At 0.01 on Tree A, two symbols' answers are
 almost disjoint.
 
-**Symbols that reach no test are not a defect and not a pass.** 1,555 of Tree B's
-2,085 reach nothing at depth 1. For a private helper nothing exercises directly
+**Symbols that reach no test are not a defect and not a pass.** 1,824 of Tree B's
+2,439 reach nothing at depth 1. For a private helper nothing exercises directly
 that is the honest answer. It is not a statement that changing it is safe.
 
 **Zero-clone setup is not free, it is prepaid.** Querying a running server does

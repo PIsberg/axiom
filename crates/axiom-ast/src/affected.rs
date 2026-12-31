@@ -6,6 +6,8 @@
 
 use crate::AstIndex;
 use crate::loads::{Below, Group, Language, Loaders, Loads, Met, Unit, is_below};
+use crate::sources::{inside, is_on_the_way, may_be_read, source_in};
+use crate::trigram::Query;
 use axiom_proto::AstNode;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -495,7 +497,7 @@ impl AstIndex {
             .zoekt_index
             .read()
             .unwrap()
-            .search(text, None, usize::MAX);
+            .search(&Query::new(text, None), usize::MAX);
         for hit in found {
             if let Some(line) = hit.line_number.filter(|_| counts(&hit.line_content)) {
                 lines.entry(hit.file_path).or_default().push(line);
@@ -521,14 +523,16 @@ impl AstIndex {
     /// The text of a file of the tree that was scanned last.
     pub fn text_of(&self, file: &str) -> Option<String> {
         let root = self.scan_root.read().unwrap().clone()?;
-        crate::sources::source_in(&crate::sources::inside(&root, file)?)
+        let path = inside(&root, file)?;
+        let may = may_be_read(&root, file, &path, |key| self.is_walked(&root, key));
+        may.then(|| source_in(&path)).flatten()
     }
 
     /// What a manifest in the tree says, for whoever has to know how it is built. A link that
     /// leads out of the tree is not followed, and what is no file is not read.
     pub fn manifest(&self, path: &str) -> Option<String> {
         let root = self.scan_root.read().unwrap().clone()?;
-        let file = crate::sources::inside(&root, path)?;
+        let file = inside(&root, path)?;
         let is_file = std::fs::metadata(&file).ok()?.is_file();
         let bytes = is_file.then(|| std::fs::read(&file))?.ok()?;
         Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -575,8 +579,7 @@ impl AstIndex {
             return self.file_roots.read().unwrap().contains_key(file);
         }
         let root = self.scan_root.read().unwrap();
-        root.as_ref()
-            .is_some_and(|root| crate::sources::is_on_the_way(root, file))
+        root.as_ref().is_some_and(|root| is_on_the_way(root, file))
     }
 
     /// The symbols that a file declares.

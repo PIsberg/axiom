@@ -80,15 +80,17 @@ language models).
 
 ### Code search that follows the code
 
-The server keeps an in-memory trigram index over the scanned tree. On 3,314
-source files a text search answers in a median of **0.12 s**, against 0.96 s for
-`git grep` and 1.27 s for `ripgrep` over the 3,229 of them that are Java, the
-three asked in turn for the same eight words. On this repository's 115 files it takes **8 ms**
-(measured 2026-12-24). Nearly all of that is spent looking whether a file has
+The server keeps an in-memory trigram index over the scanned tree and reads every other
+text file from disk when you search. On a Java tree of 5,064 such files, 3,415 of them
+source, a search answers in a median of **0.17 to 0.19 s**. `git grep` takes 0.36 s
+there, for the files git tracks, and 1.05 s with `--no-index`, asked in turn for the
+same eight words. On this repository it takes **9 ms** (measured 2026-12-30). Most of
+that is spent looking whether a file has
 changed, because an answer about code that is no longer there costs an agent more
 than the wait. The index is prepaid rather than free: on the Java tree a scan of
-3.7 to 6.3 s, persisted to disk, and 2.6 to 5.1 s for a server's first answer. The
-two together are repaid after 7 to 14 searches.
+3.7 to 6.3 s, persisted to disk, and 2.6 to 5.1 s for a server's first answer
+(2026-12-24). The two together are repaid after 7 to 14 searches against
+`git grep --no-index`, and after 33 to 60 against plain `git grep`.
 
 ---
 
@@ -127,8 +129,9 @@ measurements; the figures to quote are in
   instead of guessing, so an agent can trust a `PASSED` completely.
 * **Concurrent agents on one workspace.** A shared, commutative operation log
   keeps separate processes convergent on one tree.
-* **Trigram text search.** Literal and regex search from memory, over the code
-  as it is when you ask.
+* **Text search over every file.** Literal and regex, over the files as they are when
+  you ask: source from memory, and `pom.xml`, workflows, Markdown and languages without
+  a parser from disk. An answer of nothing says what was not searched.
 * **Recorded provenance.** Every attested change ties a prompt, a symbol, the
   check that verified it, and the Merkle roots either side into a sealed,
   chained, optionally Ed25519-signed record, issued only after the check it
@@ -153,7 +156,7 @@ which 10,312 are tests.
 |---|---|---|
 | `axiom scan` | 3.7 to 6.3 s | Produced a 214 MB index then, and a 42 MB one on 2026-12-27. Paid once: a running server follows later edits by itself. |
 | A server's first answer | 2.6 to 5.1 s | Loads that index and rebuilds the trigram index. Once per session. |
-| `axiom_search_regex`, warm | 127 to 166 ms median | Range across three runs, over MCP. Nearly all of it looks for edited files, which every call does first. `git grep` over the same tree: 0.96 s median. |
+| `axiom_search_regex`, warm | 171 to 192 ms median | Two runs on 2026-12-30, over MCP, on 5,064 text files. 119 to 127 ms of it looks for edited files, which every call does first. `git grep` over the same tree: 0.36 s median, and 1.05 s with `--no-index`. |
 | `axiom_query_symbol`, warm | 165 to 203 ms median | The same, and it reads the symbol's file. |
 | `axiom_get_blast_radius`, warm | 331 to 452 ms median | One in ten takes 2.6 to 3.3 s or more. |
 | `axiom bench` (Rust snippet) | 220 ms median with the compile cache off, 125 ms with it on | `rustc` dominates; a cache hit skips it and still runs the binary. 20 iterations. |
@@ -163,18 +166,18 @@ which 10,312 are tests.
 484 are tests. `axiom scan` took 77 to 236 ms, and a warm call takes a median of
 8 to 10 ms.
 
-The latencies above are from 2026-12-24. The blast-radius figures were taken again after
+The latencies above are from 2026-12-24, apart from the search. The blast-radius figures were taken again after
 the parsers had been rewritten, on newer commits of both trees: 3,398 files and 11,427
-tests in Tree A on 2026-12-29, 175 files and 767 tests in Tree B on 2026-12-30. They come from
+tests in Tree A on 2026-12-29, 178 files and 786 tests in Tree B on 2026-12-30. They come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
 which asks a running server about each non-test symbol in turn. Its output on
 this repository, at depth 1:
 
 ```text
-suite             767 tests
-non-test symbols  2359
-reach >= 1 test   596 of 2359 asked
-tests selected    mean 6.2, median 3, max 118
+suite             786 tests
+non-test symbols  2439
+reach >= 1 test   615 of 2439 asked
+tests selected    mean 6.2, median 3, max 124
 pruned            mean 99.2%, median 99.6%
 mean Jaccard      0.00
 ```
@@ -190,7 +193,7 @@ tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
 The two trees together show how the value scales: a median of 99.6% pruned on a
-767-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
+786-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -274,8 +277,11 @@ with hidden directories, `node_modules` and the like, and `build`, `dist`,
 `target` and `vendor` unless they are a module in `src` or `tests`. To index
 something git ignores, generated source for example, put it back with a `!` line in
 a `.ignore` file. A link that leads out of the folder is not followed, and the
-summary names it. A git worktree below the folder is left out: an agent that works
-in one starts its server there and gets that tree, with an index of its own.
+summary names it. Nor is one that gives a file with a secret, such as `.env`, the name of
+source code. A git worktree below the folder is left out: an agent that works
+in one starts its server there and gets that tree, with an index of its own. An agent
+that shares the server of another one names its directory in `workspace`, which every
+tool takes, and is answered from the worktree that it is in.
 
 **Scan once.** From then on every answer is about the code as it is: before each
 call the server looks for files that were edited, added or removed, and reads the
@@ -315,7 +321,8 @@ axiom scan --scip index.scip --path .
 `--path` names the project root the index's relative paths resolve against. The
 index is written to `.axiom/index.json` exactly as a normal scan, so every MCP
 tool and CLI command works against it unchanged; `axiom_get_blast_radius` gains
-the most, since its edges are now the compiler's. Only the indexer can make that
+the most, since its edges are now the compiler's. A file it names that a scan leaves
+out, such as `.env`, is not read. Only the indexer can make that
 index again, so after an edit the answers keep coming from it and say in
 `index_stale` which files have changed since.
 
@@ -382,7 +389,7 @@ For Claude Code, Cursor and custom agents:
 | `axiom_run_tests` | Runs the project's own test command and records the outcome as an `executed` verification, or `NO_TESTS_RAN` when it ran none |
 | `axiom_record_verification` | Records a check an agent ran elsewhere, as a `reported` verification |
 | `axiom_attest_commit` | Writes a sealed, chained provenance record against a check that passed |
-| `axiom_search_regex` | Literal and regex text search over the scanned tree |
+| `axiom_search_regex` | Literal and regex search over the text of every file in the tree, source or not. An answer without a match names what was not searched |
 
 `declared_tools_are_dispatched.rs` pins this set, so a tool that is declared but
 not dispatched fails the build rather than failing at call time.
@@ -400,7 +407,7 @@ for the other.
 | `axiom serve` | Starts the MCP server over `stdio` (JSON-RPC 2.0) |
 | `axiom scan --path <DIR>` | Scans and indexes a codebase into the Merkle AST store and `.axiom/index.json` |
 | `axiom scan --scip <FILE> --path <DIR>` | Ingests a precise SCIP index (scip-java, rust-analyzer scip, and the rest) instead of the heuristic scan |
-| `axiom search --query <STR> [--mode literal\|regex\|auto]` | Text search across the repository. Literal by default, so `.` and `(` match themselves; `--mode regex` compiles the query as a pattern, `--mode auto` picks regex only for queries that cannot be meant as literal text |
+| `axiom search --query <STR> [--mode literal\|regex\|auto]` | Text search across the repository, files without a parser included. Literal by default, so `.` and `(` match themselves; `--mode regex` compiles the query as a pattern, `--mode auto` picks regex only for queries that cannot be meant as literal text |
 | `axiom eval --symbol <SYM> -c <CODE>` | Compiles and runs a snippet in the symbol's own language and reports the real outcome |
 | `axiom blast-radius --symbol <SYM> [--depth N] [--format text\|json\|dot]` | The tests that can reach a symbol, and the percentage pruned. `json` is the whole answer with its causal paths; `dot` draws those paths for Graphviz, `\| dot -Tsvg > radius.svg` |
 | `axiom affected [--since REV] [--format text\|commands\|json]` | Every test that the change since a git revision can make fail, and the commands that run them, or what makes a full run necessary. `HEAD`, the default, is what is not committed yet; `main` is the whole branch |
@@ -424,9 +431,9 @@ for the other.
 
 ## Running Tests
 
-The suite is 767 test functions across 106 integration test files. 43 of those
+The suite is 786 test functions across 107 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 762 of the 767: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+Windows runs 781 of the 786: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
 `execve` race that has no Windows equivalent, so its three compile to nothing there, and
 two tests about files behind a symbolic link are for Unix alone.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is

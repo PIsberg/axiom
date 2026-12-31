@@ -1,6 +1,5 @@
 use axiom_proto::AstNode;
 use rayon::prelude::*;
-use regex::Regex;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -40,6 +39,7 @@ mod rust;
 /// Ingesting a precise SCIP index in place of the heuristic parsers.
 pub mod scip_ingest;
 mod script;
+mod search;
 mod sources;
 mod strip;
 mod tokens;
@@ -47,11 +47,15 @@ mod trigram;
 
 pub use affected::Untested;
 pub use change::FileChange;
-pub use drift::Drift;
-use drift::{PARSERS, Source, Sources, Stamp, digest, portable_root, real_path, root_in, stamp};
+pub use drift::{Drift, real_path};
+use drift::{PARSERS, Source, Sources, Stamp, digest, portable_root, root_in, stamp};
 pub use edit::Edited;
-use sources::{Listing, SourceFile, files_named, inside, source_files};
+pub use search::Found;
+use sources::{
+    Listing, SourceFile, comes_by, files_named, inside, may_be_read, source_files, walked,
+};
 pub use sources::{decoded, goes_into};
+use trigram::Query;
 pub use trigram::ZoektIndex;
 
 /// Hold an exclusive lock beside the index while it is read and rewritten.
@@ -392,6 +396,16 @@ struct PersistedIndex {
     recorded: BTreeSet<String>,
 }
 
+impl PersistedIndex {
+    /// One that was made from nothing, and says so.
+    fn empty() -> Self {
+        Self {
+            sources: Some(BTreeMap::new()),
+            ..Default::default()
+        }
+    }
+}
+
 /// The directory an index file is about: the parent of its `.axiom`, or the one
 /// it lies in when it is not under a `.axiom`.
 fn workspace_of(index: &Path) -> PathBuf {
@@ -401,6 +415,16 @@ fn workspace_of(index: &Path) -> PathBuf {
         _ => holds,
     };
     real_path(workspace)
+}
+
+/// Those of the files that an index names which may be read on its word.
+fn may_all_be_read(root: &Path, files: Vec<SourceFile>) -> Vec<SourceFile> {
+    let walked = std::sync::LazyLock::new(|| walked(root));
+    let is_read = |key: &str| walked.contains(key);
+    let files = files.into_par_iter();
+    files
+        .filter(|file| may_be_read(root, &file.key, &file.path, is_read))
+        .collect()
 }
 
 /// What a map holds, by key. Anything that ends up in an answer or a file goes
@@ -1066,79 +1090,7 @@ impl AstIndex {
     /// Trigram / Text search across indexed codebase
     pub fn search_symbols_and_text(&self, query: &str, max_results: usize) -> Vec<ZoektMatch> {
         let zoekt = self.zoekt_index.read().unwrap();
-        zoekt.search(query, None, max_results)
-    }
-
-    /// Search source text, falling back to symbol names when the text yields
-    /// nothing. An invalid pattern is an error, never a silent literal search:
-    /// answering a different question than the one asked is worse than refusing.
-    pub fn search(
-        &self,
-        query: &str,
-        mode: SearchMode,
-        max_results: usize,
-    ) -> Result<(SearchMode, Vec<ZoektMatch>), String> {
-        let effective = match mode {
-            SearchMode::Auto => {
-                if looks_like_a_pattern(query) && Regex::new(query).is_ok() {
-                    SearchMode::Regex
-                } else {
-                    SearchMode::Literal
-                }
-            }
-            explicit => explicit,
-        };
-
-        let compiled = match effective {
-            SearchMode::Regex => Some(
-                Regex::new(query)
-                    .map_err(|e| format!("{:?} is not a valid regular expression: {}", query, e))?,
-            ),
-            _ => None,
-        };
-
-        Ok((
-            effective,
-            self.run_search(query, compiled.as_ref(), max_results),
-        ))
-    }
-
-    fn run_search(
-        &self,
-        query: &str,
-        compiled: Option<&Regex>,
-        max_results: usize,
-    ) -> Vec<ZoektMatch> {
-        let zoekt = self.zoekt_index.read().unwrap();
-        let matches = zoekt.search(query, compiled, max_results);
-        if !matches.is_empty() {
-            return matches;
-        }
-
-        let nodes = self.nodes.read().unwrap();
-        let mut results = Vec::new();
-        for (sym, node) in in_key_order(&nodes) {
-            let signature = node.signature.as_deref().unwrap_or("");
-            let hit = match compiled {
-                Some(re) => re.is_match(sym) || re.is_match(signature),
-                None => sym.contains(query) || signature.contains(query),
-            };
-            if hit {
-                // No file or line to point at: this matched a symbol name, not a
-                // line of source. Reporting line 1 of the symbol path as though it
-                // were a file sends a caller looking somewhere that does not exist.
-                results.push(ZoektMatch {
-                    match_kind: "symbol".to_string(),
-                    file_path: sym.clone(),
-                    line_number: None,
-                    line_content: node.signature.clone().unwrap_or_else(|| sym.clone()),
-                });
-                if results.len() >= max_results {
-                    break;
-                }
-            }
-        }
-        results
+        zoekt.search(&Query::new(query, None), max_results)
     }
 
     /// The file extension of the source a symbol came from, when the index knows
@@ -1176,7 +1128,26 @@ impl AstIndex {
         let roots = self.file_roots.read().unwrap();
         let last = self.scan_root.read().unwrap();
         let root = roots.get(&rel).or(last.as_ref())?;
-        Some(inside(root, &rel)?.to_string_lossy().replace('\\', "/"))
+        let path = inside(root, &rel)?;
+        let may = may_be_read(root, &rel, &path, |key| self.is_walked(root, key));
+        may.then(|| path.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// Whether the walk of the tree at `root` comes by a file. It did at the last look, or it is
+    /// asked for this one.
+    pub(crate) fn is_walked(&self, root: &Path, key: &str) -> bool {
+        let was_seen = {
+            let sources = self.sources.read().unwrap();
+            let tree = sources.as_ref().and_then(|trees| trees.get(root));
+            // In a tree of an indexer these are the files that it named.
+            tree.filter(|tree| !tree.scip).is_some_and(|tree| {
+                let at = tree
+                    .seen
+                    .binary_search_by(|file| file.key.as_str().cmp(key));
+                at.is_ok()
+            })
+        };
+        was_seen || comes_by(root, key)
     }
 
     /// Whether a file is from a tree outside the workspace, which a saved index
@@ -1588,8 +1559,10 @@ impl AstIndex {
     /// worth doing, at the cost of a stat per file rather than a parse.
     pub fn tree_fingerprint(&self, root: &Path) -> String {
         let mut hasher = blake3::Hasher::new();
+        // What is only searched is read when somebody searches, and no reason to scan again.
+        let source = source_files(root).map(|listing| (listing.files, listing.links_out));
         // A tree that cannot be walked is not the one there was before.
-        hasher.update(format!("{:?}", source_files(root)).as_bytes());
+        hasher.update(format!("{source:?}").as_bytes());
         hasher.finalize().to_hex().to_string()
     }
 
@@ -2035,6 +2008,8 @@ impl AstIndex {
         let Listing {
             files: mut listed,
             links_out,
+            others,
+            not_searched,
         } = source_files(&abs_root)?;
         if let Some(was) = was {
             listed.retain(|file| !was.contains_key(&file.key));
@@ -2060,6 +2035,7 @@ impl AstIndex {
                 None => sources::source_in(&file.path),
             })
             .collect();
+        let without_parser = search::kinds(&others);
         let source = Source {
             scip: false,
             parsers: PARSERS.to_string(),
@@ -2069,6 +2045,8 @@ impl AstIndex {
                 .map(|(file, text)| (file.key.clone(), digest(text.as_deref())))
                 .collect(),
             seen: listed.clone(),
+            others,
+            not_searched,
             outside: false,
         };
         let mut files: Vec<(String, String)> = Vec::new();
@@ -2180,6 +2158,7 @@ impl AstIndex {
             nodes_indexed: nodes_extracted,
             total_symbols: self.nodes.read().unwrap().len(),
             unread: [unread, links_out].concat(),
+            without_parser,
         })
     }
 
@@ -2655,10 +2634,7 @@ impl AstIndex {
     /// is written next would replace it.
     fn payload_to_update(path: &Path) -> std::io::Result<PersistedIndex> {
         match Self::load_payload(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PersistedIndex {
-                sources: Some(BTreeMap::new()),
-                ..Default::default()
-            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PersistedIndex::empty()),
             read => read,
         }
     }
@@ -2674,7 +2650,8 @@ impl AstIndex {
     ///
     /// Where there is no index file yet, one of the whole tree is written first. A server
     /// that read a repository nobody had scanned left an index of one symbol behind
-    /// otherwise, and the next one took that for the whole repository.
+    /// otherwise, and the next one took that for the whole repository. The same goes for a
+    /// file that does not say what it was made from, when this index does.
     pub fn persist_symbol(&self, file_path: &Path, symbol: &str) -> std::io::Result<PathBuf> {
         let abs_path = if file_path.is_absolute() {
             file_path.to_path_buf()
@@ -2695,10 +2672,14 @@ impl AstIndex {
         let _lock = IndexLock::acquire(&abs_path).map_err(|e| explain_denied(&abs_path, e))?;
 
         let up_to_date = !self.is_behind(&abs_path);
-        if !abs_path.exists() {
-            self.scanned_again()?.save_locked(abs_path.clone())?;
-        }
         let mut payload = Self::payload_to_update(&abs_path)?;
+        let is_known = |sources: &Sources<PathBuf>| sources.as_ref().is_some_and(|s| !s.is_empty());
+        let is_undated = payload.sources.is_none() && is_known(&self.sources.read().unwrap());
+        if is_undated || !abs_path.exists() {
+            let all = self.scanned_again()?;
+            all.write_over(PersistedIndex::empty(), abs_path.clone())?;
+            payload = Self::payload_to_update(&abs_path)?;
+        }
 
         payload.format_version = INDEX_FORMAT_VERSION;
         if self.recorded.read().unwrap().contains(symbol) {
@@ -2749,8 +2730,6 @@ impl AstIndex {
 
     /// Write this index to `abs_path`, for who holds the lock of that file.
     fn save_locked(&self, abs_path: PathBuf) -> std::io::Result<PathBuf> {
-        let up_to_date = !self.is_behind(&abs_path);
-
         // Merge over whatever is on disk now rather than replacing it. Another
         // agent may have recorded a symbol since this process loaded, and
         // writing this view whole would take that symbol with it. Removals this
@@ -2759,11 +2738,20 @@ impl AstIndex {
         //
         // A file that does not parse holds nothing to merge with, and a scan is
         // how it is repaired. One that could not be read at all may be fine.
-        let mut payload = match Self::payload_to_update(&abs_path) {
+        let payload = match Self::payload_to_update(&abs_path) {
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => PersistedIndex::default(),
             read => read?,
         };
+        self.write_over(payload, abs_path)
+    }
 
+    /// Write this index to `abs_path`, with what is in `payload` and not in this one.
+    fn write_over(
+        &self,
+        mut payload: PersistedIndex,
+        abs_path: PathBuf,
+    ) -> std::io::Result<PathBuf> {
+        let up_to_date = !self.is_behind(&abs_path);
         for symbol in self.forgotten_symbols.read().unwrap().iter() {
             payload.nodes.remove(symbol);
         }
@@ -2896,12 +2884,18 @@ impl AstIndex {
         match &mut sources {
             None => {
                 let named = payload.file_to_symbols.par_iter().map(|(file, _)| file);
-                texts = read(files_named(&workspace, named));
+                texts = read(may_all_be_read(&workspace, files_named(&workspace, named)));
             }
             Some(trees) => {
                 for (root, source) in trees.iter_mut().filter(|(_, tree)| !tree.outside) {
-                    let mut files = source.list(root).unwrap_or_default();
+                    let listing = source.list(root).unwrap_or_default();
+                    source.others = listing.others;
+                    source.not_searched = listing.not_searched;
+                    let mut files = listing.files;
                     files.retain(|file| source.files.contains_key(&file.key));
+                    if source.scip {
+                        files = may_all_be_read(root, files);
+                    }
                     let found = read(files);
                     // These are as they were, so the first look for changes need
                     // not read them again.
@@ -3059,6 +3053,10 @@ pub struct ScanSummary {
     /// SCIP index places outside it. What the index held about them from before is
     /// still there.
     pub unread: Vec<String>,
+    /// What else there is in the tree, by extension and the most frequent first. It is found
+    /// by a search for text, and has no symbols and no tests here.
+    #[serde(default)]
+    pub without_parser: Vec<(String, usize)>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -3849,11 +3847,11 @@ mod stripping {
         zoekt.add_document("file2.rs", "fn other_function() -> bool { true }\n");
 
         // Literal query with absent trigram should return empty results instantly
-        let results = zoekt.search("nonexistent_symbol_xyz", None, 10);
+        let results = zoekt.search(&super::Query::new("nonexistent_symbol_xyz", None), 10);
         assert!(results.is_empty());
 
         // Literal query present in file1
-        let results = zoekt.search("compute_magic_number", None, 10);
+        let results = zoekt.search(&super::Query::new("compute_magic_number", None), 10);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].file_path, "file1.rs");
     }
