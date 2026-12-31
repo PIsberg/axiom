@@ -768,7 +768,7 @@ a search was compared with `git grep` for 60 words in each of five clones: 0.8 t
 all in `.claude`, `.specify` and the like, and no answer said so. `Rest::passed_over` and `Rest::secrets` come from the
 walk, and `Unread::Secret` from the reading. **Code that is not UTF-8 has no symbols and is searched**: `Rest::unread`
 names it, and an old text of it in the trigram index does not count. It has what the walk came by, and not what the index
-says has no text: for one commit of #203 an index that called `../../key` a file without text got it read.
+says has no text: as #203 was merged, an index that called `../../key` a file without text got it read.
 
 **A file with a secret is not searched, by any name.** An agent that may not open `.env` may still search. What was left
 open on the way there (2026-12-30), each with a case in `axiom-core/tests/search_reads_every_text_file.rs`:
