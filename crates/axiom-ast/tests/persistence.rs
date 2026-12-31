@@ -255,13 +255,14 @@ fn text_search_answers_from_the_files_there_are() {
     let index = AstIndex::new();
     let files = |query: &str| -> Vec<String> {
         let hits = index
-            .search(query, axiom_ast::SearchMode::Literal, 10)
+            .search(query, axiom_ast::SearchMode::Regex, 10)
             .expect("search")
             .1;
         hits.iter().map(|hit| hit.file_path.clone()).collect()
     };
     index.scan_directory(dir.path()).expect("scan");
     assert_eq!(files("NEEDLE = "), ["gone.py", "kept.py"]);
+    assert_eq!(files("= 2$"), ["gone.py"]);
 
     std::fs::remove_file(gone).expect("delete");
     // More scans than there are files, so what the index drops is dropped again.
@@ -270,7 +271,7 @@ fn text_search_answers_from_the_files_there_are() {
         index.scan_directory(dir.path()).expect("scan");
         assert_eq!(files("NEEDLE = "), ["kept.py"]);
         assert_eq!(files(&format!("= {round}{round}")), ["kept.py"]);
-        assert!(files("= 2\n").is_empty());
+        assert!(files("= 2$").is_empty());
     }
 }
 

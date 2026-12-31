@@ -176,6 +176,14 @@ impl ZoektIndex {
             .count()
     }
 
+    /// The files that a search passes over for the secret in them.
+    pub(crate) fn secrets(&self) -> impl Iterator<Item = &String> {
+        let documents = self.documents.iter().flatten();
+        documents
+            .filter(|file| file.is_secret)
+            .map(|file| &file.path)
+    }
+
     /// The first `max_results` matching lines, by path and then by line.
     pub(crate) fn search(&self, query: &Query, max_results: usize) -> Vec<ZoektMatch> {
         self.search_without(&BTreeSet::new(), query, max_results)

@@ -422,9 +422,12 @@ fn a_file_no_parser_reads_changes_only_when_it_does() {
 fn what_the_indexer_did_not_read_is_searched() {
     let dir = std::env::temp_dir().join(format!("axiom-scip-search-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("project");
-    for name in ["Gate.java", "Other.java", "pom.xml"] {
+    for name in ["Gate.java", "Other.java", "pom.xml", ".env"] {
         std::fs::write(dir.join(name), "NEEDLE\n").expect("write");
     }
+    // The indexer read this one, and the text of it is not UTF-8, so the index has none.
+    std::fs::write(dir.join("Gate.java"), b"NEEDLE // \xfc\n").expect("write");
+    std::fs::create_dir_all(dir.join(".claude")).expect("directory");
     let ast = AstIndex::new();
     ast.ingest_scip_index(&tiny_index(), &dir).expect("ingest");
     let found = ast
@@ -432,6 +435,8 @@ fn what_the_indexer_did_not_read_is_searched() {
         .expect("search");
     let files: Vec<&str> = found.matches.iter().map(|m| m.file_path.as_str()).collect();
     assert_eq!(files, ["Gate.java", "Other.java", "pom.xml"]);
+    assert_eq!(found.withheld, [".env"]);
+    assert_eq!(found.directories, [".claude"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

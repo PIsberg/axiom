@@ -79,8 +79,22 @@ fn ask(dir: &Path, tool: &str, arguments: Value) -> Value {
     ask_all(dir, &[(tool, arguments)]).remove(0)
 }
 
-/// What one server in `dir` answers to these, one after the other.
+/// What one server in `dir` answers to these calls of tools, one after the other.
 fn ask_all(dir: &Path, calls: &[(&str, Value)]) -> Vec<Value> {
+    let call = |(tool, arguments): &(&str, Value)| {
+        let params = json!({ "name": tool, "arguments": arguments });
+        ("tools/call", params)
+    };
+    let requests: Vec<_> = calls.iter().map(call).collect();
+    let answers = send(dir, &requests).into_iter().map(|answer| {
+        let text = answer["result"]["content"][0]["text"].as_str();
+        serde_json::from_str(text.unwrap_or_else(|| panic!("{answer}"))).unwrap()
+    });
+    answers.collect()
+}
+
+/// What one server in `dir` sends back for these requests.
+fn send(dir: &Path, requests: &[(&str, Value)]) -> Vec<Value> {
     let mut serve = Command::new(env!("CARGO_BIN_EXE_axiom"))
         .arg("serve")
         .current_dir(dir)
@@ -91,20 +105,15 @@ fn ask_all(dir: &Path, calls: &[(&str, Value)]) -> Vec<Value> {
         .spawn()
         .unwrap();
     let mut stdin = serve.stdin.take().unwrap();
-    for (id, (tool, arguments)) in calls.iter().enumerate() {
-        let params = json!({ "name": tool, "arguments": arguments });
-        let call = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params });
+    for (id, (method, params)) in requests.iter().enumerate() {
+        let call = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         writeln!(stdin, "{call}").unwrap();
     }
     drop(stdin);
     let out = serve.wait_with_output().unwrap();
     let out = String::from_utf8(out.stdout).unwrap();
-    let answers = out.lines().map(|line| {
-        let answer: Value = serde_json::from_str(line).unwrap();
-        let text = answer["result"]["content"][0]["text"].as_str();
-        serde_json::from_str(text.unwrap_or_else(|| panic!("{answer}"))).unwrap()
-    });
-    answers.collect()
+    let answers = out.lines().map(serde_json::from_str);
+    answers.collect::<Result<_, _>>().unwrap()
 }
 
 /// Where a server in `dir` looks: the files that have this text.
@@ -271,6 +280,15 @@ fn what_could_be_the_wrong_checkout_is_asked_about() {
             "axiom_run_tests",
             json!({"command": "git branch --show-current"}),
         ),
+        // The ledger of the main checkout had a record for code that is not in it.
+        (
+            "axiom_record_verification",
+            json!({"task_id": "t", "passed": true, "command": "pytest"}),
+        ),
+        (
+            "axiom_attest_commit",
+            json!({"prompt": "p", "symbol_path": "gate", "ctop_task_id": "t"}),
+        ),
     ];
     for answer in ask_all(&repo.0, &effects) {
         let why = answer["error"]
@@ -283,6 +301,7 @@ fn what_could_be_the_wrong_checkout_is_asked_about() {
     }
     let content = std::fs::read_to_string(repo.0.join("src/gate.py")).unwrap();
     assert_eq!(content, GATE);
+    assert!(!repo.0.join(".axiom").exists());
 
     // A question is answered, and says from where.
     let gate = json!({"symbol_path": "gate"});
@@ -305,6 +324,67 @@ fn what_could_be_the_wrong_checkout_is_asked_about() {
     assert!(answer.get("workspace").is_none(), "{answer}");
     let affected = ask(&repo.0, "axiom_affected_tests", json!({}));
     assert!(affected.get("error").is_none(), "{affected}");
+}
+
+/// Neither said which checkout it was about, and a prompt could not be asked for another one.
+#[test]
+fn a_resource_and_a_prompt_say_which_checkout_they_are_about() {
+    let repo = Repo::new();
+    git(
+        &repo.0,
+        &["worktree", "add", "-q", "-b", "one", ".agents/one"],
+    );
+    let tree = repo.0.join(".agents/one");
+    let only_here = "def only_here(by):\n    pass\n";
+    std::fs::write(tree.join("src/only_here.py"), only_here).unwrap();
+    let review = |arguments: Value| {
+        let params = json!({"name": "axiom_review_patch", "arguments": arguments});
+        ("prompts/get", params)
+    };
+    let of_one = json!({"symbol_path": "only_here"});
+    let symbols = ("resources/read", json!({"uri": "axiom://symbols"}));
+    let requests = [
+        symbols.clone(),
+        review(of_one.clone()),
+        review(in_workspace(of_one.clone(), &tree.join("src"))),
+        review(in_workspace(of_one.clone(), Path::new("src"))),
+        ("prompts/list", json!({})),
+    ];
+    let answers = send(&repo.0, &requests);
+    let resource = |answer: &Value| -> Value {
+        let text = answer["result"]["contents"][0]["text"].as_str();
+        serde_json::from_str(text.unwrap_or_else(|| panic!("{answer}"))).unwrap()
+    };
+    let prompt = |answer: &Value| {
+        let text = answer["result"]["messages"][0]["content"]["text"].as_str();
+        text.unwrap_or_else(|| panic!("{answer}")).to_string()
+    };
+    let said = |prompt: &str| {
+        let named = prompt.split_once("\n\n### Checkout:\n");
+        let (_, named) = named.unwrap_or_else(|| panic!("{prompt}"));
+        json!({ "workspace": named.lines().next() })
+    };
+    assert!(is_about(&resource(&answers[0]), &repo.0), "{}", answers[0]);
+    let (here, there) = (prompt(&answers[1]), prompt(&answers[2]));
+    assert!(is_about(&said(&here), &repo.0), "{here}");
+    assert!(!here.contains("def only_here"), "{here}");
+    assert!(is_about(&said(&there), &tree), "{there}");
+    assert!(there.contains("def only_here"), "{there}");
+    let why = answers[3]["error"]["message"].as_str().unwrap_or_default();
+    assert!(why.contains("absolute"), "{}", answers[3]);
+    for declared in answers[4]["result"]["prompts"].as_array().unwrap() {
+        let arguments = declared["arguments"].as_array().unwrap();
+        let mut named = arguments.iter().filter(|a| a["name"] == "workspace");
+        assert_eq!(named.next().expect("declared")["required"], false);
+    }
+
+    // With one checkout there is nothing to say.
+    git(&repo.0, &["worktree", "remove", "--force", ".agents/one"]);
+    let answers = send(&repo.0, &[symbols, review(json!({"symbol_path": "gate"}))]);
+    let listed = resource(&answers[0]);
+    assert!(listed.get("workspace").is_none(), "{listed}");
+    let text = prompt(&answers[1]);
+    assert!(!text.contains("Checkout"), "{text}");
 }
 
 /// Nothing outside of the repository is read because a call names it.

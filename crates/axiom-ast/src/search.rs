@@ -6,7 +6,7 @@
 //! of nothing did not say so (#148). Those are read when somebody searches: they are few, an
 //! answer about them is never old, and a start does not wait for them.
 
-use crate::sources::{holds_a_secret, is_source, source_files, text_of_any};
+use crate::sources::{Rest, Unread, is_source, source_files, text_of_any};
 use crate::trigram::{Query, lines_with};
 use crate::{AstIndex, SearchMode, ZoektMatch, looks_like_a_pattern};
 use rayon::prelude::*;
@@ -29,13 +29,19 @@ pub struct Found {
     pub files: usize,
     /// Files that are text and too large to be read for a question.
     pub too_large: Vec<String>,
+    /// Files that were not searched, for the secret in them.
+    pub withheld: Vec<String>,
+    /// The names of directories that are there and were not looked into, the most frequent
+    /// first. Neither is said when there are more matches, since the search ended before it
+    /// had been everywhere.
+    pub directories: Vec<String>,
     /// What it did not look at, for an answer that found nothing.
     pub not_searched: String,
 }
 
 impl AstIndex {
     /// What no search looks at.
-    const NOT_SEARCHED: &str = "what .gitignore names, hidden directories except those for CI and builds (.github, .gitlab, .circleci, .cargo, .mvn), directories of dependencies and build output (node_modules, venv, build, dist, target, vendor), binary files, links to files that are no source code, and files that are there to hold a secret (such as .env, .npmrc, .pem and .key) or have a private key in them";
+    const NOT_SEARCHED: &str = "text over more than one line, what .gitignore names, hidden directories except those for CI and builds (.github, .gitlab, .circleci, .cargo, .mvn), directories of dependencies and build output (node_modules, venv, build, dist, target, vendor), binary files, links to files that are no source code, and files that are there to hold a secret (such as .env, .npmrc, .pem and .key) or are no code and have a private key in them";
 
     /// Search all the text of the tree, or the names of symbols when that yields nothing.
     /// What is indexed comes first, and then the other files by their names.
@@ -55,7 +61,11 @@ impl AstIndex {
         let (left_out, is_listed) = {
             let sources = self.sources.read().unwrap();
             let trees = || sources.iter().flat_map(|trees| trees.values());
-            let left_out = trees().flat_map(|tree| tree.not_searched.clone()).collect();
+            // The index can have an old text of one that could not be read again.
+            let left_out = trees()
+                .flat_map(|tree| tree.rest.not_searched.iter().chain(tree.unread()))
+                .cloned()
+                .collect();
             let is_listed = sources.is_some() && trees().all(|tree| !tree.outside);
             (left_out, is_listed)
         };
@@ -70,23 +80,29 @@ impl AstIndex {
             (matches, indexed.searched(&left_out))
         };
         let mut too_large = Vec::new();
+        let (mut withheld, mut directories) = (Vec::new(), Vec::new());
         if matches.len() < wanted {
-            let others = self.files_without_parser();
-            let read = |(key, path): &(String, PathBuf)| match text_of_any(path)? {
-                Ok(text) => Some(Ok(lines_with(&query, key, &text, wanted))),
-                Err(_too_large) => Some(Err(key.clone())),
+            let others = self.not_indexed();
+            let read = |(key, path): &(String, PathBuf)| {
+                let text = text_of_any(key, path)?;
+                Some(text.map(|text| lines_with(&query, key, &text, wanted)))
             };
-            let read: Vec<Result<Vec<ZoektMatch>, String>> =
-                others.par_iter().filter_map(read).collect();
-            for file in read {
-                match file {
-                    Ok(found) => {
+            withheld = others.secrets;
+            directories = others.directories;
+            let found: Vec<_> = others.files.par_iter().map(read).collect();
+            for ((key, _), found) in others.files.into_iter().zip(found) {
+                match found {
+                    None => {}
+                    Some(Ok(found)) => {
                         files += 1;
                         matches.extend(found);
                     }
-                    Err(key) => too_large.push(key),
+                    Some(Err(Unread::TooLarge)) => too_large.push(key),
+                    Some(Err(Unread::Secret)) => withheld.push(key),
                 }
             }
+            withheld.sort();
+            withheld.dedup();
         }
         if matches.is_empty() {
             matches = self.symbols_that_have(&query, wanted);
@@ -102,6 +118,8 @@ impl AstIndex {
             more,
             files,
             too_large,
+            withheld,
+            directories,
             not_searched,
         })
     }
@@ -141,36 +159,56 @@ impl AstIndex {
             .collect()
     }
 
-    /// The files of the trees this was made from that are not in the trigram index, by key and
-    /// in the order of their keys. They are those of the last look at the tree, which every
-    /// request begins with.
-    fn files_without_parser(&self) -> Vec<(String, PathBuf)> {
+    /// What there is in the trees this was made from that the trigram index does not have. It is
+    /// as at the last look at the tree, which every request begins with.
+    fn not_indexed(&self) -> NotIndexed {
         let sources = self.sources.read().unwrap();
+        let indexed = self.zoekt_index.read().unwrap();
+        let mut found = NotIndexed {
+            secrets: indexed.secrets().cloned().collect(),
+            ..Default::default()
+        };
+        let mut passed_over: BTreeMap<String, usize> = BTreeMap::new();
         let trees = sources.iter().flatten().filter(|(_, tree)| !tree.outside);
-        let mut found: Vec<(String, PathBuf)> = Vec::new();
         for (root, tree) in trees {
             // An indexer other than the parsers here has read what it can, and nobody has
             // looked what else there is.
-            let others = if tree.scip {
-                let listing = source_files(root).unwrap_or_default();
-                let indexed = self.zoekt_index.read().unwrap();
-                let source = listing.files.into_iter().map(|file| file.key);
-                let source = source
-                    .filter(|key| !holds_a_secret(key) && !listing.not_searched.contains(key));
-                // It can have read one that there is no parser for here.
-                let all = listing.others.into_iter().chain(source);
-                all.filter(|key| indexed.text_of(key).is_none()).collect()
-            } else {
-                tree.others.clone()
-            };
-            found.extend(others.into_iter().map(|key| {
-                let path = root.join(&key);
-                (key, path)
-            }));
+            let listing = tree.scip.then(|| source_files(root).unwrap_or_default());
+            let rest: &Rest = listing.as_ref().map_or(&tree.rest, |listing| &listing.rest);
+            let source = listing.iter().flat_map(|listing| &listing.files);
+            let source = source
+                .map(|file| &file.key)
+                .filter(|key| !rest.not_searched.contains(*key));
+            // It can have read one that there is no parser for here.
+            let others = rest.others.iter().chain(source);
+            let others = others.filter(|key| !tree.scip || indexed.text_of(key).is_none());
+            let others = others.chain(tree.unread());
+            (found.files).extend(others.map(|key| (key.clone(), root.join(key))));
+            found.secrets.extend_from_slice(&rest.secrets);
+            for (name, times) in &rest.passed_over {
+                *passed_over.entry(name.clone()).or_default() += times;
+            }
         }
-        found.sort();
+        found.files.sort();
+        found.directories = by_frequency(passed_over).map(|(name, _)| name).collect();
         found
     }
+}
+
+/// What the trigram index does not have.
+#[derive(Default)]
+struct NotIndexed {
+    /// What can be read, by key and in the order of the keys.
+    files: Vec<(String, PathBuf)>,
+    secrets: Vec<String>,
+    directories: Vec<String>,
+}
+
+/// These with how often each is there, the most frequent first.
+fn by_frequency(counted: BTreeMap<String, usize>) -> impl Iterator<Item = (String, usize)> {
+    let mut counted: Vec<(String, usize)> = counted.into_iter().collect();
+    counted.sort_by(|(_, a), (_, b)| b.cmp(a));
+    counted.into_iter()
 }
 
 /// How a query is read, and the pattern that it is when it is one.
@@ -183,6 +221,10 @@ fn compiled(query: &str, mode: SearchMode) -> Result<(SearchMode, Option<Regex>)
         explicit => explicit,
     };
     if mode != SearchMode::Regex {
+        // It would be found nowhere, and that is no answer about the text.
+        if query.contains('\n') {
+            return Err("a search goes line by line, and this query has more than one line in it. Search for one of them.".to_string());
+        }
         return Ok((mode, None));
     }
     let pattern = Regex::new(query);
@@ -224,7 +266,5 @@ pub(crate) fn kinds(files: &[String]) -> Vec<(String, usize)> {
         };
         *kinds.entry(kind).or_default() += 1;
     }
-    let mut kinds: Vec<(String, usize)> = kinds.into_iter().collect();
-    kinds.sort_by(|(_, a), (_, b)| b.cmp(a));
-    kinds
+    by_frequency(kinds).collect()
 }

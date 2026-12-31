@@ -1,7 +1,7 @@
 # axiom-ast
 
 The indexer: parsers, the symbol graph, blast radius, Zoekt search, disk I/O, SCIP ingestion.
-`src/lib.rs` is 3,858 lines as of 2026-12-30 and holds several indexes that must stay in
+`src/lib.rs` is 3,855 lines as of 2026-12-31 and holds several indexes that must stay in
 agreement: `nodes` (symbol to `AstNode`), `reverse_deps` (symbol to dependents), and the
 type hierarchy and injection tables. Anything that inserts into one usually has to update the others.
 What only serves to work out edges at the end of a scan (`extents`, `jvm_files`, `pending_refs`) is not saved.
@@ -758,17 +758,23 @@ rather than a silent skip; scip-java emits the same format and would slot in the
 
 `search_tree` in `src/search.rs` is what an agent asks, and it reads all the text of the tree. The trigram index has what
 a scan reads, and that is not `pom.xml`, `ci.yml`, a `Dockerfile` or a language without a parser: a search for
-`maven-surefire-plugin` in a Maven project answered `matches_count: 0` (#148). Those are `Listing::others`, found by
-the same walk and read from the disk by the search, so they cost a start nothing. What is still left out is
-`NOT_SEARCHED`, and an answer without a match has it. Change the two together. An index that does not say what it was
+`maven-surefire-plugin` in a Maven project answered `matches_count: 0` (#148). Those are `Rest::others`, found by
+the same walk and read from the disk by the search, so they cost a start nothing. What is still left out in any
+tree is `NOT_SEARCHED`, and an answer without a match has it. Change the two together. An index that does not say what it was
 made from has no such list, and then `Found::not_searched` says that as well.
+
+**An answer with matches is taken for all there are**, so it names what this tree has and was not searched. On 2026-12-31
+a search was compared with `git grep` for 60 words in each of five clones: 0.8 to 5.0% of the lines were missing, nearly
+all in `.claude`, `.specify` and the like, and no answer said so. `Rest::passed_over` and `Rest::secrets` come from the
+walk, and `Unread::Secret` from the reading. **Code that is not UTF-8 has no symbols and is searched**: `Source::unread`
+names it, and an old text of it in the trigram index does not count.
 
 **A file with a secret is not searched, by any name.** An agent that may not open `.env` may still search. What was left
 open on the way there (2026-12-30), each with a case in `axiom-core/tests/search_reads_every_text_file.rs`:
 
 - **The name of a link says nothing about the file.** `settings.json` that leads to `.env` was searched, and the lines of
   `settings.py` that does were symbols. A link that makes code of such a file is not listed at all (`is_a_secret`).
-  What has no parser is `Listing::not_searched` behind a link: it is in the graph's file list, where a `tsconfig.json`
+  What has no parser is `Rest::not_searched` behind a link: it is in the graph's file list, where a `tsconfig.json`
   counts, and a search passes it over.
 - **A name for what nobody reads is such a link as well.** `token.py` to `.secrets/token`, or to a file that
   `.gitignore` names, shows no secret in the name or the text. A link that makes code of a file without a parser is read

@@ -1,6 +1,6 @@
 # axiom-core
 
-The MCP server. `src/mcp.rs` (2,615 lines) declares and dispatches every surface the agent sees:
+The MCP server. `src/mcp.rs` (2,638 lines) declares and dispatches every surface the agent sees:
 9 tools, 3 prompts, 3 resources. The CLI is not a separate code path; every subcommand constructs
 an `AxiomMcpServer` and calls these same functions, so a bug reproduced through
 `axiom blast-radius` is the bug an agent sees through `axiom_get_blast_radius`.
@@ -51,8 +51,11 @@ server for that checkout, which `others` keeps.
 - **`with_workspace` puts the argument into every schema**, with the directory of the server in it, since a subagent may
   see the tools and not the `instructions`. A new tool gets it without being listed.
 - **What would do harm in the wrong checkout asks** (`is_sensitive`), and only when there are several and the server is in
-  the main one. A server that was started in a worktree was started for it. A new tool that writes source or gives a
-  verdict on a tree goes in there.
+  the main one. A server that was started in a worktree was started for it. A new tool that writes source, gives a
+  verdict on a tree or writes to the ledger goes in there. The last was missing at first (#201): the ledger of the main
+  checkout had a record for code that was only in the worktree.
+- **A prompt takes `workspace` too, and a resource cannot.** `with_workspace` adds it to each prompt. The text of a
+  prompt and the answer of a resource name the checkout, while there are several.
 - **Only a checkout of the same repository is read**, by the links that git keeps in both directions. A path in a call is
   no reason to read any directory of the machine.
 - **What the `.git` of a directory says about itself proves nothing.** It can have come with an archive. A `.git` file

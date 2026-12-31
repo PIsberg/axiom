@@ -83,6 +83,7 @@ async fn a_text_is_found_in_a_file_that_has_no_parser() {
         (".cargo/config.toml", b"[alias]\nNEEDLE = \"test\"\n"),
         (".env.example", b"KEY=NEEDLE\n"),
         ("a.tfvars.example", b"key = \"NEEDLE\"\n"),
+        ("secrets.example.yaml", b"key: NEEDLE\n"),
         (
             "keys.md",
             b"NEEDLE: it starts with `-----BEGIN PRIVATE KEY-----`.\n",
@@ -94,6 +95,12 @@ async fn a_text_is_found_in_a_file_that_has_no_parser() {
         ),
         // One that has a parser and is in a directory that is not indexed.
         (".github/scripts/check.py", b"NEEDLE = 2\n"),
+        // One that no parser reads, for two letters in Latin-1 (#188).
+        // That it has a key in it is no reason to say that there is no NEEDLE.
+        (
+            "src/Old.java",
+            b"class Old {} // gr\xfc\xdfe NEEDLE\n/*\n-----BEGIN PRIVATE KEY-----\n*/\n",
+        ),
         // PowerShell writes this.
         ("notes.txt", b"\xff\xfeN\0E\0E\0D\0L\0E\0"),
     ]);
@@ -112,6 +119,8 @@ async fn a_text_is_found_in_a_file_that_has_no_parser() {
         "keys.md:1",
         "notes.txt:1",
         "pom.xml:2",
+        "secrets.example.yaml:1",
+        "src/Old.java:1",
     ];
     assert_eq!(ws.places("NEEDLE").await, expected);
     let pattern = json!({"query": "class_name N[A-Z]+", "mode": "regex"});
@@ -121,8 +130,17 @@ async fn a_text_is_found_in_a_file_that_has_no_parser() {
     std::fs::write(ws.0.join("pom.xml"), "<project/>\n").unwrap();
     std::fs::write(ws.0.join("new.md"), "a NEEDLE\n").unwrap();
     std::fs::remove_file(ws.0.join("Dockerfile")).unwrap();
+    // Its symbols are kept when it can no longer be read, and its old text is not what it says.
+    std::fs::write(ws.0.join("src/gate.py"), b"# \xfc\nNEEDLE = 1\n").unwrap();
     let places = ws.places("NEEDLE").await;
-    assert!(places.contains(&"new.md:1".to_string()), "{places:?}");
+    for (place, is_there) in [
+        ("new.md:1", true),
+        ("src/gate.py:2", true),
+        ("src/gate.py:1", false),
+    ] {
+        let is_named = places.contains(&place.to_string());
+        assert_eq!(is_named, is_there, "{place}: {places:?}");
+    }
     assert_eq!(places.len(), expected.len() - 1, "{places:?}");
 }
 
@@ -153,6 +171,11 @@ async fn an_answer_of_nothing_says_what_was_not_looked_at() {
         (".env-prod", b"KEY=NEEDLE\n"),
         // A scan reads each .json, and a search does not say what is in this one.
         ("credentials.json", b"{\"key\": \"NEEDLE\"}\n"),
+        ("infra/secrets.json", b"{\"key\": \"NEEDLE\"}\n"),
+        ("infra/Secrets.toml", b"key = \"NEEDLE\"\n"),
+        ("infra/secret.yaml", b"key: NEEDLE\n"),
+        ("infra/credentials.yml", b"key: NEEDLE\n"),
+        ("infra/secrets.prod.yaml", b"key: NEEDLE\n"),
         (
             ".cargo/config.toml",
             b"[registries.own]\ntoken = \"NEEDLE\"\n",
@@ -215,6 +238,61 @@ async fn an_answer_of_nothing_says_what_was_not_looked_at() {
         assert!(left_out.contains(named), "{named} is not in {left_out}");
     }
     assert_eq!(answer["too_large"], json!(["dump.sql"]), "{answer}");
+}
+
+/// Who renames something goes by the places that an answer has. With one match in it, nothing
+/// said that `.claude/rules` and a file with a key had not been looked at.
+#[tokio::test]
+async fn an_answer_with_matches_names_what_was_left_out() {
+    let key = b"-----BEGIN PRIVATE KEY-----\nNEEDLE\n";
+    let ws = Workspace::new(&[
+        ("src/gate.py", b"NEEDLE = 1\n"),
+        (".claude/rules/gate.md", b"NEEDLE\n"),
+        ("a/vendor/x.txt", b"NEEDLE\n"),
+        ("b/vendor/x.txt", b"NEEDLE\n"),
+        (".env", b"KEY=NEEDLE\n"),
+        ("credentials.json", b"{\"key\": \"NEEDLE\"}\n"),
+        ("setup.sh", key),
+        // The tree says itself that these are no part of it.
+        (".gitignore", b".venv/\nlocal.key\n"),
+        (".venv/x.txt", b"NEEDLE\n"),
+        ("local.key", b"NEEDLE\n"),
+    ]);
+    let answer = ws.search(json!({"query": "NEEDLE"})).await;
+    assert_eq!(answer["matches_count"], 1, "{answer}");
+    let directories = &answer["directories_not_searched"];
+    assert_eq!(directories, &json!(["vendor", ".claude"]), "{answer}");
+    let withheld = json!([".env", "credentials.json", "setup.sh"]);
+    assert_eq!(answer["withheld_files"], withheld, "{answer}");
+
+    // One of many is as good as all of them.
+    for n in 0..30 {
+        std::fs::write(ws.0.join(format!("{n:02}.pem")), key).unwrap();
+    }
+    let answer = ws.search(json!({"query": "NEEDLE"})).await;
+    let withheld = answer["withheld_files"].as_array().expect("named");
+    assert_eq!(withheld.len(), 21, "{answer}");
+    assert_eq!(withheld[20], "and 13 more", "{answer}");
+
+    let ws = Workspace::new(&[("a.py", b"NEEDLE = 1\n")]);
+    let answer = ws.search(json!({"query": "NEEDLE"})).await;
+    for nothing in ["directories_not_searched", "withheld_files"] {
+        assert!(answer.get(nothing).is_none(), "{answer}");
+    }
+}
+
+/// A search goes line by line, so a text of two lines was never found.
+#[tokio::test]
+async fn a_text_of_several_lines_is_refused() {
+    let ws = Workspace::new(&[("a.py", b"x = 1\ny = 2\n")]);
+    let answer = ws.search(json!({"query": "x = 1\ny = 2"})).await;
+    let why = answer["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{answer}"));
+    assert!(why.contains("line"), "{why}");
+    let nothing = ws.search(json!({"query": "1\\ny", "mode": "regex"})).await;
+    let left_out = nothing["not_searched"].as_str().expect("said");
+    assert!(left_out.contains("more than one line"), "{left_out}");
 }
 
 /// Twenty matches of twenty and twenty of five hundred looked the same.
@@ -320,4 +398,12 @@ async fn a_link_is_no_way_to_a_file_that_is_left_out() {
     let nothing = ws.search(json!({"query": "NOTHING"})).await;
     let left_out = nothing["not_searched"].as_str().expect("said");
     assert!(left_out.contains("links"), "{left_out}");
+    // A name that makes code of a secret is left out, and said to be.
+    let mut withheld = vec![".cargo/config.toml", ".env", "robot.json"];
+    if cfg!(unix) {
+        withheld.extend(["local.py", "robot.py", "settings.py", "token.py"]);
+        withheld.sort();
+    }
+    assert_eq!(nothing["withheld_files"], json!(withheld), "{nothing}");
+    assert_eq!(nothing["directories_not_searched"], json!([".secrets"]));
 }

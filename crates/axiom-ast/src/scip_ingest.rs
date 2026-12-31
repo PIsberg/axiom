@@ -266,8 +266,7 @@ impl AstIndex {
                     parsers: String::new(),
                     files: read,
                     seen: Vec::new(),
-                    others: Vec::new(),
-                    not_searched: Default::default(),
+                    rest: Default::default(),
                     outside: false,
                 },
             );

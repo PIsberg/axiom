@@ -168,15 +168,15 @@ which 10,312 are tests.
 
 The latencies above are from 2026-12-24, apart from the search. The blast-radius figures were taken again after
 the parsers had been rewritten, on newer commits of both trees: 3,398 files and 11,427
-tests in Tree A on 2026-12-29, 178 files and 786 tests in Tree B on 2026-12-30. They come from
+tests in Tree A on 2026-12-29, 178 files and 789 tests in Tree B on 2026-12-31. They come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
 which asks a running server about each non-test symbol in turn. Its output on
 this repository, at depth 1:
 
 ```text
-suite             786 tests
-non-test symbols  2439
-reach >= 1 test   615 of 2439 asked
+suite             789 tests
+non-test symbols  2450
+reach >= 1 test   617 of 2450 asked
 tests selected    mean 6.2, median 3, max 124
 pruned            mean 99.2%, median 99.6%
 mean Jaccard      0.00
@@ -193,7 +193,7 @@ tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
 The two trees together show how the value scales: a median of 99.6% pruned on a
-786-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
+789-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -389,7 +389,7 @@ For Claude Code, Cursor and custom agents:
 | `axiom_run_tests` | Runs the project's own test command and records the outcome as an `executed` verification, or `NO_TESTS_RAN` when it ran none |
 | `axiom_record_verification` | Records a check an agent ran elsewhere, as a `reported` verification |
 | `axiom_attest_commit` | Writes a sealed, chained provenance record against a check that passed |
-| `axiom_search_regex` | Literal and regex search over the text of every file in the tree, source or not. An answer without a match names what was not searched |
+| `axiom_search_regex` | Literal and regex search over the text of every file in the tree, source or not. The answer names the directories and files that were left out |
 
 `declared_tools_are_dispatched.rs` pins this set, so a tool that is declared but
 not dispatched fails the build rather than failing at call time.
@@ -431,9 +431,9 @@ for the other.
 
 ## Running Tests
 
-The suite is 786 test functions across 107 integration test files. 43 of those
+The suite is 789 test functions across 107 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 781 of the 786: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+Windows runs 784 of the 789: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
 `execve` race that has no Windows equivalent, so its three compile to nothing there, and
 two tests about files behind a symbolic link are for Unix alone.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is
