@@ -2035,7 +2035,7 @@ impl AstIndex {
             })
             .collect();
         let without_parser = search::kinds(&rest.others);
-        let source = Source {
+        let mut source = Source {
             scip: false,
             parsers: PARSERS.to_string(),
             files: listed
@@ -2044,9 +2044,10 @@ impl AstIndex {
                 .map(|(file, text)| (file.key.clone(), digest(text.as_deref())))
                 .collect(),
             seen: listed.clone(),
-            rest,
+            rest: Default::default(),
             outside: false,
         };
+        source.keep(&listed, rest);
         let mut files: Vec<(String, String)> = Vec::new();
         let mut unread = Vec::new();
         for (file, text) in listed.iter().zip(texts) {
@@ -2887,7 +2888,7 @@ impl AstIndex {
             Some(trees) => {
                 for (root, source) in trees.iter_mut().filter(|(_, tree)| !tree.outside) {
                     let listing = source.list(root).unwrap_or_default();
-                    source.rest = listing.rest;
+                    source.keep(&listing.files, listing.rest);
                     let mut files = listing.files;
                     files.retain(|file| source.files.contains_key(&file.key));
                     if source.scip {

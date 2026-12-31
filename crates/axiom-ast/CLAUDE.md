@@ -1,7 +1,7 @@
 # axiom-ast
 
 The indexer: parsers, the symbol graph, blast radius, Zoekt search, disk I/O, SCIP ingestion.
-`src/lib.rs` is 3,855 lines as of 2026-12-31 and holds several indexes that must stay in
+`src/lib.rs` is 3,856 lines as of 2026-12-31 and holds several indexes that must stay in
 agreement: `nodes` (symbol to `AstNode`), `reverse_deps` (symbol to dependents), and the
 type hierarchy and injection tables. Anything that inserts into one usually has to update the others.
 What only serves to work out edges at the end of a scan (`extents`, `jvm_files`, `pending_refs`) is not saved.
@@ -766,8 +766,9 @@ made from has no such list, and then `Found::not_searched` says that as well.
 **An answer with matches is taken for all there are**, so it names what this tree has and was not searched. On 2026-12-31
 a search was compared with `git grep` for 60 words in each of five clones: 0.8 to 5.0% of the lines were missing, nearly
 all in `.claude`, `.specify` and the like, and no answer said so. `Rest::passed_over` and `Rest::secrets` come from the
-walk, and `Unread::Secret` from the reading. **Code that is not UTF-8 has no symbols and is searched**: `Source::unread`
-names it, and an old text of it in the trigram index does not count.
+walk, and `Unread::Secret` from the reading. **Code that is not UTF-8 has no symbols and is searched**: `Rest::unread`
+names it, and an old text of it in the trigram index does not count. It has what the walk came by, and not what the index
+says has no text: as #203 was merged, an index that called `../../key` a file without text got it read.
 
 **A file with a secret is not searched, by any name.** An agent that may not open `.env` may still search. What was left
 open on the way there (2026-12-30), each with a case in `axiom-core/tests/search_reads_every_text_file.rs`:

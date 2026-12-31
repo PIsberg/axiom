@@ -292,12 +292,20 @@ impl AstIndex {
 }
 
 impl Source {
-    /// The keys of the files that were not readable as text.
-    pub fn unread(&self) -> impl Iterator<Item = &String> {
-        let files = self.files.iter();
-        files
-            .filter(|(_, hash)| hash.is_empty())
-            .map(|(key, _)| key)
+    /// Keep what a look at the tree found: these source files, and the rest. Which of them have
+    /// no text is asked of those that the walk came by, and not of the index. That can come with
+    /// a clone, and one that names a file is no reason to read it.
+    pub fn keep(&mut self, listed: &[SourceFile], rest: Rest) {
+        self.rest = rest;
+        // An indexer's files are looked up by the names that the index has.
+        if self.scip {
+            return;
+        }
+        let has_no_text = |key: &&String| self.files.get(*key).is_some_and(|it| it.is_empty());
+        let is_searched = |key: &&String| !self.rest.not_searched.contains(*key);
+        let keys = listed.iter().map(|file| &file.key);
+        let unread = keys.filter(has_no_text).filter(is_searched).cloned();
+        self.rest.unread = unread.collect();
     }
 
     /// The files of this tree as they are now.
@@ -326,7 +334,7 @@ impl Source {
         let Listing {
             files: now, rest, ..
         } = self.list(root)?;
-        self.rest = rest;
+        self.keep(&now, rest);
         // All of them, since one that was gone before the index was loaded has
         // not been seen and is not there now either.
         if now == self.seen && now.len() == self.files.len() {

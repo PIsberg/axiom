@@ -549,7 +549,14 @@ fn a_document_named_for_a_secret_is_not_read() {
 /// symbol, of which a query gives the text.
 #[test]
 fn a_saved_index_that_names_a_secret_does_not_get_it() {
-    let (dir, names) = tree_with_secrets("saved-secret");
+    let (dir, mut names) = tree_with_secrets("saved-secret");
+    let outside = std::env::temp_dir().join(format!("axiom-outside-{}.txt", std::process::id()));
+    std::fs::write(&outside, "NEEDLE\n").expect("write");
+    let above = format!("../{}", outside.file_name().unwrap().to_string_lossy());
+    let outright = outside.to_string_lossy().replace('\\', "/");
+    names.extend([above.as_str(), outright.as_str()]);
+    // One that has no text for a parser, and is in the tree.
+    std::fs::write(dir.join("Old.java"), b"class Old {} // NEEDLE \xfc\n").expect("write");
     let path = dir.join(".axiom/index.json");
     let index = AstIndex::new();
     index.scan_directory(&dir).expect("scan");
@@ -560,9 +567,10 @@ fn a_saved_index_that_names_a_secret_does_not_get_it() {
 
     let mut old = saved.clone();
     old.as_object_mut().unwrap().remove("sources");
+    let mut of_a_scan = saved.clone();
     let mut of_an_indexer = saved;
     of_an_indexer["sources"]["."]["scip"] = true.into();
-    for index in [&mut old, &mut of_an_indexer] {
+    for index in [&mut old, &mut of_a_scan, &mut of_an_indexer] {
         for name in &names {
             let symbol = format!("in {name}");
             index["file_to_symbols"][name] = serde_json::json!([symbol]);
@@ -571,10 +579,28 @@ fn a_saved_index_that_names_a_secret_does_not_get_it() {
             index["nodes"][symbol] = node;
         }
     }
-    for name in &names {
-        of_an_indexer["sources"]["."]["files"][name] = "0".into();
+    // Nothing for a hash says that the file has no text that a parser can read.
+    let without_text = [&of_a_scan, &of_an_indexer].map(|index| {
+        let mut index = index.clone();
+        for name in &names {
+            index["sources"]["."]["files"][name] = "".into();
+        }
+        index
+    });
+    for index in [&mut of_a_scan, &mut of_an_indexer] {
+        for name in &names {
+            index["sources"]["."]["files"][name] = "0".into();
+        }
     }
-    let answers = [old, of_an_indexer].map(|named| {
+    let [no_text_scanned, no_text_indexed] = without_text;
+    let all = [
+        old,
+        of_a_scan,
+        of_an_indexer,
+        no_text_scanned,
+        no_text_indexed,
+    ];
+    let answers = all.map(|named| {
         std::fs::write(&path, named.to_string()).expect("write");
         let index = AstIndex::load_from_disk(&path).expect("load");
         assert!(index.get_symbol("in .env").is_some(), "the fixture");
@@ -586,8 +612,10 @@ fn a_saved_index_that_names_a_secret_does_not_get_it() {
         (places(&index, "NEEDLE"), reached)
     });
     // Whoever looks at the tree finds the one without a parser as well.
-    let expected = [vec!["Gate.java"], vec!["Gate.java", "Gate.cs"]];
+    let looked = || vec!["Gate.java", "Gate.cs", "Old.java"];
+    let expected = [vec!["Gate.java"], looked(), looked(), looked(), looked()];
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&outside);
     for ((found, reached), expected) in answers.into_iter().zip(expected) {
         assert_eq!(found, expected);
         assert_eq!(reached, [""; 0]);
