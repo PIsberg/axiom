@@ -8,7 +8,7 @@
 //! So a call can name the directory it is made from, in `workspace`. The checkout around that
 //! gets a server of its own in here, with its own index, ledger and lock.
 
-use crate::mcp::{AxiomMcpServer, workspace_around};
+use crate::mcp::{AxiomMcpServer, required_str, workspace_around};
 use axiom_ast::real_path;
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -144,12 +144,15 @@ fn meant(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Whether a call changes files, or says something about them that the caller acts on without
-/// a look at them.
+/// Whether a call changes files, or says something about them that the caller, or who reads the
+/// ledger later, acts on without a look at them.
 fn is_sensitive(tool: &str, args: &Value) -> bool {
     match tool {
         "axiom_apply_mutation" => args.get("write_source") == Some(&json!(true)),
-        "axiom_run_tests" | "axiom_affected_tests" => true,
+        "axiom_run_tests"
+        | "axiom_affected_tests"
+        | "axiom_record_verification"
+        | "axiom_attest_commit" => true,
         _ => false,
     }
 }
@@ -168,13 +171,13 @@ impl AxiomMcpServer {
         real_path(self.axiom_dir().parent().unwrap_or(Path::new(".")))
     }
 
-    /// The checkout that a call is about, or the answer to one that does not say it and has to.
-    pub(crate) fn place_of(
-        &self,
-        tool: &str,
-        args: &Value,
-        workspace: Option<&str>,
-    ) -> Result<Place, Value> {
+    /// The checkout that a call is about, by its `workspace`, or the answer to one that does not
+    /// say it and has to. The same goes for a prompt and a resource, which are no tool.
+    pub(crate) fn place_of(&self, tool: &str, args: &Value) -> Result<Place, Value> {
+        let workspace = match args.get("workspace") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(required_str(args, "workspace").map_err(|e| json!({ "error": e }))?),
+        };
         let own = self.workspace();
         let own_top = top_of(&own);
         let checkouts = own_top.as_deref().map(Checkouts::with);
@@ -257,8 +260,8 @@ impl AxiomMcpServer {
         })
     }
 
-    /// Put `workspace` into the schema of each tool. An agent goes by what it is shown, and a
-    /// subagent is not shown the instructions of the server.
+    /// Put `workspace` into the schema of each tool and the arguments of each prompt. An agent
+    /// goes by what it is shown, and a subagent is not shown the instructions of the server.
     pub(crate) fn with_workspace(&self, mut listed: Value) -> Value {
         let about = format!(
             "The directory you work in, as an absolute path. Send it when that is in another git worktree of this repository than {}, where this server was started.",
@@ -267,6 +270,13 @@ impl AxiomMcpServer {
         for tool in listed["tools"].as_array_mut().into_iter().flatten() {
             tool["inputSchema"]["properties"]["workspace"] =
                 json!({ "type": "string", "description": about });
+        }
+        for prompt in listed["prompts"].as_array_mut().into_iter().flatten() {
+            let arguments = prompt["arguments"].as_array_mut();
+            arguments.into_iter().for_each(|arguments| {
+                arguments
+                    .push(json!({ "name": "workspace", "description": about, "required": false }));
+            });
         }
         listed
     }

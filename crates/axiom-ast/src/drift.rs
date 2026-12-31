@@ -4,10 +4,10 @@
 //! hash of every file it read, so that it can say which have changed since, and
 //! a scan of those trees is what brings it up to date.
 
-use crate::sources::{Listing, SourceFile, files_named, goes_into, source_files, source_in};
+use crate::sources::{Listing, Rest, SourceFile, files_named, goes_into, source_files, source_in};
 use crate::{AstIndex, write_in_key_order};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -30,13 +30,9 @@ pub(crate) struct Source {
     /// compared, which is what makes asking again cheap.
     #[serde(skip)]
     pub seen: Vec<SourceFile>,
-    /// The keys of what else there was in the tree at the last look, which is searched and
-    /// not indexed.
+    /// What else there was in the tree at the last look, which is searched and not indexed.
     #[serde(skip)]
-    pub others: Vec<String>,
-    /// The keys of those files that a search passes over, at the last look.
-    #[serde(skip)]
-    pub not_searched: BTreeSet<String>,
+    pub rest: Rest,
     /// Whether a saved index named a tree outside the workspace it is in.
     #[serde(skip)]
     pub outside: bool,
@@ -296,6 +292,14 @@ impl AstIndex {
 }
 
 impl Source {
+    /// The keys of the files that were not readable as text.
+    pub fn unread(&self) -> impl Iterator<Item = &String> {
+        let files = self.files.iter();
+        files
+            .filter(|(_, hash)| hash.is_empty())
+            .map(|(key, _)| key)
+    }
+
     /// The files of this tree as they are now.
     pub fn list(&self, root: &Path) -> std::io::Result<Listing> {
         if self.scip {
@@ -320,13 +324,9 @@ impl Source {
             ));
         }
         let Listing {
-            files: now,
-            others,
-            not_searched,
-            ..
+            files: now, rest, ..
         } = self.list(root)?;
-        self.others = others;
-        self.not_searched = not_searched;
+        self.rest = rest;
         // All of them, since one that was gone before the index was loaded has
         // not been seen and is not there now either.
         if now == self.seen && now.len() == self.files.len() {

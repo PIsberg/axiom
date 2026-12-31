@@ -5,7 +5,7 @@ use crate::drift::{real_path, stays_below_root, without_prefix};
 use ignore::WalkState;
 use rayon::prelude::*;
 use std::cell::LazyCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -27,10 +27,22 @@ pub struct Listing {
     pub files: Vec<SourceFile>,
     /// The links that lead out of the tree, which are not followed.
     pub links_out: Vec<String>,
-    /// The keys of what else is there, sorted. A search for text reads it, and nothing else.
+    pub rest: Rest,
+}
+
+/// What a tree has beside its source. A search for text goes by it, and nothing else.
+#[derive(Debug, Clone, Default)]
+pub struct Rest {
+    /// The keys of the other files, sorted.
     pub others: Vec<String>,
-    /// Those of `files` that a search passes over: a link leads to them, and they are no code.
+    /// The source files that a search passes over: a link leads to them, and they are no code.
     pub not_searched: BTreeSet<String>,
+    /// The directories that the walk passes over for what they are called, by name and with how
+    /// many there are. What `.gitignore` names is no part of the tree, and not in here.
+    pub passed_over: BTreeMap<String, usize>,
+    /// The keys of the files that nothing reads, for the secret that their name or the one behind
+    /// a link says they hold.
+    pub secrets: Vec<String>,
 }
 
 /// Where the file `key` names is, if that is in the tree at `root`. A key can
@@ -75,11 +87,18 @@ pub(crate) fn source_in(path: &Path) -> Option<String> {
 /// A file with more in it than this is not read for a question.
 const LARGEST: u64 = 8 << 20;
 
-/// That a file is text and more than anybody waits for.
-pub(crate) struct TooLarge;
+/// Why a file that is text is not read.
+pub(crate) enum Unread {
+    /// It is more than anybody waits for.
+    TooLarge,
+    Secret,
+}
 
 /// The text of a file of any kind. Nothing when it has none, as a picture, or is gone.
-pub(crate) fn text_of_any(path: &Path) -> Option<Result<String, TooLarge>> {
+pub(crate) fn text_of_any(key: &str, path: &Path) -> Option<Result<String, Unread>> {
+    if holds_a_secret(key) {
+        return Some(Err(Unread::Secret));
+    }
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let mut bytes = Vec::new();
@@ -90,12 +109,15 @@ pub(crate) fn text_of_any(path: &Path) -> Option<Result<String, TooLarge>> {
         return None;
     }
     if len > LARGEST {
-        return Some(Err(TooLarge));
+        return Some(Err(Unread::TooLarge));
     }
     file.read_to_end(&mut bytes).ok()?;
     let lossy = String::from_utf8_lossy(&bytes).into_owned();
     let text = decoded(bytes).unwrap_or(lossy);
-    (!has_a_secret_in_it(path, &text)).then_some(Ok(text))
+    if !is_code(path) && has_a_secret_in_it(path, &text) {
+        return Some(Err(Unread::Secret));
+    }
+    Some(Ok(text))
 }
 
 /// Whether a text has a private key in it, whatever its file is called, or a file of cargo a
@@ -310,16 +332,15 @@ pub(crate) fn holds_a_secret(key: &str) -> bool {
         ".yarnrc",
         ".yarnrc.yml",
         "credentials",
-        "credentials.json",
-        "credentials.toml",
         "id_dsa",
         "id_ecdsa",
         "id_ed25519",
         "id_rsa",
         "kubeconfig",
-        "secrets.yaml",
-        "secrets.yml",
     ];
+    // In each format that a program is given its settings in.
+    const STEMS: &[&str] = &["credentials", "secret", "secrets"];
+    const FORMATS: &[&str] = &["json", "toml", "yaml", "yml"];
     const KINDS: &[&str] = &[".env", ".kdbx", ".key", ".p8", ".pem", ".ppk"];
     // With something behind it as well, as in `terraform.tfstate.backup`.
     const PARTS: &[&str] = &[".tfstate", ".tfvars"];
@@ -327,8 +348,16 @@ pub(crate) fn holds_a_secret(key: &str) -> bool {
     let key = key.to_lowercase();
     let name = key.rsplit('/').next().unwrap_or(&key);
     let ends_in = |ends: &[&str]| ends.iter().any(|end| name.ends_with(end));
+    // `secrets.prod.yaml` is one, and `secrets.example.yaml` shows how one is written.
+    let is_of_settings = name.split('.').next().is_some_and(|it| STEMS.contains(&it))
+        && name
+            .rsplit('.')
+            .next()
+            .is_some_and(|it| FORMATS.contains(&it))
+        && !SHOWS_HOW.iter().any(|how| name.contains(how));
     let is_of_a_family = name.starts_with(".env") || PARTS.iter().any(|part| name.contains(part));
     NAMES.contains(&name)
+        || is_of_settings
         || ends_in(KINDS)
         || is_of_a_family && !ends_in(SHOWS_HOW)
         || key.ends_with(".mvn/settings.xml")
@@ -393,7 +422,7 @@ pub(crate) fn may_be_read(
 pub(crate) fn walked(root: &Path) -> HashSet<String> {
     let listing = source_files(root).unwrap_or_default();
     let files = listing.files.into_iter().map(|file| file.key);
-    files.chain(listing.others).collect()
+    files.chain(listing.rest.others).collect()
 }
 
 /// Whether the walk goes into a directory with this name and path, unless it is a linked
@@ -515,19 +544,29 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
     // To ask each directory whether it is one took more time than all the rest: 140 ms of
     // 400 for each request, in a tree with 5,500 directories.
     let worktrees = said_worktrees(root);
+    let passed_over = Arc::new(Mutex::new(BTreeMap::new()));
+    let passes = passed_over.clone();
     let walk = walk_of(root)
         .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
             let name = entry.file_name().to_string_lossy();
-            let is_searched = SEARCHED_DIRS.contains(&name.as_ref());
-            entry.depth() == 0
-                || (is_searched || !is_passed_over(&below, entry))
-                    && !(worktrees.contains(entry.path()) && is_linked_worktree(entry.path()))
-                    && !leads_out(entry)
+            if !SEARCHED_DIRS.contains(&name.as_ref()) && is_passed_over(&below, entry) {
+                // What git and axiom keep is not the project's.
+                if name != ".git" && name != ".axiom" {
+                    *passes.lock().unwrap().entry(name.into_owned()).or_default() += 1;
+                }
+                return false;
+            }
+            !(worktrees.contains(entry.path()) && is_linked_worktree(entry.path()))
+                && !leads_out(entry)
         })
         .build_parallel();
 
     let files = Mutex::new(Vec::new());
     let others = Mutex::new(Vec::new());
+    let secrets = Mutex::new(Vec::new());
     let failed = Mutex::new(None);
     walk.run(|| {
         Box::new(|entry| {
@@ -537,8 +576,10 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
                     let key = AstIndex::key_under_root(root, entry.path());
                     if is_source(entry.path()) && !is_only_searched(&key) {
                         files.lock().unwrap().extend(source_file(key, &entry));
-                    } else if !holds_a_secret(&key) {
-                        others.lock().unwrap().push(key);
+                    } else {
+                        let is_secret = holds_a_secret(&key);
+                        let to = if is_secret { &secrets } else { &others };
+                        to.lock().unwrap().push(key);
                     }
                 }
                 Err(e) => match e.io_error().map(std::io::Error::kind) {
@@ -573,7 +614,9 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
     let mut files: Vec<SourceFile> = files.into_inner().unwrap();
     files.retain(|file| !is_at_or_below(&file.key, &worktrees));
     others.retain(|key| !is_at_or_below(key, &worktrees));
-    let secrets: HashSet<String> = {
+    let mut secrets: Vec<String> = secrets.into_inner().unwrap();
+    secrets.retain(|key| !is_at_or_below(key, &worktrees) && !is_behind_a_link(key));
+    let renamed: HashSet<String> = {
         let real_root = real_path(root);
         // In a directory that is a link a file has its own name still.
         let is_renamed = |file: &&SourceFile| is_code(&file.path) && links_in.contains(&file.key);
@@ -585,11 +628,13 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
             as_it_is(&real_root, &file.path)
                 .is_none_or(|(real, key)| is_a_secret(&real, &key, |key| all.contains(key)))
         };
-        let secrets = files.iter().filter(is_renamed).filter(is_secret);
-        secrets.map(|file| file.key.clone()).collect()
+        let renamed = files.iter().filter(is_renamed).filter(is_secret);
+        renamed.map(|file| file.key.clone()).collect()
     };
-    files.retain(|file| !secrets.contains(&file.key));
+    files.retain(|file| !renamed.contains(&file.key));
     files.sort();
+    secrets.extend(renamed);
+    secrets.sort();
     // Under its own name it is there as well, unless that is one that is not searched.
     others.retain(|key| !is_behind_a_link(key));
     others.sort();
@@ -598,11 +643,16 @@ pub fn source_files(root: &Path) -> std::io::Result<Listing> {
         .filter(|file| !is_code(&file.path) && is_behind_a_link(&file.key))
         .map(|file| file.key.clone())
         .collect();
+    let passed_over = std::mem::take(&mut *passed_over.lock().unwrap());
     Ok(Listing {
         files,
         links_out,
-        others,
-        not_searched,
+        rest: Rest {
+            others,
+            not_searched,
+            passed_over,
+            secrets,
+        },
     })
 }
 

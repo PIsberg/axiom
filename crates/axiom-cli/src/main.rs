@@ -1415,8 +1415,14 @@ async fn main() -> Result<()> {
                 println!("  {} files were searched.", found.files);
                 println!("  Not searched: {}.", found.not_searched);
             }
-            if !found.too_large.is_empty() {
-                println!("  Too large to be read: {}", found.too_large.join(", "));
+            for (why, left_out) in [
+                ("Too large to be read", found.too_large),
+                ("Not searched, for a secret in it", found.withheld),
+                ("Directories not searched", found.directories),
+            ] {
+                if !left_out.is_empty() {
+                    println!("  {why}: {}", left_out.join(", "));
+                }
             }
             for m in found.matches {
                 match m.line_number {

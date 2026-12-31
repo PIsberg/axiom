@@ -2008,8 +2008,7 @@ impl AstIndex {
         let Listing {
             files: mut listed,
             links_out,
-            others,
-            not_searched,
+            rest,
         } = source_files(&abs_root)?;
         if let Some(was) = was {
             listed.retain(|file| !was.contains_key(&file.key));
@@ -2035,7 +2034,7 @@ impl AstIndex {
                 None => sources::source_in(&file.path),
             })
             .collect();
-        let without_parser = search::kinds(&others);
+        let without_parser = search::kinds(&rest.others);
         let source = Source {
             scip: false,
             parsers: PARSERS.to_string(),
@@ -2045,8 +2044,7 @@ impl AstIndex {
                 .map(|(file, text)| (file.key.clone(), digest(text.as_deref())))
                 .collect(),
             seen: listed.clone(),
-            others,
-            not_searched,
+            rest,
             outside: false,
         };
         let mut files: Vec<(String, String)> = Vec::new();
@@ -2889,8 +2887,7 @@ impl AstIndex {
             Some(trees) => {
                 for (root, source) in trees.iter_mut().filter(|(_, tree)| !tree.outside) {
                     let listing = source.list(root).unwrap_or_default();
-                    source.others = listing.others;
-                    source.not_searched = listing.not_searched;
+                    source.rest = listing.rest;
                     let mut files = listing.files;
                     files.retain(|file| source.files.contains_key(&file.key));
                     if source.scip {

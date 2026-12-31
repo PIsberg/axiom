@@ -410,7 +410,7 @@ fn json_type_of(value: &Value) -> &'static str {
 ///
 /// Defaulting a missing argument to "" turned a malformed request into a lookup
 /// for the empty string, which used to match every symbol.
-fn required_str<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
+pub(crate) fn required_str<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
     match args.get(name) {
         None => Err(format!("{name} is required")),
         Some(Value::String(s)) if s.trim().is_empty() => Err(format!("{name} must not be blank")),
@@ -420,6 +420,15 @@ fn required_str<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
             json_type_of(other)
         )),
     }
+}
+
+/// The first of these names, and how many more there are.
+fn first_of(mut names: Vec<String>) -> Value {
+    const SHOWN: usize = 20;
+    let more = names.len().saturating_sub(SHOWN);
+    names.truncate(SHOWN);
+    names.extend((more > 0).then(|| format!("and {more} more")));
+    json!(names)
 }
 
 /// Read a required argument that is stored and later shown as one line.
@@ -1235,7 +1244,7 @@ impl AxiomMcpServer {
             "prompts/list" => JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
                 id,
-                result: Some(json!({ "prompts": Self::declared_prompts() })),
+                result: Some(self.with_workspace(json!({ "prompts": Self::declared_prompts() }))),
                 error: None,
             },
 
@@ -1376,7 +1385,7 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_search_regex",
-                            "description": "Search the text of every file in the repository, whatever language or format it is in, falling back to symbol names. Literal by default; set mode=regex for a pattern. more_matches says that there are more than max_results. An answer without a match says in not_searched which files were left out, such as those that .gitignore names. too_large names files of more than 8 MB that were not read. line_content is cut around the match when a line is long.",
+                            "description": "Search the text of the files in the repository, whatever language or format they are in, falling back to symbol names. It goes line by line. Literal by default; set mode=regex for a pattern. more_matches says that there are more than max_results. What was left out is named, so look there with another tool before you take the matches for all there are: directories_not_searched has the names of hidden directories such as .claude, of dependencies and of build output, withheld_files the files with a secret in them, and too_large those of more than 8 MB. An answer without a match says in not_searched what else is left out, such as what .gitignore names. line_content is cut around the match when a line is long.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -1467,8 +1476,12 @@ impl AxiomMcpServer {
     fn handle_resource_read(&self, uri: &str) -> Result<Value, String> {
         let stale = self.catch_up()?;
         let mut answer = self.resource(uri)?;
-        if let (Some(stale), Some(answer)) = (stale, answer.as_object_mut()) {
-            answer.insert("index_stale".to_string(), stale);
+        // It has no arguments to name a checkout in, so it says which one it is about.
+        let place = self.place_of(uri, &Value::Null);
+        let named = place.ok().and_then(|place| place.named);
+        if let Some(answer) = answer.as_object_mut() {
+            answer.extend(stale.map(|stale| ("index_stale".to_string(), stale)));
+            answer.extend(named.map(|named| ("workspace".to_string(), json!(named))));
         }
         Ok(answer)
     }
@@ -1664,12 +1677,23 @@ impl AxiomMcpServer {
     }
 
     fn handle_prompt_get(&self, name: &str, args: &Value) -> Result<Value, String> {
-        let stale = self.catch_up()?;
-        let mut prompt = self.prompt(name, args)?;
-        if let (Some(stale), Some(Value::String(text))) =
-            (stale, prompt.pointer_mut("/messages/0/content/text"))
-        {
-            text.push_str(&format!("\n\n### Index is stale:\n{stale}"));
+        let place = self.place_of(name, args);
+        let place = place.map_err(|refused| match &refused["error"] {
+            Value::String(why) => why.clone(),
+            _ => refused.to_string(),
+        })?;
+        let server = place.server.as_deref().unwrap_or(self);
+        let stale = server.catch_up()?;
+        let mut prompt = server.prompt(name, args)?;
+        if let Some(Value::String(text)) = prompt.pointer_mut("/messages/0/content/text") {
+            if let Some(named) = place.named {
+                text.push_str(&format!(
+                    "\n\n### Checkout:\n{named}\nSend it as workspace with each call."
+                ));
+            }
+            if let Some(stale) = stale {
+                text.push_str(&format!("\n\n### Index is stale:\n{stale}"));
+            }
         }
         Ok(prompt)
     }
@@ -1802,14 +1826,7 @@ impl AxiomMcpServer {
 
     /// Run a tool in the checkout that the call is about.
     async fn execute_tool(&self, tool_name: &str, args: Value) -> Result<Value> {
-        let workspace = match args.get("workspace") {
-            None | Some(Value::Null) => None,
-            Some(_) => match required_str(&args, "workspace") {
-                Ok(workspace) => Some(workspace),
-                Err(e) => return Ok(json!({ "error": e })),
-            },
-        };
-        let place = match self.place_of(tool_name, &args, workspace) {
+        let place = match self.place_of(tool_name, &args) {
             Ok(place) => place,
             Err(refused) => return Ok(refused),
         };
@@ -2421,8 +2438,14 @@ impl AxiomMcpServer {
                     answer["searched_files"] = json!(found.files);
                     answer["not_searched"] = json!(found.not_searched);
                 }
-                if !found.too_large.is_empty() {
-                    answer["too_large"] = json!(found.too_large);
+                for (name, left_out) in [
+                    ("too_large", found.too_large),
+                    ("withheld_files", found.withheld),
+                    ("directories_not_searched", found.directories),
+                ] {
+                    if !left_out.is_empty() {
+                        answer[name] = first_of(left_out);
+                    }
                 }
                 Ok(answer)
             }

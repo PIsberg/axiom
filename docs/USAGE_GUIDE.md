@@ -114,15 +114,18 @@ command run of its own.
 While the repository has more than one checkout, each answer has a `workspace` with the one that
 it is about. Look at it before you act on the answer. In a server that was started in the main
 checkout, a call without `workspace` is then refused where the wrong checkout would do harm:
-`axiom_apply_mutation` with `write_source`, `axiom_run_tests` and `axiom_affected_tests`. The
-refusal has the checkouts in `workspaces`, and nothing was done. To work in the main checkout,
-name that one. A directory that is in no checkout of the repository is refused as well, and
+`axiom_apply_mutation` with `write_source`, `axiom_run_tests`, `axiom_affected_tests`,
+`axiom_record_verification` and `axiom_attest_commit`. The refusal has the checkouts in
+`workspaces`, and nothing was done. To work in the main checkout, name that one. A directory that is in no checkout of the repository is refused as well, and
 nothing is read there. What counts is what git keeps of the checkouts, and not what the `.git`
 of a directory says about itself. So one that was made with `git init --separate-git-dir` is
 taken to be the only checkout. On Windows a path that is not on a drive, such as
 `\\host\share\shop`, is refused before anything looks at it, because that would log you in
-there. The share that the server was started on is allowed. Resources and prompts take no `workspace` and are about the checkout that
-the server was started in.
+there. The share that the server was started on is allowed.
+
+A prompt takes `workspace` as well, and its text names the checkout that it is about. A resource
+takes none. It is about the checkout that the server was started in, and says which one that is
+in `workspace` while there are several.
 
 ---
 
@@ -271,11 +274,11 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 `com.example.GateTest::opens when it is deep`, and a ScalaTest or Kotest spec is one
 test, its class.
 
-Measured on this repository on 2026-12-30 with
-`.github/scripts/blast_radius_stats.py`, 2439 non-test symbols against 786 tests at
-depth 1: 615 symbols reach at least one test, and those select a mean of 6.2 and
+Measured on this repository on 2026-12-31 with
+`.github/scripts/blast_radius_stats.py`, 2450 non-test symbols against 789 tests at
+depth 1: 617 symbols reach at least one test, and those select a mean of 6.2 and
 a median of 3, pruning a mean of 99.2% and a median of 99.6%. Mean pairwise
-Jaccard overlap between two symbols' answers is below 0.01. The 1,824 symbols that reach
+Jaccard overlap between two symbols' answers is below 0.01. The 1,833 symbols that reach
 no test are the honest answer for what nothing exercises directly, not a claim that
 changing one is safe.
 
@@ -706,17 +709,27 @@ GDScript. Matches in indexed source come first, then the others by path.
 `more_matches` is there when more lines match than `max_results`. A line of more than
 300 characters is cut around the match, with `…` where something is missing.
 
-An answer with no match says how much was looked at: `searched_files` is the number of
-files, and `not_searched` names what is left out. That is what `.gitignore` names,
-hidden directories except `.github`, `.gitlab`, `.circleci`, `.cargo` and `.mvn`,
-directories of dependencies and build output, binary files, links to files that are no
-source code, and files that are there to hold a secret (such as `.env`, `.npmrc`,
-`credentials.json`, `.tfstate` and `.pem`) or have a private key in them. What a link leads
+**The matches need not be all there are.** Unless `more_matches` is there, an answer names what
+was in the tree and was not searched, 20 names of each at most:
+
+| Field | What it names |
+| --- | --- |
+| `directories_not_searched` | The names of hidden directories such as `.claude`, except `.github`, `.gitlab`, `.circleci`, `.cargo` and `.mvn`, and of directories of dependencies and build output (`node_modules`, `build`, `dist`, `target`, `vendor`). The most frequent name comes first |
+| `withheld_files` | Files that are there to hold a secret (such as `.env`, `.npmrc`, `credentials.json`, `secrets.yaml`, `.tfstate` and `.pem`), or that are no source code and have a private key in them |
+| `too_large` | Text files of more than 8 MB |
+
+Before you rename something everywhere, look in those with another tool. An answer with no match
+also says how much was looked at: `searched_files` is the number of files, and `not_searched`
+says in words what is left out in any tree. Beside the above that is what `.gitignore` names,
+binary files and links to files that are no source code. What a link leads
 to is searched under its own name, if it is searched at all. Source code is searched under the
 name of the link as well, and a link that gives a file with a secret the name of source code
 is not read. With an index that does not say which other files there are,
-`not_searched` names those too. `too_large` names each text file of more than 8 MB that was
-not read. Use another tool for those before you conclude that a text is nowhere.
+`not_searched` says that too. Use another tool for all of these before you conclude that a text
+is nowhere.
+
+A search goes line by line. A literal query with a line break in it is refused, since it would
+be found nowhere.
 
 `mode` is `literal` by default, so `.` and `(` match themselves. `regex` compiles
 the query as a pattern; `auto` uses regex only for a query containing something

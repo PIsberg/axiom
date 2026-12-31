@@ -152,6 +152,14 @@ async fn test_mcp_prompts_list_and_get() {
     assert!(prompt_text.contains("axiom_get_blast_radius"));
 }
 
+/// Something that a prompt takes for this argument.
+fn a_value_for(argument: &str) -> serde_json::Value {
+    match argument {
+        "workspace" => json!(env!("CARGO_MANIFEST_DIR")),
+        _ => json!("validate_token"),
+    }
+}
+
 /// Every declared prompt answers a `prompts/get`.
 ///
 /// `prompts/list` and the dispatch below it are the same pair as `tools/list` and
@@ -191,7 +199,7 @@ async fn every_declared_prompt_answers_a_get() {
             let argument_name = argument["name"]
                 .as_str()
                 .expect("every argument has a name");
-            arguments.insert(argument_name.to_string(), json!("validate_token"));
+            arguments.insert(argument_name.to_string(), a_value_for(argument_name));
         }
 
         let got = server
@@ -261,7 +269,7 @@ async fn a_required_prompt_argument_is_refused_when_absent() {
             for argument in prompt["arguments"].as_array().into_iter().flatten() {
                 let argument_name = argument["name"].as_str().unwrap();
                 if argument_name != omitted {
-                    arguments.insert(argument_name.to_string(), json!("validate_token"));
+                    arguments.insert(argument_name.to_string(), a_value_for(argument_name));
                 }
             }
 
