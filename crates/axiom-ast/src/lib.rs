@@ -36,6 +36,7 @@ mod jvm_uses;
 mod kept;
 mod loads;
 mod locals;
+mod opens;
 mod python;
 mod rust;
 /// Ingesting a precise SCIP index in place of the heuristic parsers.

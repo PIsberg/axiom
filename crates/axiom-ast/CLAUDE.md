@@ -1,7 +1,7 @@
 # axiom-ast
 
 The indexer: parsers, the symbol graph, blast radius, Zoekt search, disk I/O, SCIP ingestion.
-`src/lib.rs` is 3,882 lines as of 2027-01-02 and holds several indexes that must stay in
+`src/lib.rs` is 3,883 lines as of 2027-01-02 and holds several indexes that must stay in
 agreement: `nodes` (symbol to `AstNode`), `reverse_deps` (symbol to dependents), and the
 type hierarchy and injection tables. Anything that inserts into one usually has to update the others.
 What only serves to work out edges at the end of a scan (`extents`, `jvm_files`, `pending_refs`) is not saved.
@@ -591,6 +591,16 @@ the one from before. `tests_to_run` adds the tests that read files by a path the
 async-test-lib that look for the root from there were selected by chance or not at all. It is matched as a whole call,
 since `setContextPath("")` has `Path("")` in it, and `accept(new File("."), "a.txt")` opens nothing. That one line ran
 1,088 tests more for every change; now 195 of 10,919 always run. `tests/change.rs` and `tests/affected.rs` pin these.
+
+**A test of the JVM that opens the changed file by its path is one of them** (`src/opens.rs`, #207): `Path.of("src/main/java")`, a
+constant with that in it, `new File("../core/src")`. Maven and Gradle start a test in the directory of its module, so such a string leads
+into this tree, and it counts for the files that it leads to and for no others. What is told to something else does not count,
+`dir.resolve("src/main/java")` or `write(dir, "src/main/java")`, since a made-up project is written like that and `dir` is found by
+`WHERE_IT_IS` where it is this tree. Judged against the files that recorded tests opened (2027-01-02): with a comment changed in each of 149 files of codekoll, 148 of 149
+pairs of a file and a test class were missing and now 24, and with a new method in each of 29 files of async-test-lib 27 of 147 and
+now none, for 1,146 tests on average where it was 1,105. Over 158 commits of eight projects the mean stays at 47.6%. The 24 are one test that runs
+a program, and the program looks around itself. Only a recording shows that. Python, Rust and Go have the same gap, which is open.
+`a_test_that_opens_the_sources` in axiom-core has a case for each rule.
 
 **What runs without a call is in `src/loads.rs`.** A view of Flask, a Spring controller behind `MockMvc`, a function
 that a module calls at its end, an `init` of Go, a hook of pytest and a set-up file of vitest all came back as changes

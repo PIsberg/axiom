@@ -381,8 +381,8 @@ fn a_test_that_reads_the_tree() {
         ("test/where.ts", helper),
         ("test/c.test.ts", user),
     ]);
-    let tests = index.tests_to_run(["src/a.ts::load"]);
+    let tests = index.tests_to_run(["src/a.ts::load"], &[]);
     assert_eq!(Vec::from_iter(tests), [A, B, "test/c.test.ts::c"]);
-    let tests = index.tests_to_run([]);
+    let tests = index.tests_to_run([], &[]);
     assert_eq!(Vec::from_iter(tests), [B, "test/c.test.ts::c"]);
 }
