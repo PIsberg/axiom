@@ -365,6 +365,310 @@ fn what_is_provided_for_a_service() {
     );
 }
 
+/// The compiler runs an annotation processor, and no test does. It matters for whoever has what it
+/// writes, which is a class that the tree does not have.
+#[test]
+fn whom_an_annotation_processor_is_for() {
+    let maker = "package b;
+
+import com.google.auto.service.AutoService;
+import javax.annotation.processing.AbstractProcessor;
+import javax.annotation.processing.Processor;
+import javax.annotation.processing.RoundEnvironment;
+import javax.annotation.processing.SupportedAnnotationTypes;
+
+// Registered.
+@SupportedAnnotationTypes({\"a.Entity\"})
+public class Maker extends AbstractProcessor {
+    @Override
+    public boolean process(Set<? extends TypeElement> types, RoundEnvironment round) {
+        write(\"new c.Vault().turn();\");
+        return true;
+    }
+
+    private void write(String text) {
+        processingEnv.getFiler().createSourceFile(name() + \"Wrapper\");
+        processingEnv.getFiler().createSourceFile(String.format(\"%sCase\", name()));
+        processingEnv.getFiler().createSourceFile(name() + \"$Bag\");
+        write(Names.ALSO.getSimpleName() + \"Long\");
+    }
+
+    private String name() {
+        return \"d.Wallet\";
+    }
+}
+";
+    let test = |package: &str, name: &str, imports: &str, code: &str| {
+        let text = format!(
+            "package {package};\n\nimport org.junit.jupiter.api.Test;\n{imports}\nclass {name}Test {{\n    @Test\n    void one() {{\n        {code}\n    }}\n}}\n"
+        );
+        let file = format!(
+            "app/src/test/java/{}/{name}Test.java",
+            package.replace('.', "/")
+        );
+        (file, text)
+    };
+    let tests = [
+        // What has the annotation is what the processor is told.
+        test("d", "Wallet", "", "new Wallet();"),
+        test("d", "Coin", "", "new Coin();"),
+        // These name a class that is nowhere.
+        test("d", "Made", "", "WalletWrapper.open();"),
+        test(
+            "e",
+            "Brought",
+            "import d.WalletWrapper;",
+            "WalletWrapper.open();",
+        ),
+        test("e", "Whole", "", "d.WalletWrapper.open();"),
+        test(
+            "e",
+            "Static",
+            "import static d.WalletWrapper.open;",
+            "open();",
+        ),
+        test(
+            "e",
+            "Apart",
+            "import made.by.WalletWrapper;",
+            "WalletWrapper.open();",
+        ),
+        test(
+            "e",
+            "Compiles",
+            "import javax.tools.ToolProvider;",
+            "ToolProvider.getSystemJavaCompiler();",
+        ),
+        test("e", "Starts", "", "new ProcessBuilder(\"mvn\").start();"),
+        test("e", "Maker", "import b.Maker;", "new Maker();"),
+        // A library that is brought in as a whole can have any name but one that looks made.
+        test("e", "Star", "import java.util.*;", "WalletWrapper.open();"),
+        test("e", "Told", "import java.util.*;", "Purse.open();"),
+        test("e", "Guess", "import java.util.*;", "LampView.open();"),
+        test("e", "Stars", "import static d.WalletWrapper.*;", "open();"),
+        test("e", "Below", "import d.made.Keeper;", "Keeper.open();"),
+        // A class of that name is in another package, and nobody brings it here.
+        test("d", "Twin", "", "Twins.open();"),
+        // The library is brought in, and by a star only what its class has.
+        test(
+            "d",
+            "Odd",
+            "import static org.junit.Assertions.*;",
+            "Surprise.open();",
+        ),
+        test("e", "Even", "import c.*;", "Surprise.open();"),
+        // And it can be loaded by its name.
+        test("e", "Tray", "", "Class.forName(name + \"Tray\");"),
+        test("e", "Int", "", "new Int();"),
+        test("e", "Case", "", "Class.forName(name + \"Case\");"),
+        test("e", "Dollar", "", "Class.forName(name + \"$Bag\");"),
+        test("e", "Nobody", "", "Class.forName(\"d.Nobody\");"),
+        test("e", "Loads", "", "Class.forName(\"d.WalletWrapper\");"),
+        test("e", "Puts", "", "Class.forName(name + \"Wrapper\");"),
+        // And these have nothing to do with it, whatever they are called.
+        test("e", "All", "import c.*;", "new Twins();"),
+        test("e", "Java", "", "Class.forName(\"java.util.WrapperList\");"),
+        test("e", "Mine", "", "Class.forName(\"c.WrapperKey\");"),
+        test("c", "Near", "", "new Twins().turn(LIMIT);"),
+        test("e", "Inner", "import c.Twins;", "new Twins.Part();"),
+        test(
+            "e",
+            "Vector",
+            "import jdk.incubator.vector.*;",
+            "LongVector.zero();",
+        ),
+        test(
+            "e",
+            "Key",
+            "import c.WrapperKey;\nimport java.util.WrapperList;",
+            "new WrapperKey(); new WrapperList();",
+        ),
+        test(
+            "d",
+            "Lamp",
+            "import java.util.List;\nimport static org.junit.Assertions.assertThat;",
+            "List<String> all = List.of(new Lamp().on()); assertThat(all); // WalletWrapper",
+        ),
+        test(
+            "e",
+            "Says",
+            "",
+            "String text = \"new WalletWrapper()\"; new UnsatisfiedLinkError(text);",
+        ),
+    ];
+    let others = [
+        (
+            "app/src/test/scala/e/ScalaTest.scala",
+            "package e\n\nimport org.junit.Test\nimport org.made.{Case, Plain}\n\nclass ScalaTest {\n  @Test def one(): Unit = { import c._; new Twins(); new Case() }\n}\n",
+        ),
+        (
+            "app/src/test/kotlin/e/KotlinTest.kt",
+            "package e\n\nimport org.junit.Test\n\nclass KotlinTest {\n    @Test\n    fun one() {\n        val all: List<Int> = listOf(1)\n    }\n}\n",
+        ),
+    ];
+    let others = others.map(|(file, text)| (file.to_string(), text.to_string()));
+    let tests = tests.into_iter().chain(others);
+    let tests: Vec<(String, String)> = tests.collect();
+    let all = tests.len();
+    let of = |registered: (&str, &str), maker: &str| {
+        let names = "package b;\n\nimport a.Also;\n\nclass Names {\n    static final Class<?> ALSO = Also.class;\n}\n";
+        let mut files: Vec<(&str, &str)> = vec![
+            (
+                "annotations/src/main/java/a/Entity.java",
+                "package a;\n\npublic @interface Entity {\n}\n",
+            ),
+            (
+                "annotations/src/main/java/a/Also.java",
+                "package a;\n\npublic @interface Also {\n}\n",
+            ),
+            (
+                "app/src/main/java/d/Coin.java",
+                "package d;\n\nimport a.Also;\n\n@Also\npublic class Coin {\n}\n",
+            ),
+            ("processor/src/main/java/b/Names.java", names),
+            (
+                "processor/src/main/java/b/Tray.kt",
+                "package b\n\nfun tray(name: String) = \"${name}Tray\"\n",
+            ),
+            ("processor/src/main/java/b/Maker.java", maker),
+            (
+                "core/src/main/java/c/Vault.java",
+                "package c;\n\npublic class Vault {\n    public int turn() {\n        return 1;\n    }\n}\n",
+            ),
+            (
+                "app/src/main/java/d/Wallet.java",
+                "package d;\n\nimport a.Entity;\n\n@Entity(\"Purse\")\npublic class Wallet {\n}\n",
+            ),
+            (
+                "app/src/main/java/d/Lamp.java",
+                "package d;\n\npublic class Lamp {\n    String on() {\n        return \"\";\n    }\n}\n",
+            ),
+            (
+                "core/src/main/java/c/Twins.java",
+                "package c;\n\npublic class Twins {\n    public static class Part {\n    }\n}\n",
+            ),
+            (
+                "core/src/main/java/c/WrapperKey.java",
+                "package c;\n\npublic class WrapperKey {\n}\n",
+            ),
+            registered,
+        ];
+        files.extend(
+            tests
+                .iter()
+                .map(|(file, text)| (file.as_str(), text.as_str())),
+        );
+        let index = indexed(&files);
+        if registered.0.ends_with("package-info.java") {
+            index.provides("javax.annotation.processing.Processor", ["b.Maker"]);
+        }
+        let names = |symbol: &str| -> String {
+            let found = reaching(&index, symbol).into_iter();
+            let name = |test: String| {
+                let of_type = test.rsplit('.').next().unwrap_or(&test);
+                of_type.replace("Test::one", "")
+            };
+            found.map(name).collect::<Vec<_>>().join(" ")
+        };
+        (names("b.Maker::name"), names("c.Vault::turn"))
+    };
+    let module = (
+        "processor/src/main/java/module-info.java",
+        "module b {\n    provides javax.annotation.processing.Processor with b.Maker;\n}\n",
+    );
+    let none = ("README.md", "");
+    let users = "Coin Made Odd Twin Wallet Apart Below Brought Case Compiles Dollar Even Guess Int Loads Maker Nobody Puts Star Stars Starts Static Told Tray Whole";
+    assert_eq!(of(module, maker), (users.to_string(), users.to_string()));
+    for registered in [
+        "@AutoService(Processor.class)",
+        "@AutoService({ Processor.class })",
+        "@com.google.auto.service.AutoService(Processor.class) @Uses(Entity.class)",
+    ] {
+        let maker = maker.replace("// Registered.", registered);
+        let found = of(none, &maker);
+        assert_eq!(
+            found,
+            (users.to_string(), users.to_string()),
+            "{registered}"
+        );
+    }
+    // A file in `META-INF/services` is read by who calls `provides`.
+    let found = of(
+        (
+            "processor/src/main/java/b/package-info.java",
+            "package b;\n",
+        ),
+        maker,
+    );
+    assert_eq!(found, (users.to_string(), users.to_string()));
+
+    // Where it cannot be told whom it is for, it is for everybody, and so is what else it is.
+    let two = "@AutoService({ Processor.class, Runnable.class })";
+    let found = of(none, &maker.replace("// Registered.", two)).1;
+    assert_eq!(found.split(' ').count(), all, "{found}");
+    for (from, to) in [
+        ("{\"a.Entity\"}", "\"*\""),
+        (
+            "{\"a.Entity\"}",
+            "{\"a.Entity\", \"jakarta.persistence.Entity\"}",
+        ),
+        ("{\"a.Entity\"}", "Names.ENTITY"),
+        ("{\"a.Entity\"}", "\"a.\" + NAME"),
+        ("@SupportedAnnotationTypes", "@Supported"),
+        (
+            "private String name()",
+            "public Set<String> getSupportedAnnotationTypes()",
+        ),
+        // What it writes can be found by more than its name.
+        (
+            "createSourceFile(",
+            "createResource(StandardLocation.CLASS_OUTPUT, ",
+        ),
+        (
+            "import com.google",
+            "import com.squareup.kotlinpoet.FileSpec;\nimport com.google",
+        ),
+        (
+            "import com.google",
+            "import java.io.File;\nimport com.google",
+        ),
+        ("{\"a.Entity\"}", "{\"a.Entity\", Names.ALSO}"),
+        (
+            "import com.google",
+            "import java.nio.file.Files;\nimport com.google",
+        ),
+        (
+            "import com.google",
+            "import com.sun.tools.javac.tree.JCTree;\nimport com.google",
+        ),
+    ] {
+        let maker = maker.replace(from, to);
+        let found = of(module, &maker).1;
+        assert_eq!(found.split(' ').count(), all, "{to}: {found}");
+    }
+    // And so it is where that is seen in something that belongs to it.
+    for other in [
+        (
+            "processor/src/main/java/b/Finds.java",
+            "package b;\n\nimport java.nio.file.Path;\n\nclass Finds {\n}\n",
+        ),
+        (
+            "shared/src/main/java/s/Says.java",
+            "package s;\n\nimport javax.annotation.processing.Filer;\n\nclass Says {\n    void say(Filer to) {\n        to.createResource(null, null, null);\n    }\n}\n",
+        ),
+    ] {
+        let maker = maker.replace("// Registered.", "@AutoService(Processor.class)");
+        let found = of(other, &maker).1;
+        assert_eq!(found.split(' ').count(), all, "{}: {found}", other.0);
+    }
+    let other = (
+        "shared/src/main/java/s/Says.java",
+        "package s;\n\nimport java.nio.file.Path;\n\nclass Says {\n}\n",
+    );
+    let maker = maker.replace("// Registered.", "@AutoService(Processor.class)");
+    assert_eq!(of(other, &maker), (users.to_string(), users.to_string()));
+}
+
 /// A package that offers what its modules have, by a function that puts it all into a table and
 /// one that wraps it. Both run while it is loaded, and what they are given does not.
 #[test]
