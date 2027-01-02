@@ -624,6 +624,15 @@ everybody. Rules that are easy to lose:
   reader: a line in a workflow of async-test-lib selected 10,856 tests, where 10 have something to do with it.
 - **A service for tests is for the tests that can find it** (#173). `provides_in` takes the files of those, which
   `services.rs` in axiom-core reads out of the builds. Who names the service in the tree is followed as well.
+- **An annotation processor is for who has what it writes** (`loads/processors.rs`). The compiler runs it, and its service
+  is one of the JDK, which is for all tests. It has the code that it writes in strings as well, so a change in what that
+  names selected all of blindbean: 325 tests for one line of the processor, where it is 94 now. Three kinds of code count:
+  what has one of its annotations, what names a class that is nowhere (`lines_for`), and what starts a compiler. One
+  that does not say its annotations in strings, or that writes more than classes (`GOES_FURTHER`), is for all as before,
+  since what it writes can be found by more than a name. A name is nowhere by the rules of Java: a class of that name in
+  another package does not explain it, and after `import java.util.*` one that looks made, with a piece of a string of the processor or
+  the name of a type in it, is taken for one that is. `@AutoService` registers as a service file does, and had not been
+  read before. What KSP runs is for all.
 - **A container leads to what names it and not to the whole file.** The symbols on the lines whose code names something of
   `STARTS_A_CONTAINER` count, and the file as one that is loaded. A comment, a string and an import start nothing. A
   class with tests in it is not looked for either, unless its annotation makes a bean: `@DisplayName` on a test led
@@ -633,6 +642,12 @@ everybody. Rules that are easy to lose:
   is no proof, and `axiom-core` makes it a reason to run everything.
 
 `tests/runs_on_load.rs` pins each, with what must not be selected beside it.
+
+Checked for processors on blindbean (2027-01-02), whose tests use eight generated classes: of 836 pairs of a method and a
+test class that ran it none is missing, before or after, and a change to one method selects 15.4% of the tests on average
+where it was 29.2%. Over 156 commits of eight projects the mean went from 47.5% to 43.6%, and none selects more. What really fails
+was asked as well: a fault at random in the main code, and the whole Maven suite for each. Of 62 faults in three projects (common-license-lib,
+codekoll, blindbean) 22 broke something, and of 102 pairs of a fault and a test class that failed by it none was missing.
 
 **What is in a file for tests of Python counts for the tests that can load it** (`src/loads/apart.rs`). A helper called
 `_run` has the name of a method the program calls, so a change led into it and on to the tests that use it, file after

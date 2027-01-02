@@ -275,10 +275,10 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 test, its class.
 
 Measured on this repository on 2027-01-02 with
-`.github/scripts/blast_radius_stats.py`, 2577 non-test symbols against 824 tests at
+`.github/scripts/blast_radius_stats.py`, 2599 non-test symbols against 825 tests at
 depth 1: 643 symbols reach at least one test, and those select a mean of 6.3 and
 a median of 3, pruning a mean of 99.2% and a median of 99.6%. Mean pairwise
-Jaccard overlap between two symbols' answers is below 0.01. The 1,934 symbols that reach
+Jaccard overlap between two symbols' answers is below 0.01. The 1,956 symbols that reach
 no test are the honest answer for what nothing exercises directly, not a claim that
 changing one is safe.
 
@@ -850,7 +850,12 @@ Some code runs and is called by nobody, so it counts for the tests that make it 
   when its annotation makes a bean of it, such as `@TestConfiguration`;
 * what `META-INF/services` or a `module-info.java` provides, for whoever uses the service. A
   service file in `src/test/resources` counts for the tests of that module, and for those of
-  the modules whose Maven or Gradle build takes its test resources in.
+  the modules whose Maven or Gradle build takes its test resources in;
+* an annotation processor, however it is registered, for who has something with one of its
+  annotations, for who names a class that is not in the tree, as what it generates is not, and for
+  who starts a compiler. One that does not write its annotations down as strings in
+  `@SupportedAnnotationTypes`, or that writes resources or other files, counts for all tests of
+  the JVM, and so does a processor of KSP.
 
 In Java a changed method is for the tests that get to its class and on the way say its name: whoever calls
 `gate.open()`, and not whoever has a `Gate`. All who have the class count where something can run the method without

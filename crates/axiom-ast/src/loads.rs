@@ -12,6 +12,7 @@
 
 mod apart;
 mod modules;
+mod processors;
 
 use crate::AstIndex;
 use crate::jvm_calls::JvmCalls;
@@ -122,6 +123,8 @@ pub(crate) struct Loads {
     containers: Vec<(String, BTreeSet<String>)>,
     /// The services that a type provides, by its key.
     provides: HashMap<String, Vec<Service>>,
+    /// The symbols that an annotation processor is for, by the key of its type.
+    processors: HashMap<String, Vec<String>>,
     modules: Modules,
     python: Python,
     /// Who runs the methods of Java.
@@ -150,6 +153,7 @@ pub(crate) struct Found {
 pub(crate) struct Met {
     units: HashSet<Unit>,
     containers: bool,
+    processors: HashSet<String>,
 }
 
 /// What nobody declares in a file and everybody has.
@@ -1486,6 +1490,11 @@ impl Loads {
                 let of_type = key.split_once("::").map_or(key, |(of_type, _)| of_type);
                 let services = self.provides.get(of_type).into_iter().flatten();
                 found.services.extend(services.cloned());
+                if let Some(users) = self.processors.get(of_type)
+                    && met.processors.insert(of_type.to_string())
+                {
+                    found.symbols.extend(users.iter().cloned());
+                }
             }
         }
         // Where nobody was found to load a file, whoever uses anything in it does.
@@ -1865,9 +1874,18 @@ impl AstIndex {
         }
         // A service file has the names that class files have: `a.Codecs$Plain`.
         let key_of = |name: &str| name.trim_end_matches('$').replace('$', ".");
+        services.extend(self.registered(paths, texts));
         for mut service in services {
-            let of_type = loads.provides.entry(key_of(&service.by)).or_default();
+            service.by = key_of(&service.by);
             service.name = key_of(&service.name);
+            if service.is_processor() && loads.processors.contains_key(&service.by) {
+                continue;
+            }
+            if let Some(users) = self.users_of_processor(&service, paths, texts) {
+                loads.processors.insert(service.by, users);
+                continue;
+            }
+            let of_type = loads.provides.entry(service.by.clone()).or_default();
             of_type.push(service);
         }
 
