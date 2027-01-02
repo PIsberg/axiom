@@ -275,10 +275,10 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 test, its class.
 
 Measured on this repository on 2027-01-02 with
-`.github/scripts/blast_radius_stats.py`, 2857 non-test symbols against 850 tests at
+`.github/scripts/blast_radius_stats.py`, 2860 non-test symbols against 851 tests at
 depth 1: 681 symbols reach at least one test, and those select a mean of 6.3 and
 a median of 3, pruning a mean of 99.3% and a median of 99.6%. Mean pairwise
-Jaccard overlap between two symbols' answers is below 0.01. The 2,176 symbols that reach
+Jaccard overlap between two symbols' answers is below 0.01. The 2,179 symbols that reach
 no test are the honest answer for what nothing exercises directly, not a claim that
 changing one is safe.
 
@@ -1020,7 +1020,7 @@ you are done, run `confirm_with` by `axiom_run_tests`.
 answer. `why_the_build` says why: a `pom.xml` or a library changed, the classes of the build are not
 what the compiler alone makes of the source, as with Lombok, a test has a tag that no run of the
 tests was seen for. `next_time_the_build_again` is there when nothing could be kept, as when the
-tests are given a secret. No file of the project is changed for that, and `target` is only written
+tests are given something that may be a secret, by its name or as `password=` in an address. No file of the project is changed for that, and `target` is only written
 by your build. What was learned is in `.axiom/quick`, which can be deleted at any time.
 
 * `tests`: names as Maven takes them: `GateTest`, `shop.GateTest`, `Gate*`, `GateTest#opens`.

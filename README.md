@@ -182,15 +182,15 @@ which 10,312 are tests.
 
 The latencies above are from 2026-12-24, apart from the search. The blast-radius figures were taken again after
 the parsers had been rewritten, on newer commits of both trees: 3,398 files and 11,427
-tests in Tree A on 2026-12-29, 201 files and 850 tests in Tree B on 2027-01-02. They come from
+tests in Tree A on 2026-12-29, 201 files and 851 tests in Tree B on 2027-01-02. They come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
 which asks a running server about each non-test symbol in turn. Its output on
 this repository, at depth 1:
 
 ```text
-suite             850 tests
-non-test symbols  2857
-reach >= 1 test   681 of 2857 asked
+suite             851 tests
+non-test symbols  2860
+reach >= 1 test   681 of 2860 asked
 tests selected    mean 6.3, median 3, max 127
 pruned            mean 99.3%, median 99.6%
 mean Jaccard      0.00
@@ -207,7 +207,7 @@ tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
 The two trees together show how the value scales: a median of 99.6% pruned on a
-850-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
+851-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -447,9 +447,9 @@ for the other.
 
 ## Running Tests
 
-The suite is 850 test functions across 109 integration test files. 43 of those
+The suite is 851 test functions across 109 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 845 of the 850: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+Windows runs 846 of the 851: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
 `execve` race that has no Windows equivalent, so its three compile to nothing there, and
 two tests about files behind a symbolic link are for Unix alone.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is

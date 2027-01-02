@@ -664,7 +664,10 @@ fn what_only_the_build_knows_is_asked_or_said() {
     let why = answer["runs"][0]["next_time_the_build_again"]
         .as_str()
         .unwrap();
-    assert!(why.contains("shop.password, which is a secret"), "{why}");
+    assert!(
+        why.contains("shop.password, which may be a secret"),
+        "{why}"
+    );
     let kept = project.0.join(".axiom/quick");
     let states = std::fs::read_dir(kept).unwrap();
     let states = states.map(|one| one.unwrap().path().join("kept.json"));

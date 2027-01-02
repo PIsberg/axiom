@@ -75,12 +75,61 @@ fn from_root(root: &Path, path: &Path) -> Option<String> {
     Some(below.to_string_lossy().replace('\\', "/"))
 }
 
+/// What the name of a secret has in it, without the `.`, `-` and `_` between its words.
+const SECRETS: [&str; 11] = [
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "PASSPHRASE",
+    "TOKEN",
+    "APIKEY",
+    "ACCESSKEY",
+    "PRIVATEKEY",
+    "SIGNINGKEY",
+    "CREDENTIAL",
+    "AUTHORIZATION",
+];
+
+/// Whether a value may be a secret by its name. Where that is wrong, `max.tokens` for one, the
+/// build runs each time. The other mistake writes a secret into a file.
+fn is_secret(name: &str) -> bool {
+    let letters = name.chars().filter(char::is_ascii_alphanumeric);
+    let letters = letters.collect::<String>().to_ascii_uppercase();
+    SECRETS.iter().any(|word| letters.contains(word))
+        || (letters.ends_with("PWD") && letters != "PWD" && letters != "OLDPWD")
+        || axiom_vmm::native::is_refused_secret(name)
+}
+
+/// Whether a text has `key=value` with the name of a secret, as an address of a database can, or
+/// `user:password@` in an address.
+fn has_secret(text: &str) -> bool {
+    let is_between = |c: char| c.is_whitespace() || matches!(c, '?' | '&' | ';' | ',' | '"' | '\'');
+    let mut pieces = text.split(is_between);
+    let has_key = pieces.any(|piece| {
+        let mut keys: Vec<&str> = piece.split('=').collect();
+        keys.pop();
+        let last = |key: &&str| {
+            key.rsplit(['/', '\\', ':'])
+                .next()
+                .unwrap_or("")
+                .to_string()
+        };
+        keys.iter().map(last).any(|key| is_secret(&key))
+    });
+    let has_user = |address: &str| {
+        let host = address.split(|c| is_between(c) || matches!(c, '/' | '#'));
+        let who = host.take(1).filter_map(|host| host.rsplit_once('@'));
+        who.into_iter().any(|(who, _)| who.contains(':'))
+    };
+    has_key || text.split("://").skip(1).any(has_user)
+}
+
 impl Seen {
     /// Without a secret the tests are others, and it is not written down.
-    fn may_be_a_secret(&mut self, name: &str) {
-        if axiom_vmm::native::is_refused_secret(&name.replace(['.', '-'], "_")) {
+    fn may_be_a_secret(&mut self, name: &str, value: &str) {
+        if is_secret(name) || has_secret(value) {
             self.not = Some(format!(
-                "the tests are given {name}, which is a secret and is not kept"
+                "the tests are given {name}, which may be a secret and is not kept"
             ));
         }
     }
@@ -109,13 +158,14 @@ impl Seen {
                 "directory" => seen.jvm.directory = said,
                 // Ours and the one that counts coverage, which would count what is run here to
                 // what the build ran.
-                "argument" if said.starts_with("-javaagent:") => {
-                    let is_kept = !said.contains("axiom-quick-") && !said.contains("jacoco");
-                    seen.jvm.arguments.extend(is_kept.then_some(said));
-                }
+                "argument"
+                    if said.starts_with("-javaagent:")
+                        && (said.contains("axiom-quick-") || said.contains("jacoco")) => {}
                 "argument" => {
-                    let name = said.strip_prefix("-D").unwrap_or("");
-                    seen.may_be_a_secret(name.split('=').next().unwrap_or(name));
+                    if has_secret(&said) {
+                        let name = said.split('=').next().unwrap_or("");
+                        seen.may_be_a_secret(name, &said);
+                    }
                     seen.jvm.arguments.push(said);
                 }
                 "path" => {
@@ -131,19 +181,21 @@ impl Seen {
                         !of_build.contains(&name.as_str()) && !name.starts_with("surefire.")
                     };
                     let pair = pair().filter(is_kept);
-                    if let Some((name, _)) = &pair {
-                        seen.may_be_a_secret(name);
+                    if let Some((name, value)) = &pair {
+                        seen.may_be_a_secret(name, value);
                     }
                     seen.jvm.properties.extend(pair);
                 }
                 "environment" => {
                     let is_kept = |(name, value): &(String, String)| {
                         let name = name.to_uppercase();
-                        name != "JAVA_TOOL_OPTIONS" && given.get(&name) != Some(value)
+                        // The second is the command that Maven was started with.
+                        let of_build = ["JAVA_TOOL_OPTIONS", "MAVEN_CMD_LINE_ARGS"];
+                        !of_build.contains(&name.as_str()) && given.get(&name) != Some(value)
                     };
                     let pair = pair().filter(is_kept);
-                    if let Some((name, _)) = &pair {
-                        seen.may_be_a_secret(name);
+                    if let Some((name, value)) = &pair {
+                        seen.may_be_a_secret(name, value);
                     }
                     seen.jvm.environment.extend(pair);
                 }
@@ -152,7 +204,8 @@ impl Seen {
                     if let Some((name, text)) = &pair
                         && name == "configurationParameters"
                     {
-                        keys_in(text, |key| seen.may_be_a_secret(key));
+                        keys_in(text, |key| seen.may_be_a_secret(key, ""));
+                        seen.may_be_a_secret("parameters of JUnit", text);
                     }
                     seen.jvm.settings.extend(pair);
                 }
@@ -762,6 +815,16 @@ mod tests {
             "setting\tconfigurationParameters=a = b\\ndb.password = x",
             "setting\tconfigurationParameters=a = b\\\\\\nc\\n  db.password:x",
             "setting\tconfigurationParameters=db.pass\\\\u0077ord x",
+            "argument\t-Ddb.passwd=x",
+            "argument\t-javaagent:/lib/agent.jar=token=x",
+            "argument\t-Djdbc=jdbc:postgresql://h/shop?user=a&password=x",
+            "property\tapi.token=x",
+            "property\tserviceApiKey=x",
+            "property\tdb.pwd=x",
+            "property\trepository=https://a:x@h/repository",
+            "environment\tSSH_PASSPHRASE=x",
+            "environment\tDATABASE_URL=postgres://a:x@h/shop",
+            "setting\tconfigurationParameters=shop.url = https://a:x@h/",
         ] {
             assert!(seen(&[line]).not.is_some(), "{line}");
         }
@@ -769,10 +832,30 @@ mod tests {
             "argument\t-Dshop.word=a",
             "property\tshop.word=a",
             "environment\tWORD=a",
+            "environment\tPWD=/shop",
+            "argument\t-Dshop.at=https://h:80/a@b",
+            "argument\t-javaagent:/lib/token/agent.jar=word=a",
+            "argument\t--add-opens=java.base/java.lang=ALL-UNNAMED",
+            "property\tauthor=a",
             "setting\tconfigurationParameters=# a password\\nshop.word = password",
         ] {
             assert_eq!(seen(&[line]).not, None, "{line}");
         }
+    }
+
+    #[test]
+    fn the_reason_does_not_say_the_secret() {
+        for line in [
+            "argument\t-Ddb.passwd=hush",
+            "argument\t-Djdbc=jdbc:postgresql://a:hush@h/shop",
+            "property\trepository=https://a:hush@h/repository",
+            "setting\tconfigurationParameters=shop.url = https://a:hush@h/",
+        ] {
+            let why = seen(&[line]).not.expect(line);
+            assert!(!why.contains("hush"), "{why}");
+        }
+        let seen = seen(&["environment\tMAVEN_CMD_LINE_ARGS=test -Ddb.passwd=hush"]);
+        assert!(seen.not.is_none() && seen.jvm.environment.is_empty());
     }
 
     #[test]

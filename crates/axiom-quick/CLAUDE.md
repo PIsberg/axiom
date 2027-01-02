@@ -57,7 +57,8 @@ What a real Surefire does that no property shows, each found with a project of i
 ## What is kept can be read by others, and decides what runs
 
 - **A build whose tests are given a secret is not kept**: in a property, an argument, the environment or the parameters of
-  JUnit (`may_be_a_secret`). A fifth way in needs the same look.
+  JUnit (`may_be_a_secret`), by the name, or by `password=` or `user:password@` in the value. A fifth way in needs the same
+  look. A wrong guess such as `max.tokens` costs a build each time, and the answer names it.
 - **A name from the repository goes into a command only through `commands::is_name`**, by the very string that is written
   there (`name_for_maven`). It was asked of the name of the file once, and in Kotlin the class can be called `$(...)` in a
   file with any name.

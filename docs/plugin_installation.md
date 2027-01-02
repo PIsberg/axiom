@@ -126,7 +126,7 @@ without it in the main one:
 | Tool | Purpose | Primary Inputs |
 | :--- | :--- | :--- |
 | `axiom_query_symbol` | Query exact AST symbol metadata, declarations & dependencies | `symbol_path` |
-| `axiom_get_blast_radius` | The tests that can reach a symbol. How much it prunes depends on the suite: measured medians are 99.9% on an 11,427-test Java tree and 99.6% on an 850-test Rust one | `symbol_path`, `max_depth` |
+| `axiom_get_blast_radius` | The tests that can reach a symbol. How much it prunes depends on the suite: measured medians are 99.9% on an 11,427-test Java tree and 99.6% on an 851-test Rust one | `symbol_path`, `max_depth` |
 | `axiom_affected_tests` | Every test that the change since a git revision can make fail, with the commands that run them, or why everything has to be run | `since` |
 | `axiom_quick_tests` | Run tests of a Java project without its Maven build, for a first signal while working. No verdict, and nothing is recorded | `tests`, `since`, `test_command` |
 | `axiom_eval_patch` | Compile and run a snippet in the symbol's own language (Rust, Java, Python, Go, TS/JS, Kotlin, Scala, WebAssembly), or refuse. Sandboxed only for WebAssembly; every other language runs on the host | `symbol_path`, `code_snippet` |
