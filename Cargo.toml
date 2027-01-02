@@ -11,11 +11,11 @@ members = [
 
 [workspace.package]
 edition = "2024"
-# What the dependencies need, wasmtime above all, and not what this source needs
-# (edition 2024, so 1.85). Stated so a build on an older toolchain fails naming
-# the version to install rather than a crate deep in the tree.
-# `msrv_is_what_the_dependencies_need` fails when a bump raises it.
-rust-version = "1.98"
+# The latest stable when this was set, 2027-01-02, which is what CI installs. The
+# dependencies need 1.98, wasmtime above all. Stated so a build on an older
+# toolchain fails naming the version to install rather than a crate deep in the
+# tree. `msrv_is_what_the_dependencies_need` fails when a bump needs more.
+rust-version = "1.101"
 license-file = "LICENSE"
 publish = false
 
