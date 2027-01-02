@@ -187,7 +187,7 @@ fn what_scripts_load_does_not_multiply() {
     let all: Vec<&str> = all.iter().map(String::as_str).collect();
     let quick = in_a_minute(|| {
         index.untested(&all);
-        index.tests_to_run(all.iter().copied()).len()
+        index.tests_to_run(all.iter().copied(), &[]).len()
     });
     let found = quick.unwrap_or_else(|took| panic!("{took:?}"));
     assert_eq!(found, few);

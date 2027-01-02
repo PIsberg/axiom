@@ -252,6 +252,8 @@ impl Affected {
         let mut needs_old = false;
         let mut bodies: Vec<Body> = Vec::new();
         let mut only_bodies: BTreeSet<String> = BTreeSet::new();
+        // The files in which nothing but bodies is different. The recording has who opened those.
+        let mut recorded: BTreeSet<&str> = BTreeSet::new();
         let mut before: HashMap<String, Option<String>> = HashMap::new();
         for ((file, was), change) in changed.iter().zip(was).zip(changes?) {
             let path = file.path.as_str();
@@ -304,6 +306,10 @@ impl Affected {
                     .push(format!("{hook} is run by pytest for every test"));
             }
             if ran.is_some() {
+                let in_bodies = here.iter().all(|key| here_only_bodies.contains_key(key));
+                if in_bodies && !here.is_empty() && went.is_empty() && named.is_empty() {
+                    recorded.insert(path);
+                }
                 only_bodies.extend(here_only_bodies.keys().cloned());
                 let here = here_only_bodies.into_iter();
                 bodies.extend(here.map(|(key, lines)| Body {
@@ -347,7 +353,9 @@ impl Affected {
             seeds.extend(all);
         }
 
-        self.tests = now.tests_to_run(seeds.iter().map(String::as_str));
+        let files = changed.iter().map(|file| file.path.as_str());
+        let files: Vec<&str> = files.filter(|path| !recorded.contains(path)).collect();
+        self.tests = now.tests_to_run(seeds.iter().map(String::as_str), &files);
         if let Some(old) = &old {
             let tests = old.tests_reaching(gone.iter().map(String::as_str));
             let is_test = |key: &String| {

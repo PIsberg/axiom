@@ -1884,7 +1884,8 @@ fn mutate_and_run(
     };
     let selected = radius(depth);
     let mut survey: Vec<Vec<String>> = (1..=DEEPEST).map(radius).collect();
-    let to_run = index.tests_to_run([canonical.as_str()]);
+    let file = index.file_of_key(&canonical).unwrap_or_default();
+    let to_run = index.tests_to_run([canonical.as_str()], &[&file]);
     survey.push(to_run.into_iter().collect());
     let mut by_depth = [Reach::default(); SURVEYED];
     for (reach, tests) in by_depth.iter_mut().zip(&survey) {

@@ -219,6 +219,10 @@ have been, left out that should run:
   that failed. So is each test of a JVM that wrote nothing, and what nobody owns belongs to all.
 - **What it did see counts against the graph too.** A test that ran or read what changed is added, reflection
   and tests that read the sources by a path included.
+- **Who opens a file by its path is asked of it as well**, where only bodies changed in that file (`recorded`). The first
+  version of `symbols_that_open` did not, and ran tests that the recording had left out. `SourceTest` in
+  `record_says_what_each_test_ran.rs` puts its path together, so that only the recorder can see it: with a plain path the
+  code finds it too, and nobody would notice a recorder that no longer notes what is read.
 - **The test's own lines say that it ran**, not its class: one method of a class can be left out by a tag.
 
 - **One that is in git is not gone by**, and neither is one behind a link (`is_not_ours`): whoever sends a change

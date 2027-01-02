@@ -438,7 +438,15 @@ fn a_test_that_reads_the_tree_is_always_run() {
                 "filter.accept(new java.io.File(\".\"), \"a.txt\");",
             ),
         ),
-        // ArchUnit reads the class files of a package.
+        // ArchUnit and Spring Modulith read the class files of a package, and Konsist the sources.
+        (
+            "src/test/java/p/ModulesTest.java",
+            &test("ModulesTest", "ApplicationModules.of(Shop.class).verify();"),
+        ),
+        (
+            "src/test/kotlin/p/RulesTest.kt",
+            "package p\n\nclass RulesTest {\n    @Test\n    fun runs() {\n        Konsist.scopeFromProject()\n    }\n}\n",
+        ),
         (
             "src/test/java/p/LayersTest.java",
             &test(
@@ -448,12 +456,20 @@ fn a_test_that_reads_the_tree_is_always_run() {
         ),
     ]);
     door.edit("src/main/java/p/Door.java", "return 1", "return 2");
-    let reached = ["DoorTest", "FileTest", "LayersTest", "PathTest", "TreeTest"];
+    let reached = [
+        "DoorTest",
+        "FileTest",
+        "LayersTest",
+        "ModulesTest",
+        "PathTest",
+        "RulesTest",
+        "TreeTest",
+    ];
     assert_eq!(door.tests(), reached.map(|name| format!("p.{name}::runs")));
     door.reset();
     // A change to that itself is one for each of them.
     door.edit("src/test/java/p/Where.java", "root(", "top(");
-    assert_eq!(door.tests().len(), 8);
+    assert_eq!(door.tests().len(), 10);
 }
 
 /// A test of Java with one line of code in it.
@@ -1735,4 +1751,221 @@ fn an_answer_goes_by_the_code_as_it_is_now() {
     );
     door.commit();
     assert_eq!(of_open(), ["p.DoorTest::other"]);
+}
+
+/// A test that checks the code of its project opens it by a path, and the runner starts it in the
+/// directory of its module. What a made-up project has in its own directory is none of that.
+#[test]
+fn a_test_that_opens_the_sources() {
+    let gate = "package p;\n/** A gate. */\npublic class Gate {\n  int open() { return 1; }\n}\n";
+    let lamp = "package q;\n/** A lamp. */\npublic class Lamp {\n}\n";
+    let page = "package w;\n/** A page. */\npublic class Page {\n}\n";
+    let tests = [
+        ("core", "Calls", "", "new Gate().open();"),
+        (
+            "core",
+            "One",
+            "",
+            "Files.readString(Path.of(\"src/main/java/p/Gate.java\"));",
+        ),
+        (
+            "core",
+            "All",
+            "static final Path ALL = Path.of(\"src\", \"main\", \"java\");",
+            "Files.walk(ALL);",
+        ),
+        (
+            "core",
+            "Lists",
+            "static final List<String> ALL = List.of(\"src/test/java\", \"src/main/java\");",
+            "walk(ALL);",
+        ),
+        (
+            "core",
+            "OfQ",
+            "",
+            "Files.walk(Paths.get(\"./src/main/java/q/\"));",
+        ),
+        (
+            "web",
+            "Beside",
+            "",
+            "new File(\"../core/src/main\").listFiles();",
+        ),
+        ("web", "Above", "", "Files.walk(Path.of(\"..\"));"),
+        (
+            "web",
+            "FromTheRoot",
+            "",
+            "read(\"core/src/main/java/p/Gate.java\");",
+        ),
+        // These open none of it.
+        (
+            "core",
+            "MadeUp",
+            "@TempDir Path dir;",
+            "write(dir, \"src/main/java\"); dir.resolve(\"src/main/java\");",
+        ),
+        (
+            "core",
+            "Says",
+            "// Path.of(\"src/main/java\")",
+            "assertThat(name).startsWith(\"src/main/java\");",
+        ),
+        ("core", "Source", "", "writeSourceFile(\"src\");"),
+        (
+            "web",
+            "Other",
+            "",
+            "Files.walk(Path.of(\"src/main/java\"));",
+        ),
+        (
+            "core",
+            "OfP",
+            "",
+            "Files.walk(Path.of(\"src\", \"main\", \"java\", \"p\"));",
+        ),
+        // What is compiled is made of the sources.
+        (
+            "core",
+            "Compiled",
+            "",
+            "Files.walk(Path.of(\"target/classes\"));",
+        ),
+        (
+            "web",
+            "Gradle",
+            "",
+            "new File(\"../core/build/classes/java/main/p\").list();",
+        ),
+        (
+            "core",
+            "Bytes",
+            "",
+            "Files.readAllBytes(Path.of(\"target\", \"classes\", \"q\", \"Lamp$Key.class\"));",
+        ),
+        (
+            "core",
+            "OfTests",
+            "",
+            "Files.walk(Path.of(\"target/test-classes\"));",
+        ),
+        // A module in another one is started in its own directory.
+        (
+            "core/it",
+            "Within",
+            "",
+            "Files.walk(Path.of(\"src/main/java\"));",
+        ),
+    ];
+    let tests = tests.map(|(module, name, field, code)| {
+        let text = format!(
+            "package p;\nclass {name}Test {{\n  {field}\n  @Test void one() {{ {code} }}\n}}\n"
+        );
+        (format!("{module}/src/test/java/p/{name}Test.java"), text)
+    });
+    let mut files = vec![
+        (
+            "pom.xml",
+            "<project><modules><module>core</module><module>web</module></modules></project>\n",
+        ),
+        ("core/pom.xml", "<project/>\n"),
+        ("web/pom.xml", "<project/>\n"),
+        ("core/src/main/java/p/Gate.java", gate),
+        ("core/src/main/java/q/Lamp.java", lamp),
+        ("web/src/main/java/w/Page.java", page),
+        (
+            "deep/src/main/java/ab/a/Tap.java",
+            "package ab.a;\nclass Tap {\n  int drops() { return 1; }\n}\n",
+        ),
+        // Kotlin can leave directories of a package out.
+        (
+            "deep/src/main/kotlin/Bolt.kt",
+            "package ab.a\n/** A bolt. */\nclass Bolt {\n}\n",
+        ),
+        (
+            "deep/src/test/java/p/DeepTest.java",
+            "package p;\nclass DeepTest {\n  @Test void one() { Files.list(Path.of(\"target/classes/ab/a\")); }\n}\n",
+        ),
+        (
+            "deep/src/test/java/p/KlassTest.java",
+            "package p;\nclass KlassTest {\n  @Test void one() { Files.size(Path.of(\"target/classes/ab/a/Tap.class\")); }\n}\n",
+        ),
+        (
+            "deep/src/test/java/p/TapsTest.java",
+            "package p;\nclass TapsTest {\n  @Test void one() { new ab.a.Tap().drops(); }\n}\n",
+        ),
+        (
+            "deep/src/test/java/p/OfATest.java",
+            "package p;\nclass OfATest {\n  @Test void one() { Files.list(Path.of(\"target/classes/a\")); }\n}\n",
+        ),
+        (
+            "deep/src/test/java/p/PartTest.java",
+            "package p;\nclass PartTest {\n  @Test void one() { Files.list(Path.of(\"target/classes/ab/a/Ta\")); }\n}\n",
+        ),
+        // Not every project has a `src`.
+        ("flat/code/Bell.java", "/** A bell. */\nclass Bell {\n}\n"),
+        (
+            "flat/test/p/FlatTest.java",
+            "package p;\nclass FlatTest {\n  @Test void one() { Files.list(Path.of(\"code\")); }\n}\n",
+        ),
+    ];
+    files.extend(
+        tests
+            .iter()
+            .map(|(file, text)| (file.as_str(), text.as_str())),
+    );
+    let project = Repository::of(&files);
+    for (file, from, to, expected) in [
+        (
+            "core/src/main/java/p/Gate.java",
+            "return 1",
+            "return 2",
+            "Above All Beside Calls Compiled FromTheRoot Gradle Lists OfP One",
+        ),
+        // What is there for people is read as well.
+        (
+            "core/src/main/java/p/Gate.java",
+            "A gate",
+            "A door",
+            "Above All Beside Compiled FromTheRoot Gradle Lists OfP One",
+        ),
+        (
+            "core/src/main/java/q/Lamp.java",
+            "A lamp",
+            "A light",
+            "Above All Beside Bytes Compiled Lists OfQ",
+        ),
+        (
+            "web/src/main/java/w/Page.java",
+            "A page",
+            "A site",
+            "Above Other",
+        ),
+        ("flat/code/Bell.java", "A bell", "A gong", "Above Flat"),
+        (
+            "deep/src/main/java/ab/a/Tap.java",
+            "return 1",
+            "return 2",
+            "Above Deep Klass Taps",
+        ),
+        (
+            "deep/src/main/kotlin/Bolt.kt",
+            "A bolt",
+            "A bar",
+            "Above Deep Klass OfA Part",
+        ),
+    ] {
+        project.edit(file, from, to);
+        let found = project.tests();
+        let names = found
+            .iter()
+            .filter_map(|test| test.strip_prefix("p.")?.strip_suffix("Test::one"));
+        assert_eq!(
+            names.collect::<Vec<_>>().join(" "),
+            expected,
+            "{file}: {to}"
+        );
+        project.reset();
+    }
 }

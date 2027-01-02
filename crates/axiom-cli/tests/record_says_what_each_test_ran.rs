@@ -118,8 +118,8 @@ impl Project {
             "src/test/java/p/WaitingTest.java",
             &test_class("WaitingTest", &waits),
         );
-        let source =
-            "java.nio.file.Files.readString(java.nio.file.Path.of(\"src/main/java/p/Gate.java\"));";
+        // Nothing in the code shows which file it opens, so this one is for the recording to find.
+        let source = "java.nio.file.Files.readString(java.nio.file.Path.of(String.join(\"/\", \"src\", \"main\", \"java\", \"p\", \"Gate.java\")));";
         write(
             "src/test/java/p/SourceTest.java",
             &test_class("SourceTest", source),
@@ -397,10 +397,20 @@ fn a_recording_that_came_with_the_code_is_not_gone_by() {
         project.write("src/main/java/p/Gate.java", &GATE.replace(from, to));
         project.affected()
     };
+    // The code says that this one opens it. Of a body a recording knows that better.
+    let opens = "new java.io.File(\"src/main/java/p/Gate.java\").length();";
+    project.write(
+        "src/test/java/p/PathTest.java",
+        &test_class("PathTest", opens),
+    );
+    project.commit();
     let (by_the_graph, _) = edit("return 1;", "return 2;");
-    assert!(!by_the_graph.is_empty());
+    assert!(
+        by_the_graph.iter().any(|test| test == "p.PathTest::works"),
+        "{by_the_graph:?}"
+    );
     let every = [
-        "Bytes", "Child", "Killed", "Module", "Open", "Red", "Shut", "Source", "Waiting",
+        "Bytes", "Child", "Killed", "Module", "Open", "Path", "Red", "Shut", "Source", "Waiting",
     ];
     let every = every
         .iter()

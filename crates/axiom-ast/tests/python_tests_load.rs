@@ -131,7 +131,7 @@ fn where_a_file_is_can_be_asked_for_one_thing() {
         );
         // The lines are read again, so the files have to be there.
         let tree = Tree::of(&[("tests/test_it.py", text.as_str())]);
-        names(tree.scan().tests_to_run([]))
+        names(tree.scan().tests_to_run([], &[]))
     };
     let one_thing = [
         (

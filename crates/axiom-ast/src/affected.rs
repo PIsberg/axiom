@@ -133,11 +133,16 @@ impl AstIndex {
         tests
     }
 
-    /// The tests that a change of these symbols can make fail: those that reach them, and
-    /// those that read files by paths they put together.
-    pub fn tests_to_run<'a>(&self, symbols: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    /// The tests that a change of these symbols in these files can make fail: those that reach
+    /// them, those that open one of the files by its path, and those that read files by paths they
+    /// put together.
+    pub fn tests_to_run<'a>(
+        &self,
+        symbols: impl IntoIterator<Item = &'a str>,
+        files: &[&str],
+    ) -> BTreeSet<String> {
         let mut tests = self.tests_reaching(symbols);
-        tests.extend(self.tests_that_read_the_tree());
+        tests.extend(self.tests_that_read(files));
         tests
     }
 
@@ -462,13 +467,15 @@ impl AstIndex {
     /// read files by paths that they put together, and any file can be one of those. One that
     /// runs for every test, as an extension that JUnit is told of does, mostly looks for its
     /// own directory. To follow that by `loads` ran 10,856 tests of async-test-lib for a line
-    /// in a workflow, where 10 have something to do with it.
-    fn tests_that_read_the_tree(&self) -> BTreeSet<String> {
+    /// in a workflow, where 10 have something to do with it. Beside them are those that open one
+    /// of `files`.
+    fn tests_that_read(&self, files: &[&str]) -> BTreeSet<String> {
         let asks = WHERE_IT_IS
             .iter()
             .flat_map(|word| self.symbols_with(word, |_, line| goes_on_from(line, word)));
         let starts = |text: &&str| self.symbols_with(text, |_, line| starts_there(line, text));
         let asks = asks.chain(WHERE_IT_STARTS.iter().flat_map(starts));
+        let asks = asks.chain(self.symbols_that_open(files));
         let nodes = self.nodes.read().unwrap();
         let is_of_test = |key: &String| {
             nodes.get(key).is_some_and(|node| node.kind == "test")
@@ -834,7 +841,7 @@ fn goes_on_from(line: &str, word: &str) -> bool {
 }
 
 /// How code asks where it is, in the languages that are read.
-const WHERE_IT_IS: [&str; 9] = [
+const WHERE_IT_IS: [&str; 11] = [
     "CARGO_MANIFEST_DIR",
     "__file__",
     "__dirname",
@@ -844,4 +851,6 @@ const WHERE_IT_IS: [&str; 9] = [
     "user.dir",
     "ClassFileImporter",
     "AnalyzeClasses",
+    "ApplicationModules",
+    "Konsist.",
 ];
