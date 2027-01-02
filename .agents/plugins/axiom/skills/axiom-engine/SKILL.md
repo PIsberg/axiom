@@ -62,6 +62,17 @@ Run rapid validation snippets across Java, Rust, Python, Go, TypeScript/JavaScri
 ```
 
 ### 4. Run Targeted Project Tests
+In a Java project that Maven builds, get a first answer after each edit without the build:
+```json
+{
+  "name": "axiom_quick_tests",
+  "arguments": {
+    "tests": ["OrderServiceTest"]
+  }
+}
+```
+Without `tests` it takes those that the change can make fail. The first call runs the build, to learn from it. `RED` has the failures. `GREEN_SO_FAR` is a reason to go on and no result: nothing is recorded, and `not_checked` names checks of the build that did not run. Run `confirm_with` by `axiom_run_tests` when you think that you are done.
+
 Execute project test runners (e.g. Maven, Gradle, Cargo, Pytest) for impacted tests:
 ```json
 {

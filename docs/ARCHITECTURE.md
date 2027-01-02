@@ -11,7 +11,7 @@ crate boundaries move.
 
 ## Part 1: The shape of it
 
-A Rust workspace of six crates producing **one binary**, `axiom`, which is
+A Rust workspace of seven crates producing **one binary**, `axiom`, which is
 simultaneously a CLI and an MCP server speaking JSON-RPC 2.0 over stdio. It
 indexes a target codebase into an in-memory symbol graph, persists that graph to
 `.axiom/index.json`, and answers queries against it.
@@ -22,7 +22,8 @@ Dependencies run one way. `axiom-proto` is the leaf; nothing depends on
 ```
 axiom-proto ──► everything     wire types only: AstNode, CtopReport, ProvenanceAttestation
 axiom-ast   ──► core           the indexer: parsers, symbol graph, blast radius, trigram search, disk I/O
-axiom-vmm   ──► core           the evaluator: wasmtime and native toolchain tiers
+axiom-vmm   ──► core, quick    the evaluator: wasmtime and native toolchain tiers
+axiom-quick ──► core           the tests of a change to Java, without the project's build
 axiom-crdt  ──► core           Tree-CRDT plus swarm simulation
 axiom-core  ──► cli            the MCP server: tool schemas and dispatch
 axiom-cli                      clap subcommands, all of which drive AxiomMcpServer
@@ -64,14 +65,20 @@ flowchart TB
         Lamport[Lamport clocks, deterministic tie-break]
     end
 
+    subgraph Quick ["axiom-quick: a first answer for Java"]
+        Watched[One build, watched]
+        AtOnce[javac for what changed, and the JVM of the tests]
+    end
+
     Prov[["axiom-proto: sealed, chained ProvenanceAttestation"]]
 
-    Agent <-->|9 tools| MCP
+    Agent <-->|10 tools| MCP
     CLI --> Dispatch
     MCP --> Dispatch
     Dispatch --> Ast
     Dispatch --> Vmm
     Dispatch --> Crdt
+    Dispatch -->|signal, no verdict| Quick
     Vmm -->|CtopReport| Dispatch
     Dispatch --> Prov
 ```
@@ -201,7 +208,7 @@ than be silently over- or under-served.
 **What it prunes is measured, not asserted.** Run
 `.github/scripts/blast_radius_stats.py` against a scanned tree; the README quotes
 its output for two trees. The short version: on an 11,427-test Java suite a symbol
-selects a median of 7 tests, and on this 825-test repository it selects a median
+selects a median of 7 tests, and on this 850-test repository it selects a median
 of 3 (2027-01-02, depth 1). The saving scales with the suite, and no fixed percentage holds across
 repositories.
 
@@ -417,6 +424,27 @@ trusted not to miss an event.
 
 ---
 
+### 2.11 Java tests without the build
+
+`axiom quick` and `axiom_quick_tests` are for the time between an edit and the answer of the build.
+The project's own Maven command runs once, with a Java agent in `JAVA_TOOL_OPTIONS` that writes down
+how each JVM of the tests was started. What the build made is copied to `.axiom/quick`. After that an
+answer takes four steps: find the source that changed by its text, compile it with the classes of
+before on the class path, compile whoever uses a declaration that is another one now, and run the
+tests as they were run.
+
+It is a copy for a reason. Maven decides by what is in `target` and how old it is, so a class that
+something else put there would be taken for its own. Nothing here writes there.
+
+**The last version of a file is compiled first, and has to give the classes of the build, byte for
+byte.** Where it does not, as after Lombok or a weaver, the build runs. So the cases that cannot be done
+need no list. What is known to be outside of that proof is a `not_checked` or a `not_run` in the answer:
+javac plugins, `-Werror`, tests that read `target`.
+
+The answer is a signal. It has no `task_id`, nothing is written to the ledger, and `confirm_with` has the
+command that gives a verdict. Cache keys for the build tools, a build that is kept warm and Gradle
+were asked for with it (#217) and are not built.
+
 ## Part 3: Designed, and not built
 
 Everything in this section appeared in earlier versions of this document in the
@@ -430,7 +458,7 @@ never measured against anything.
 | Zero-syscall memory cycling via `MADV_DONTNEED` | Not built. There is no guest RAM to cycle. |
 | `<0.1ms` and `<15ms` sandbox latencies | A snippet is compiled and run. Rust median 220 ms on the development machine, or 125 ms when the compiled artifact is reused; `rustc` dominates. Measure with `axiom bench`. |
 | Global CAS reuse of pre-compiled bytecode for `0ms` compilation | Built differently. The compiled artifact of a snippet is kept on disk and reused for the same source under the same toolchain (`crates/axiom-vmm/src/artifact_cache.rs`). It still runs, and nothing takes 0 ms. |
-| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 7 of 11,427 on a Java tree, 3 of 825 here. Some symbols reach no test at all. |
+| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 7 of 11,427 on a Java tree, 3 of 850 here. Some symbols reach no test at all. |
 | Optimistic staging pipeline re-evaluating merged CRDT deltas | Not built. The CRDT converges; nothing type-checks the merged result. |
 | Synthetic dependency edges for `@Inject` and `@Provides` | Built for Java's annotations, read from the source like everything else (`crates/axiom-ast/tests/synthetic_di_blast_radius.rs`). |
 | SLSA Level 4+ attestation | A provenance record tying a prompt, a symbol and a check together. Not SLSA at any level. |

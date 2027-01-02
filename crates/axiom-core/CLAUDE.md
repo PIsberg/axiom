@@ -1,7 +1,7 @@
 # axiom-core
 
-The MCP server. `src/mcp.rs` (2,639 lines) declares and dispatches every surface the agent sees:
-9 tools, 3 prompts, 3 resources. The CLI is not a separate code path; every subcommand constructs
+The MCP server. `src/mcp.rs` (2,687 lines) declares and dispatches every surface the agent sees:
+10 tools, 3 prompts, 3 resources. The CLI is not a separate code path; every subcommand constructs
 an `AxiomMcpServer` and calls these same functions, so a bug reproduced through
 `axiom blast-radius` is the bug an agent sees through `axiom_get_blast_radius`.
 
@@ -236,6 +236,21 @@ line stands for its file, and it selected 10,733 of 10,896 tests, so the recorde
 
 `git.rs` is the one place that starts git, here and in the gate: without the `GIT_DIR` that a hook has.
 `tests/affected_tests_of_a_diff.rs` works in real repositories.
+
+## `axiom quick` gives a signal, and `quick.rs` has what it may say
+
+`Quick` is `axiom_quick_tests` and `axiom quick`: which test classes, by which build of Maven, and the answer.
+`axiom-quick` compiles and runs them, and its `CLAUDE.md` has the rules for that.
+
+- **It never says `PASSED`, and gives no `task_id`.** Tests ran and nothing else of the build did, so there is nothing to
+  attest. `confirm_with` is the command for `axiom_run_tests`.
+- **Green is every test that was asked for.** One that did not run is in `not_run` with the reason, and then the signal is
+  `NOT_ESTABLISHED`. Another build that the change reaches is in `beside_these`.
+- **What goes into the command is what was looked at.** `split` and `maven` take the name of a test from `name_for_maven`.
+  They read two different ones at first, the name of the file and that of the class, and a class of Kotlin could put
+  `$(...)` into a command that is run here and not only shown.
+- **`compare` says nothing about what the build did not get to.** Maven ends at the first red run of tests, and with that as
+  a difference half of all comparisons were wrong.
 
 ## Seeding is asked for, not automatic
 
