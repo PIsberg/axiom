@@ -43,6 +43,25 @@ pub(crate) fn unescaped(text: &str) -> String {
     found
 }
 
+/// Hands over the keys in a text of `java.util.Properties`. One that is written with a `\` is
+/// handed over as a secret, since what it says is not worked out here.
+fn keys_in(text: &str, mut each: impl FnMut(&str)) {
+    let mut goes_on = false;
+    for line in text.replace("\r\n", "\n").split(['\n', '\r']) {
+        let slashes = line.len() - line.trim_end_matches('\\').len();
+        let was_going_on = goes_on;
+        let line = line.trim_start();
+        let is_comment = !was_going_on && line.starts_with(['#', '!']);
+        goes_on = !is_comment && slashes % 2 == 1;
+        if was_going_on || is_comment || line.is_empty() {
+            continue;
+        }
+        let is_end = |c: char| c.is_whitespace() || matches!(c, '=' | ':');
+        let key = line.split(is_end).next().unwrap_or("");
+        each(if key.contains('\\') { "secret" } else { key });
+    }
+}
+
 /// The path of something below the root, by what it really is.
 fn from_root(root: &Path, path: &Path) -> Option<String> {
     let real = std::fs::canonicalize(path).ok()?;
@@ -125,7 +144,15 @@ impl Seen {
                     }
                     seen.jvm.environment.extend(pair);
                 }
-                "setting" => seen.jvm.settings.extend(pair()),
+                "setting" => {
+                    let pair = pair();
+                    if let Some((name, text)) = &pair
+                        && name == "configurationParameters"
+                    {
+                        keys_in(text, |key| seen.may_be_a_secret(key));
+                    }
+                    seen.jvm.settings.extend(pair);
+                }
                 "unknown" => {
                     seen.not = Some("what Surefire told JUnit was not found".to_string());
                 }
@@ -712,6 +739,9 @@ mod tests {
             "argument\t-Ddb.password=x",
             "property\tdb.password=x",
             "environment\tDB_PASSWORD=x",
+            "setting\tconfigurationParameters=a = b\\ndb.password = x",
+            "setting\tconfigurationParameters=a = b\\\\\\nc\\n  db.password:x",
+            "setting\tconfigurationParameters=db.pass\\\\u0077ord x",
         ] {
             assert!(seen(&[line]).not.is_some(), "{line}");
         }
@@ -719,6 +749,7 @@ mod tests {
             "argument\t-Dshop.word=a",
             "property\tshop.word=a",
             "environment\tWORD=a",
+            "setting\tconfigurationParameters=# a password\\nshop.word = password",
         ] {
             assert_eq!(seen(&[line]).not, None, "{line}");
         }

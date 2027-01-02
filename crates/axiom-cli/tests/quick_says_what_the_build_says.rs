@@ -682,26 +682,32 @@ fn a_file_name_is_no_part_of_a_command() {
         &format!("core/src/test/java/shop/{name}.java"),
         &test_of("shop", "HitTest", &[("runs", "")]),
     );
-    for asked in [&["--tests", "*Test"][..], &[]] {
+    // In Kotlin the class can have such a name in a file with another one.
+    let class = "$(touch hat)Test";
+    let text = [
+        "package shop",
+        "import org.junit.Test",
+        &format!("class `{class}` {{"),
+        "    @Test",
+        "    fun runs() {",
+        "        Price(1)",
+        "    }",
+        "}",
+        "",
+    ];
+    project.write("core/src/test/java/shop/PlainTest.kt", &text.join("\n"));
+    // By the files the one in Java is named, and by the change the one in Kotlin.
+    for (asked, left) in [(&["--tests", "*Test"][..], name), (&[], class)] {
         let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
             .args(["quick", "--plan", "--format", "json"])
             .args(asked)
             .current_dir(&project.0)
             .output()
             .unwrap();
-        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
         let why = "its name cannot stand in a command";
-        match serde_json::from_str::<Value>(&said) {
-            Ok(plan) => {
-                assert_eq!(plan["not_run"][format!("shop.{name}")], why, "{plan}");
-                assert!(!plan["plan"].to_string().contains("touch"), "{plan}");
-            }
-            // There is no other test that the new file is for.
-            Err(_) => {
-                let said = String::from_utf8_lossy(&out.stderr).into_owned();
-                assert!(asked.is_empty() && said.contains(why), "{said}");
-            }
-        }
+        assert_eq!(plan["not_run"][format!("shop.{left}")], why, "{plan}");
+        assert!(!plan["plan"].to_string().contains("touch"), "{plan}");
     }
 }
 

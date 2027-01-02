@@ -92,6 +92,11 @@ fn has_tests(path: &str, text: &str) -> bool {
     !is_abstract && (text.split('@').skip(1).any(is_mark) || text.contains("extends "))
 }
 
+/// What Maven is told a test by. It goes into a command, so `split` looks at the same.
+fn name_for_maven(one: &Wanted) -> &str {
+    one.class.rsplit('.').next().unwrap_or(&one.class)
+}
+
 fn class_of(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.split('.').next().unwrap_or(name)
@@ -319,8 +324,9 @@ impl Quick {
                 Some(("mvn", _)) if jvm::is_for_failsafe(class) => {
                     "Maven runs a class of that name with Failsafe, in `mvn verify`"
                 }
-                // The command is run here, and a repository names its files.
-                Some(("mvn", _)) if !commands::is_name(class) => {
+                // The command is run here, and a repository names its classes and its files. The
+                // two can be different in Kotlin.
+                Some(("mvn", _)) if !commands::is_name(name_for_maven(&one)) => {
                     "its name cannot stand in a command"
                 }
                 Some(("mvn", dir)) if can_be_said(dir) => {
@@ -651,9 +657,7 @@ fn maven(
         true => String::new(),
         false => format!(" -pl {} -am", quoted(&below.join(","))),
     };
-    let classes = wanted
-        .iter()
-        .map(|one| class_of(&one.class.replace('.', "/")).to_string());
+    let classes = wanted.iter().map(|one| name_for_maven(one).to_string());
     let tests: BTreeSet<String> = match named.is_empty() {
         true => classes.collect(),
         false => named.iter().cloned().collect(),
