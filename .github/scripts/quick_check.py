@@ -1,8 +1,8 @@
 """Ask `axiom quick` and Maven the same questions and fail where they answer differently.
 
 The tests in Rust have a build of their own, with a JUnit of 60 lines. Here it is the real Maven,
-Surefire, JUnit 5 and JUnit 4: what they call a test, how they start its JVM and what their
-compiler plugin writes are theirs to change.
+Surefire, JUnit 6 and JUnit 4: what they call a test, how they start its JVM, what they tell it
+about tags and parameters, and what their compiler plugin writes are theirs to change.
 
 A project of two modules is built once. Then each change is made, and `axiom quick --check` runs
 the tests without the build and with it. It has to answer without the build, or nothing was
@@ -220,9 +220,22 @@ class OtherTest {
 }
 """
 
+SLOW_TEST = """package shop;
+
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+
+@Tag("slow")
+class SlowTest {
+    @Test
+    void waits() {}
+}
+"""
+
 PRICE_AT = "core/src/main/java/shop/Price.java"
 TEST_AT = "core/src/test/java/shop/PriceTest.java"
 OTHER_TEST_AT = "core/src/test/java/shop/OtherTest.java"
+SLOW_TEST_AT = "core/src/test/java/shop/SlowTest.java"
 CART_AT = "app/src/main/java/app/Cart.java"
 FILES = {
     "pom.xml": POM,
@@ -303,6 +316,16 @@ def main():
             else:
                 wrong += 1
                 print(f"WRONG: {name}, expected {signal}: {json.dumps(answer, indent=1)}")
+        # Surefire passes over a class when none of its tests has the right tags. The build is asked
+        # once, and that takes JVMs that come to their end, which a hook of ours sees.
+        write(root, SLOW_TEST_AT, SLOW_TEST)
+        quick(axiom, root, "--check", tests="SlowTest,OtherTest")
+        answer = quick(axiom, root, tests="SlowTest,OtherTest")
+        [run] = answer["runs"]
+        why = answer.get("not_run", {}).get("shop.SlowTest", "")
+        if run["ran_by"] != "axiom" or "did not run it either" not in why or answer["tests_passed"] != 1:
+            sys.exit(f"SlowTest should be known as one that no build runs: {json.dumps(answer, indent=1)}")
+        print("ok: a class that no build runs is named")
     if wrong:
         sys.exit(f"{wrong} of {len(CHANGES)} were not answered as Maven does")
 

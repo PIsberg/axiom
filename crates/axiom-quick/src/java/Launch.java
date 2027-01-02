@@ -24,11 +24,11 @@ import java.util.concurrent.ConcurrentHashMap;
  * is compiled once for all of them. Each result is written as soon as it is there: a test can end
  * the JVM.
  */
-public final class Tests {
+public final class Launch {
     private final PrintWriter out;
     private final Map<String, String> settings = new HashMap<>();
 
-    private Tests(PrintWriter out) {
+    private Launch(PrintWriter out) {
         this.out = out;
     }
 
@@ -40,7 +40,7 @@ public final class Tests {
         List<String> wanted = Files.readAllLines(Paths.get(args[2]), StandardCharsets.UTF_8);
         try (PrintWriter out =
                 new PrintWriter(Files.newBufferedWriter(Paths.get(args[3]), StandardCharsets.UTF_8))) {
-            Tests tests = new Tests(out);
+            Launch tests = new Launch(out);
             try {
                 while (!wanted.isEmpty() && wanted.get(0).startsWith("@")) {
                     String line = wanted.remove(0);
@@ -226,7 +226,7 @@ public final class Tests {
         }
         Object ours =
                 Proxy.newProxyInstance(
-                        Tests.class.getClassLoader(), new Class<?>[] {listeners}, this::heard);
+                        Launch.class.getClassLoader(), new Class<?>[] {listeners}, this::heard);
         Object all = java.lang.reflect.Array.newInstance(listeners, 1);
         java.lang.reflect.Array.set(all, 0, ours);
         load("org.junit.platform.launcher.Launcher")

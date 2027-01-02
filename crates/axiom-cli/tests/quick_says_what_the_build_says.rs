@@ -61,6 +61,7 @@ public class Build {
             String from = Paths.get(module, "src/test/java").toString();
             List<String> names = all.stream()
                     .map(file -> file.substring(from.length() + 1, file.length() - 5).replace('\\', '.').replace('/', '.'))
+                    .filter(name -> !Files.exists(Paths.get("hides")) || !name.endsWith("LabelTest"))
                     .collect(Collectors.toList());
             List<String> arguments = new ArrayList<>(Arrays.asList(
                     "-Dshop.mode=" + (Files.exists(Paths.get("closed")) ? "closed" : "open"),
@@ -258,7 +259,7 @@ public class Cart {
 }
 ";
 
-fn test_of(package: &str, name: &str, tests: &[(&str, &str)]) -> String {
+fn class_with(package: &str, name: &str, tests: &[(&str, &str)]) -> String {
     let tests: String = tests
         .iter()
         .map(|(name, body)| format!("\n    @Test\n    public void {name}() throws Exception {{\n        {body}\n    }}\n"))
@@ -312,12 +313,12 @@ impl Project {
         let prices = prices.each_ref().map(|(name, body)| (*name, body.as_str()));
         write(
             "core/src/test/java/shop/PriceTest.java",
-            &test_of("shop", "PriceTest", &prices),
+            &class_with("shop", "PriceTest", &prices),
         );
         let label = is("new Label().currency()", "\"kr\"");
         write(
             "core/src/test/java/shop/LabelTest.java",
-            &test_of("shop", "LabelTest", &[("reads", &label)]),
+            &class_with("shop", "LabelTest", &[("reads", &label)]),
         );
         let cart = [
             ("sums", is("new Cart().sum()", "375")),
@@ -326,7 +327,7 @@ impl Project {
         let cart = cart.each_ref().map(|(name, body)| (*name, body.as_str()));
         write(
             "app/src/test/java/app/CartTest.java",
-            &test_of("app", "CartTest", &cart),
+            &class_with("app", "CartTest", &cart),
         );
         write(".gitignore", "target/\nlib/\nbuilds.txt\n");
 
@@ -543,7 +544,7 @@ fn files_that_come_and_go() {
     let new = "core/src/test/java/shop/NewTest.java";
     project.write(
         new,
-        &test_of("shop", "NewTest", &[("first", &first), ("second", &first)]),
+        &class_with("shop", "NewTest", &[("first", &first), ("second", &first)]),
     );
     let answer = project.alone("NewTest,CartTest");
     assert_eq!(
@@ -680,7 +681,7 @@ fn a_file_name_is_no_part_of_a_command() {
     let name = "$(touch hit)Test";
     project.write(
         &format!("core/src/test/java/shop/{name}.java"),
-        &test_of("shop", "HitTest", &[("runs", "")]),
+        &class_with("shop", "HitTest", &[("runs", "")]),
     );
     // In Kotlin the class can have such a name in a file with another one.
     let class = "$(touch hat)Test";
@@ -803,7 +804,7 @@ fn nothing_is_green_that_did_not_run() {
 
     // What is in target is the build's, and not what was compiled here.
     let reads = "new java.io.File(\"target/classes\").list();";
-    project.write(empty, &test_of("shop", "EmptyTest", &[("reads", reads)]));
+    project.write(empty, &class_with("shop", "EmptyTest", &[("reads", reads)]));
     let answer = project.alone("EmptyTest,PriceTest");
     assert_eq!(answer["signal"], "NOT_ESTABLISHED", "{answer}");
     assert!(
@@ -816,7 +817,7 @@ fn nothing_is_green_that_did_not_run() {
     // The JVM is gone before the others could run, and the build says what it says to that.
     project.write(
         empty,
-        &test_of(
+        &class_with(
             "shop",
             "EmptyTest",
             &[("ends", "Runtime.getRuntime().halt(0);")],
@@ -875,6 +876,32 @@ fn a_difference_from_the_build_is_an_error() {
         json!(["app.CartTest"]),
         "{answer}"
     );
+}
+
+/// Surefire passes over a class for its name, and nothing else here would know that. To ask the build
+/// each time would take its time each time.
+#[test]
+fn what_the_build_does_not_run_is_asked_once() {
+    let project = Project::new();
+    project.write("hides", "");
+    project.build(ALL);
+    let answer = project.alone(ALL);
+    assert_eq!(answer["signal"], "NOT_ESTABLISHED", "{answer}");
+    let why = "the build that was kept did not run it either";
+    assert_eq!(answer["not_run"], json!({ "shop.LabelTest": why }));
+    assert_eq!(answer["tests_passed"], 4, "{answer}");
+
+    // By itself there is no JVM of tests to learn from, and it is still known.
+    assert_eq!(project.alone("LabelTest")["not_run"]["shop.LabelTest"], why);
+
+    // It can have been for something in the class, such as a tag.
+    project.remove("hides");
+    let test = "core/src/test/java/shop/LabelTest.java";
+    let text = std::fs::read_to_string(project.0.join(test)).unwrap();
+    project.write(test, &format!("{text}// a"));
+    let asked = project.build("LabelTest");
+    assert!(asked.contains("LabelTest.java was not run by"), "{asked}");
+    assert_eq!(project.alone("LabelTest")["signal"], "GREEN_SO_FAR");
 }
 
 #[test]

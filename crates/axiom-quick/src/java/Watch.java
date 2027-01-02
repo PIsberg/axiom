@@ -41,6 +41,7 @@ public final class Watch implements ClassFileTransformer {
     private final Map<String, String> settings = settings();
     private final Set<String> jars = new HashSet<>();
     private boolean hasSaid;
+    private boolean hasEnd;
 
     private Watch(Path to) {
         this.to = to;
@@ -173,15 +174,34 @@ public final class Watch implements ClassFileTransformer {
             line(text, "jar", Paths.get(java.net.URI.create(source.getLocation().toString())).toString());
         }
         if (text.length() > 0) {
-            try (PrintWriter out =
-                    new PrintWriter(
-                            Files.newBufferedWriter(
-                                    to,
-                                    StandardCharsets.UTF_8,
-                                    StandardOpenOption.CREATE,
-                                    StandardOpenOption.APPEND))) {
-                out.print(text);
-            }
+            write(text);
+        }
+        if (runner != null && !hasEnd) {
+            hasEnd = true;
+            Runtime.getRuntime().addShutdownHook(new Thread(this::end));
+        }
+    }
+
+    /** A JVM that was killed, or that ended itself in the middle of a test, does not get here. */
+    private synchronized void end() {
+        try {
+            StringBuilder text = new StringBuilder();
+            line(text, "end", "");
+            write(text);
+        } catch (IOException e) {
+            // Then it looks like one that was killed.
+        }
+    }
+
+    private void write(StringBuilder text) throws IOException {
+        try (PrintWriter out =
+                new PrintWriter(
+                        Files.newBufferedWriter(
+                                to,
+                                StandardCharsets.UTF_8,
+                                StandardOpenOption.CREATE,
+                                StandardOpenOption.APPEND))) {
+            out.print(text);
         }
     }
 

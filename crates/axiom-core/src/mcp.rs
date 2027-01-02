@@ -75,6 +75,9 @@ answer, names what somebody else changed under code you wrote: look at each symb
 used_in, and ask once more before you say that you are done. \
 axiom_search_regex searches source text.
 
+While you work in a Java project that Maven builds, axiom_quick_tests runs tests without the \
+build, in seconds. It is a first signal and nothing to attest.
+
 Before a change is finished, axiom_affected_tests names every test that the whole diff \
 can make fail, with the commands that run them. It says so when only a full run will do.";
 
@@ -1403,7 +1406,7 @@ impl AxiomMcpServer {
                         },
                         {
                             "name": "axiom_quick_tests",
-                            "description": "Run tests of a Java project (Maven, JUnit 4 or 5) without its build, for a first answer while you work. Use it after an edit, where you would run mvn test for a few classes: only the source that changed and what uses a changed declaration is compiled, apart from target, and the tests run as the build ran them. That is seconds where Maven compiles a whole module. The first call runs the build, to learn from it, and so does each one where this cannot know the answer, such as after a change to a pom.xml; why_the_build says so. signal is RED for a failing test or source that does not compile, with failures or does_not_compile; GREEN_SO_FAR when every test that was asked for ran and passed; NOT_ESTABLISHED otherwise, with not_run. Nothing is recorded and there is no verdict to attest: run confirm_with by axiom_run_tests for that.",
+                            "description": "Run tests of a Java project (Maven, JUnit 4 or 5) without its build, for a first answer while you work. Use it after an edit, where you would run mvn test for a few classes: only the source that changed and what uses a changed declaration is compiled, apart from target, and the tests run as the build ran them. That is seconds where Maven compiles a whole module. The first call runs the build, to learn from it, and so does each one where this cannot know the answer, such as after a change to a pom.xml; why_the_build says so. signal is RED for a failing test or source that does not compile, with failures or does_not_compile; GREEN_SO_FAR when every test that was asked for ran and passed; NOT_ESTABLISHED otherwise, with not_run. not_checked names what the build refuses beside errors, such as Error Prone, and was not looked at. Nothing is recorded and there is no verdict to attest: run confirm_with by axiom_run_tests for that.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {

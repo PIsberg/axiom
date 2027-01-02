@@ -55,6 +55,8 @@ pub struct Quick {
     left: BTreeMap<String, String>,
     /// What a change can break beside what runs here.
     beside: Option<String>,
+    /// The command that was given, if one was.
+    given: Option<String>,
 }
 
 /// The quick answer beside that of the build about the same tests.
@@ -167,6 +169,7 @@ impl Quick {
             parts: Vec::new(),
             left: BTreeMap::new(),
             beside: None,
+            given: asked.command.map(str::to_string),
         };
         let top = quick.root.clone();
         let index = AstIndex::at(&top);
@@ -369,6 +372,7 @@ impl Quick {
             root: &self.root,
             files: &self.files,
             build: &part.build,
+            given: self.given.as_deref(),
             timeout: self.timeout,
         }
     }
@@ -382,10 +386,10 @@ impl Quick {
             let project = self.project(part);
             let (answer, why) = match project.at_once(&part.wanted) {
                 Ok(answer) => (answer, None),
-                Err(why) => (project.build(&part.command)?, Some(why)),
+                Err(why) => (project.build(&part.command, &part.wanted)?, Some(why)),
             };
             if is_checked && why.is_none() {
-                let build = project.build(&part.command)?;
+                let build = project.build(&part.command, &part.wanted)?;
                 compared.push(compare(part, &answer, &build));
             }
             runs.push((part, answer, why));

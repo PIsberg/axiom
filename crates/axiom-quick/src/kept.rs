@@ -32,6 +32,9 @@ pub(crate) struct Kept {
     pub outputs: BTreeMap<String, Output>,
     /// How tests run, by the directory with their classes.
     pub modules: BTreeMap<String, Runs>,
+    /// Tests that were asked for and that a green build did not run, by their files, with the
+    /// digest of what that can be for: the text and the command.
+    pub not_run: BTreeMap<String, String>,
     /// What the compiler of the build is told to refuse beside what is wrong.
     pub refuses: BTreeSet<String>,
     /// What lies beside the source of a module and is none, by its digest.

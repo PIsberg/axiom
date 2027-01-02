@@ -43,6 +43,8 @@ pub struct Project<'a> {
     pub files: &'a BTreeSet<String>,
     /// The directory that Maven is started in.
     pub build: &'a str,
+    /// The command that somebody gave for it. None where it is ours, which changes with the tests.
+    pub given: Option<&'a str>,
     /// How long one command can take.
     pub timeout: Duration,
 }
@@ -156,9 +158,10 @@ impl Project<'_> {
         at_once::plan(self, wanted)
     }
 
-    /// Runs a command of the project, and keeps what it built for the next time.
-    pub fn build(&self, command: &str) -> Result<Answer, String> {
-        watched::build(self, command)
+    /// Runs a command of the project that is for these tests, and keeps what it built for the
+    /// next time.
+    pub fn build(&self, command: &str, wanted: &[Wanted]) -> Result<Answer, String> {
+        watched::build(self, command, wanted)
     }
 
     /// Where it keeps that.

@@ -145,7 +145,7 @@ def test_cli_and_mcp_runtime(binary_path: str):
         assert len(idx_data.get("nodes", {})) >= 3, f"Expected at least 3 symbols indexed, got: {idx_data}"
         log(f"Workspace indexed successfully with {len(idx_data['nodes'])} symbols.")
 
-        # 5. Test Live stdio MCP Handshake and all 9 tools
+        # 5. Test Live stdio MCP Handshake and all 10 tools
         log("Starting stdio MCP server session...")
         proc = subprocess.Popen(
             [binary_path, "serve"],
@@ -187,6 +187,7 @@ def test_cli_and_mcp_runtime(binary_path: str):
             "axiom_query_symbol",
             "axiom_get_blast_radius",
             "axiom_affected_tests",
+            "axiom_quick_tests",
             "axiom_eval_patch",
             "axiom_run_tests",
             "axiom_apply_mutation",

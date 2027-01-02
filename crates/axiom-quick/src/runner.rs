@@ -35,7 +35,7 @@ struct Heard {
     timed_out: bool,
 }
 
-/// How `Tests.java` is given it, each on a line of its own.
+/// How `Launch.java` is given it, each on a line of its own.
 fn escaped(text: &str) -> String {
     text.replace('\\', "\\\\")
         .replace('\n', "\\n")
@@ -123,7 +123,7 @@ impl Runner<'_> {
         let properties = jvm.properties.iter();
         arguments.extend(properties.map(|(name, value)| format!("-D{name}={value}")));
         arguments.extend(["-cp".to_string(), path.to_string_lossy().into_owned()]);
-        arguments.extend(["axiom.quick.Tests", how, &jvm.runner].map(str::to_string));
+        arguments.extend(["axiom.quick.Launch", how, &jvm.runner].map(str::to_string));
         arguments.extend([text(&tests), text(&results)]);
         let file = here.join("arguments");
         std::fs::write(&file, tools::arguments(&arguments)).map_err(failed)?;

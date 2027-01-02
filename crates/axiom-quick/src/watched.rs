@@ -1,11 +1,12 @@
 //! The project's own build, watched, and what is kept of it for the next time.
 
+use crate::at_once::not_run_for;
 use crate::class_file::{ClassFile, Difference};
-use crate::kept::{Entry, Jvm, Module, Output, Runs, Source, Stamp, Store, files_below};
+use crate::kept::{Entry, Jvm, Kept, Module, Output, Runs, Source, Stamp, Store, files_below};
 use crate::reports::{Case, Reports, shell};
 use crate::tree::{Tree, is_source};
 use crate::uses::Uses;
-use crate::{Answer, By, Project, tools};
+use crate::{Answer, By, Project, Wanted, tools};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,8 @@ struct Seen {
     jvm: Jvm,
     path: Vec<String>,
     jars: Vec<String>,
+    /// Whether it came to its end, and was not ended by a test or from outside.
+    has_ended: bool,
     /// Why this cannot be kept.
     not: Option<String>,
     /// Which of those side by side this was, and whether it was for one class, where Surefire
@@ -157,6 +160,7 @@ impl Seen {
                     seen.not = Some("what Surefire told JUnit was not found".to_string());
                 }
                 "jar" => seen.jars.push(said),
+                "end" => seen.has_ended = true,
                 _ => {}
             }
         }
@@ -241,7 +245,7 @@ const CANNOT_LOAD: [&str; 3] = [
 ];
 
 /// Runs a command of the project and keeps what it built, if that can be told.
-pub(crate) fn build(project: &Project, command: &str) -> Result<Answer, String> {
+pub(crate) fn build(project: &Project, command: &str, wanted: &[Wanted]) -> Result<Answer, String> {
     let started = Instant::now();
     let failed = |e: std::io::Error| format!("nothing can be kept of a build: {e}");
     let store = Store::open(project.root, project.build).map_err(failed)?;
@@ -304,12 +308,33 @@ pub(crate) fn build(project: &Project, command: &str) -> Result<Answer, String> 
     let is_same = tree.sources() == sources && tree.build_files() == build_files;
     answer.not_kept = if unseen.is_some() {
         unseen
-    } else if seen.is_empty() {
-        Some("no JVM was seen that ran tests with JUnit".to_string())
     } else if !is_same {
         Some("the source changed while it was built".to_string())
     } else {
-        keep(project, &store, &tree, seen, build_files, &answer).err()
+        let root = project.root.to_string_lossy().into_owned();
+        let old = store
+            .load(&root)
+            .filter(|old| old.build_files == build_files);
+        let is_known = old.is_some();
+        let mut kept = old.unwrap_or_default();
+        kept.build_files = build_files;
+        // What was to come after a test that ended its JVM was not passed over.
+        let is_all = answer.succeeded && seen.iter().all(|jvm| jvm.has_ended);
+        for one in wanted {
+            if answer.ran.contains_key(&one.class) {
+                kept.not_run.remove(&one.file);
+            } else if is_all && one.methods.is_none() {
+                let what_for = not_run_for(project, &one.file);
+                kept.not_run.insert(one.file.clone(), what_for);
+            }
+        }
+        if !seen.is_empty() {
+            keep(project, &store, &tree, seen, kept, &answer).err()
+        } else if is_known {
+            store.save(&mut kept).map_err(failed).err()
+        } else {
+            Some("no JVM was seen that ran tests with JUnit".to_string())
+        }
     };
     Ok(answer)
 }
@@ -319,16 +344,11 @@ fn keep(
     store: &Store,
     tree: &Tree,
     seen: Vec<Seen>,
-    build_files: BTreeMap<String, String>,
+    mut kept: Kept,
     built: &Answer,
 ) -> Result<(), String> {
     let (seconds, ran) = (built.seconds, &built.ran);
-    let root = project.root.to_string_lossy().into_owned();
-    let old = store
-        .load(&root)
-        .filter(|old| old.build_files == build_files);
-    let mut kept = old.unwrap_or_default();
-    (kept.root, kept.build_files, kept.seconds) = (root, build_files, seconds);
+    (kept.root, kept.seconds) = (project.root.to_string_lossy().into_owned(), seconds);
 
     // By the directory of the tests and by what one run of them differs from another in.
     let mut modules: BTreeMap<String, BTreeMap<String, Run>> = BTreeMap::new();

@@ -122,6 +122,14 @@ fn wrong(e: std::io::Error) -> String {
     format!("nothing of it can be kept: {e}")
 }
 
+/// What a build can pass over a test for, beside the files that say how it is built.
+pub(crate) fn not_run_for(project: &Project, file: &str) -> String {
+    let mut all = project.given.unwrap_or("").as_bytes().to_vec();
+    all.push(0);
+    all.extend(std::fs::read(project.root.join(file)).unwrap_or_default());
+    digest(&all)
+}
+
 /// Looks whether this can be done without the build. Nothing is written.
 fn ready(project: &Project, tree: &Tree, wanted: &[Wanted]) -> Result<Ready, String> {
     let root = project.root.to_string_lossy().into_owned();
@@ -139,6 +147,20 @@ fn ready(project: &Project, tree: &Tree, wanted: &[Wanted]) -> Result<Ready, Str
     let mut left_out = BTreeMap::new();
     let mut by_module: BTreeMap<String, Vec<Wanted>> = BTreeMap::new();
     for one in wanted {
+        match kept.not_run.get(&one.file) {
+            Some(was) if *was == not_run_for(project, &one.file) => {
+                let why = "the build that was kept did not run it either";
+                left_out.insert(one.class.clone(), why.to_string());
+                continue;
+            }
+            Some(_) => {
+                return Err(format!(
+                    "{} was not run by the build that was kept, and it or the command is another one",
+                    one.file
+                ));
+            }
+            None => {}
+        }
         let of = tree.module_of(&one.file);
         let is_in = |(_, output): &(&String, &Output)| {
             let is_below = |root: &String| one.file.starts_with(root.as_str());

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 const SOURCES: [(&str, &str); 3] = [
     ("Watch.java", include_str!("java/Watch.java")),
     ("Compiler.java", include_str!("java/Compiler.java")),
-    ("Tests.java", include_str!("java/Tests.java")),
+    ("Launch.java", include_str!("java/Launch.java")),
 ];
 const MANIFEST: &str = "Premain-Class: axiom.quick.Watch\n";
 
@@ -51,17 +51,21 @@ pub(crate) fn jar(root: &Path) -> Result<PathBuf, String> {
         Ok(home) if !home.trim().is_empty() => java_of(&home),
         _ => PathBuf::from("java"),
     };
-    let compile = "-m jdk.compiler/com.sun.tools.javac.Main --release 11 -encoding UTF-8 -d classes Watch.java Compiler.java Tests.java";
+    let compile = "-m jdk.compiler/com.sun.tools.javac.Main --release 11 -encoding UTF-8 -d classes Watch.java Compiler.java Launch.java";
     let pack = "-m jdk.jartool/sun.tools.jar.Main cfm tools.jar manifest.txt -C classes .";
     for arguments in [compile, pack] {
         let mut command = Command::new(&java);
         command
             .args(arguments.split(' '))
             .current_dir(scratch.path());
+        // A JVM first says which options it found in the environment.
         let wrong = |said: String| {
+            let is_error = |line: &&str| line.to_lowercase().contains("error");
+            let line = said.lines().find(is_error).or(said.lines().last());
             format!(
-                "a JDK of 11 or later is needed, and {}: {said}",
-                java.display()
+                "{} could not make what watches a build, which takes a JDK of 11 or later: {}",
+                java.display(),
+                line.unwrap_or("it says nothing").trim()
             )
         };
         let done = axiom_vmm::native::run_with_timeout(command, Duration::from_secs(120))
