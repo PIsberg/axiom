@@ -3,9 +3,9 @@
 //! The recorder is `record/Ran.java`, compiled by the JDK that the project has and handed to
 //! every JVM by `JAVA_TOOL_OPTIONS`, so that no build file has to know about it.
 
-use crate::suite::{Reports, shell};
 use anyhow::{Context, Result, ensure};
 use axiom_core::{Recording, differences, git};
+use axiom_quick::reports::{Became, Reports, shell};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -77,8 +77,9 @@ pub fn run(path: &Path, test_command: &str) -> Result<()> {
         .status()
         .context("the command did not start")?;
     // A test that fails stops early and has not run all that it would.
-    let failed: BTreeSet<String> = (before.failed_since(&root).into_iter())
-        .map(|test| test.class.unwrap_or_default())
+    let failed: BTreeSet<String> = (before.since(&root).into_iter())
+        .filter(|case| case.became == Became::Failed)
+        .map(|case| case.class)
         .map(|class| class.split('$').next().unwrap_or_default().to_string())
         .collect();
     ensure!(

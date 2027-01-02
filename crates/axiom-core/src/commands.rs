@@ -209,7 +209,11 @@ impl<'a> Manifests<'a> {
 
     /// The directories above a file that have one of these in them, the nearest first. The
     /// root is "".
-    fn above<'b>(&'b self, file: &'b str, names: &'b [&'b str]) -> impl Iterator<Item = &'b str> {
+    pub(crate) fn above<'b>(
+        &'b self,
+        file: &'b str,
+        names: &'b [&'b str],
+    ) -> impl Iterator<Item = &'b str> {
         let mut rest = Some(file);
         std::iter::from_fn(move || {
             let dir = rest?.rsplit_once('/').map_or("", |(above, _)| above);
@@ -222,7 +226,7 @@ impl<'a> Manifests<'a> {
     /// What runs the tests of a file, and the directory that it is started in. That is the one
     /// whose build the file is a part of: Maven that is started further up does not find the
     /// test, and says that all is well.
-    fn build_of<'b>(&'b self, file: &'b str) -> Option<(&'static str, &'b str)> {
+    pub(crate) fn build_of<'b>(&'b self, file: &'b str) -> Option<(&'static str, &'b str)> {
         match language_of(file) {
             "rs" => {
                 let mut dirs = self.above(file, &["Cargo.toml"]).peekable();
@@ -317,7 +321,7 @@ fn without(text: &str, open: &str, close: &str) -> String {
 }
 
 /// A path below a directory.
-fn below<'a>(dir: &str, file: &'a str) -> &'a str {
+pub(crate) fn below<'a>(dir: &str, file: &'a str) -> &'a str {
     match file.strip_prefix(dir) {
         Some(rest) => rest.trim_start_matches('/'),
         None => file,
@@ -326,7 +330,7 @@ fn below<'a>(dir: &str, file: &'a str) -> &'a str {
 
 /// A letter or a digit that is one to every shell. Windows hands an argument to a program in
 /// its code page, and these click letters and modifiers become `|`, `!`, quotes and `^` there.
-fn is_letter(c: char) -> bool {
+pub(crate) fn is_letter(c: char) -> bool {
     c.is_alphanumeric() && !matches!(c, '\u{1c0}'..='\u{1c3}' | '\u{2b0}'..='\u{2ff}')
 }
 
@@ -335,7 +339,7 @@ fn is_letter(c: char) -> bool {
 /// as well. This lists what is harmless there and not what is not: PowerShell takes three
 /// more characters for a double quote, which a list of the others had missed. No part starts
 /// with a dash, since a runner that is started further down gets the rest as an option.
-fn can_be_said(path: &str) -> bool {
+pub(crate) fn can_be_said(path: &str) -> bool {
     !path.split('/').any(|part| part.starts_with('-'))
         && path
             .chars()
@@ -348,7 +352,7 @@ fn is_name(class: &str) -> bool {
 }
 
 /// A path that can be said, as an argument for a shell.
-fn quoted(path: &str) -> String {
+pub(crate) fn quoted(path: &str) -> String {
     // PowerShell reads `@a` and `a,b` as something else than text.
     let is_plain = |c: char| is_letter(c) || "_-./:=+".contains(c);
     match path.chars().all(is_plain) {

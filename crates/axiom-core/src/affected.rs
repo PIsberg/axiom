@@ -89,6 +89,15 @@ impl Affected {
     /// The same for who asks more than once. The tree is read anew, and nothing but what is worked
     /// out of the text of a file is kept in `known` for the next answer.
     pub fn since_beside(dir: &Path, rev: &str, known: &AstIndex) -> Result<Self, String> {
+        Self::with_graph(dir, rev, known).map(|(found, _)| found)
+    }
+
+    /// The same, with the graph of the code as it is now.
+    pub(crate) fn with_graph(
+        dir: &Path,
+        rev: &str,
+        known: &AstIndex,
+    ) -> Result<(Self, AstIndex), String> {
         let commit = format!("{rev}^{{commit}}");
         let commit = git(dir, &["rev-parse", "--verify", "--end-of-options", &commit])
             .map_err(|why| format!("There is no commit {rev} to compare with: {why}"))?;
@@ -112,7 +121,7 @@ impl Affected {
         found.services.provide(&root, &now);
         found.total = now.total_tests_count();
         if changed.is_empty() {
-            return Ok(found);
+            return Ok((found, now));
         }
         for file in &summary.unread {
             found.reasons.push(format!("{file} cannot be read"));
@@ -156,7 +165,7 @@ impl Affected {
         let to_run = commands::to_run(&now, &root, &found.files, to_run, &every);
         (found.commands, found.by_hand) = (to_run.commands, to_run.by_hand);
         found.why_by_hand = to_run.because;
-        Ok(found)
+        Ok((found, now))
     }
 
     /// What can fail that did not when a run was recorded. It passed then, so what cannot

@@ -370,7 +370,7 @@ pub fn append_attestation_unlinked_to(
 /// How long `axiom_run_tests` lets a suite run before killing it. A test suite
 /// is slower than a snippet, so this is minutes by default, separate from the
 /// evaluator's `AXIOM_EVAL_TIMEOUT_SECS`.
-fn test_timeout() -> std::time::Duration {
+pub fn test_timeout() -> std::time::Duration {
     std::env::var("AXIOM_TEST_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -1399,6 +1399,18 @@ impl AxiomMcpServer {
                                     "max_results": { "type": "integer", "default": 20 }
                                 },
                                 "required": ["query"]
+                            }
+                        },
+                        {
+                            "name": "axiom_quick_tests",
+                            "description": "Run tests of a Java project (Maven, JUnit 4 or 5) without its build, for a first answer while you work. Use it after an edit, where you would run mvn test for a few classes: only the source that changed and what uses a changed declaration is compiled, apart from target, and the tests run as the build ran them. That is seconds where Maven compiles a whole module. The first call runs the build, to learn from it, and so does each one where this cannot know the answer, such as after a change to a pom.xml; why_the_build says so. signal is RED for a failing test or source that does not compile, with failures or does_not_compile; GREEN_SO_FAR when every test that was asked for ran and passed; NOT_ESTABLISHED otherwise, with not_run. Nothing is recorded and there is no verdict to attest: run confirm_with by axiom_run_tests for that.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "tests": { "type": "array", "items": { "type": "string" }, "description": "Test classes as Maven takes them: GateTest, shop.GateTest, Gate*, GateTest#opens. Omit it for those that the change since a revision can make fail, the nearest 50 where there are more" },
+                                    "since": { "type": "string", "default": "HEAD", "description": "Without tests: the git revision to compare with" },
+                                    "test_command": { "type": "string", "description": "The command for when the build is needed, in place of mvn test for these classes. It is started at the root of the repository" }
+                                }
                             }
                         },
                         {
@@ -2463,6 +2475,39 @@ impl AxiomMcpServer {
                 let found = crate::Affected::since_beside(workspace, since, &self.ast_index);
                 Ok(match found {
                     Ok(affected) => affected.answer(),
+                    Err(why) => json!({ "error": why }),
+                })
+            }
+
+            "axiom_quick_tests" => {
+                let list = match args.get("tests") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(all)) if all.iter().all(Value::is_string) => {
+                        let names = all.iter().filter_map(Value::as_str);
+                        names.map(str::to_string).collect()
+                    }
+                    Some(_) => return Ok(json!({ "error": "tests must be a list of names" })),
+                };
+                let line = |name: &str| match args.get(name) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(_) => required_line(&args, name).map(Some),
+                };
+                let (since, command) = match (line("since"), line("test_command")) {
+                    (Ok(since), Ok(command)) => (since, command),
+                    (Err(e), _) | (_, Err(e)) => return Ok(json!({ "error": e })),
+                };
+                let workspace = self.axiom_dir.parent();
+                let asked = crate::Asked {
+                    dir: workspace.unwrap_or(std::path::Path::new(".")),
+                    tests: list,
+                    since: since.unwrap_or("HEAD"),
+                    command,
+                    timeout: test_timeout(),
+                };
+                let said =
+                    crate::Quick::of(&asked, &self.ast_index).and_then(|quick| quick.run(false));
+                Ok(match said {
+                    Ok(said) => said.answer,
                     Err(why) => json!({ "error": why }),
                 })
             }

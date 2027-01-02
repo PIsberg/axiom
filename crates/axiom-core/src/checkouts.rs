@@ -150,6 +150,7 @@ fn is_sensitive(tool: &str, args: &Value) -> bool {
     match tool {
         "axiom_apply_mutation" => args.get("write_source") == Some(&json!(true)),
         "axiom_run_tests"
+        | "axiom_quick_tests"
         | "axiom_affected_tests"
         | "axiom_record_verification"
         | "axiom_attest_commit" => true,

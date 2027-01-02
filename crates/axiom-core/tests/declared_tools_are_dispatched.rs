@@ -82,6 +82,7 @@ async fn the_advertised_tool_set_is_the_documented_one() {
         "axiom_eval_patch",
         "axiom_get_blast_radius",
         "axiom_query_symbol",
+        "axiom_quick_tests",
         "axiom_record_verification",
         "axiom_search_regex",
         "axiom_run_tests",

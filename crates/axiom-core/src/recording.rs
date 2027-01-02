@@ -10,7 +10,7 @@
 //! What a test is charged with is what its process ran, and every process that this one
 //! started, because a value that one test made can be what the next one finds.
 
-use crate::git::{folded, git};
+use crate::git::{git, is_not_ours};
 use axiom_ast::AstIndex;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -56,45 +56,9 @@ impl Recording {
         root.join(".axiom").join("ran.json")
     }
 
-    /// Why nobody should go by the recording that is there. One that is in git came with the
-    /// code, and whoever sends a change could have sent it, to say that no test runs that.
+    /// Why nobody should go by the recording that is there.
     pub fn is_not_ours(root: &Path) -> Result<Option<String>, String> {
-        for path in [root.join(".axiom"), Self::path(root)] {
-            match std::fs::symlink_metadata(&path) {
-                Ok(there) if there.is_symlink() => {
-                    return Ok(Some(format!("{} is a link", path.display())));
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
-            }
-        }
-        // A disk that does not tell letters apart gives it by any spelling, and a submodule
-        // has no files here, only itself. Windows also gives a long name a short one, such as
-        // AXIOM~1, so whatever is as deep is asked for where it leads.
-        let listed = git(root, &["ls-files", "-z"])?;
-        let real = |path: PathBuf| std::fs::canonicalize(path).ok();
-        let (directory, file) = (real(root.join(".axiom")), real(Self::path(root)));
-        let is_it = |name: &&str| {
-            let there = match name.split('/').count() {
-                1 => &directory,
-                2 => &file,
-                _ => return false,
-            };
-            matches!(&*folded(name), ".axiom" | ".axiom/ran.json")
-                || (there.is_some() && real(root.join(name)) == *there)
-        };
-        let found = listed
-            .split('\0')
-            .filter(|name| !name.is_empty())
-            .find(is_it);
-        Ok(found.map(|name| {
-            let other = match name {
-                ".axiom/ran.json" => String::new(),
-                name => format!(" as {}", name.escape_debug()),
-            };
-            format!(".axiom/ran.json is in git{other}, so it can say what whoever sent it wants")
-        }))
+        is_not_ours(root, "ran.json")
     }
 
     /// The last recording of a project, if there is one.

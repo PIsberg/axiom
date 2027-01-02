@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/axiom-proto",
     "crates/axiom-vmm",
+    "crates/axiom-quick",
     "crates/axiom-ast",
     "crates/axiom-core",
     "crates/axiom-crdt",

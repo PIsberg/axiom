@@ -597,6 +597,13 @@ impl AstIndex {
         }
     }
 
+    /// One that has read nothing and knows where the tree is, for who asks for a manifest.
+    pub fn at(root: &std::path::Path) -> Self {
+        let index = Self::new();
+        *index.scan_root.write().unwrap() = Some(root.to_path_buf());
+        index
+    }
+
     /// Insert or update an AST Node into the Merkle index.
     pub fn index_node(
         &self,

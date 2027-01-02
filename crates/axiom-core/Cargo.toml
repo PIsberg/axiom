@@ -11,6 +11,7 @@ axiom-proto = { path = "../axiom-proto" }
 axiom-vmm = { path = "../axiom-vmm" }
 axiom-ast = { path = "../axiom-ast" }
 axiom-crdt = { path = "../axiom-crdt" }
+axiom-quick = { path = "../axiom-quick" }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
