@@ -347,7 +347,7 @@ pub(crate) fn can_be_said(path: &str) -> bool {
 }
 
 /// Whether a class can stand in a command. What runs Java is given it between no quotes.
-fn is_name(class: &str) -> bool {
+pub(crate) fn is_name(class: &str) -> bool {
     class.chars().all(|c| is_letter(c) || c == '_')
 }
 

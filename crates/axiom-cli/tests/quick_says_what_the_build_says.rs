@@ -52,7 +52,7 @@ public class Build {
                 Files.write(made.resolve("Made.java"), "package shop; class Made { int cents = new Price(1).total(); }".getBytes());
                 run("-m", "jdk.compiler/com.sun.tools.javac.Main", "--release", "11", "-g", "-d", classes, "-cp", classes, made.resolve("Made.java").toString());
             }
-            compile(module + "/src/test/java", tests, classes + BETWEEN + before);
+            compile(module + "/src/test/java", tests, classes + BETWEEN + before + "lib/junit.jar");
             String path = tests + BETWEEN + classes + BETWEEN + before + "lib/junit.jar";
             List<String> all = new ArrayList<>();
             try (Stream<Path> files = Files.walk(Paths.get(module, "src/test/java"))) {
@@ -64,6 +64,7 @@ public class Build {
                     .collect(Collectors.toList());
             List<String> arguments = new ArrayList<>(Arrays.asList(
                     "-Dshop.mode=" + (Files.exists(Paths.get("closed")) ? "closed" : "open"),
+                    "-Dshop." + (Files.exists(Paths.get("secret")) ? "password=hunter2" : "word=a"),
                     "-cp", path, "org.junit.runner.Forked", module + "/target/surefire-reports"));
             arguments.addAll(names);
             isGreen &= run(arguments.toArray(new String[0])) == 0;
@@ -82,7 +83,7 @@ public class Build {
             }
         }
         List<String> arguments = new ArrayList<>(Arrays.asList(
-                "-m", "jdk.compiler/com.sun.tools.javac.Main", "--release", "11", "-g", "-d", to, "-cp", path + "lib/junit.jar"));
+                "-m", "jdk.compiler/com.sun.tools.javac.Main", "--release", "11", "-g", "-d", to, "-cp", path));
         try (Stream<Path> files = Files.walk(Paths.get(from))) {
             files.map(Path::toString).filter(file -> file.endsWith(".java")).forEach(arguments::add);
         }
@@ -287,7 +288,8 @@ impl Project {
         let write = |name: &str, text: &str| project.write(name, text);
         write(
             "pom.xml",
-            "<project><modules><module>core</module><module>app</module></modules></project>",
+            "<project><modules><module>core</module><module>app</module></modules><!-- -Werror -->
+<arg>-Xplugin:Strict -Xep:A</arg></project>",
         );
         write("core/pom.xml", "<project/>");
         write("app/pom.xml", "<project/>");
@@ -639,6 +641,70 @@ fn the_build_is_asked_where_this_cannot_know() {
     );
 }
 
+#[test]
+fn what_only_the_build_knows_is_asked_or_said() {
+    let project = Project::new();
+    project.build(ALL);
+    let run = project.alone(ALL)["runs"][0].clone();
+    assert_eq!(run["not_checked"], json!(["-Xplugin:Strict"]), "{run}");
+
+    // The tests have JUnit on their class path, and the compiler of this one does not.
+    let cart = "app/src/main/java/app/Cart.java";
+    let imports = CART.replace("public class", "import org.junit.Test;\n\npublic class");
+    project.write(cart, &imports);
+    let why = project.build("CartTest");
+    let first = "Cart.java is the first in app/target/classes with something of org.junit";
+    assert!(why.contains(first), "{why}");
+    project.write(cart, CART);
+
+    project.write("secret", "");
+    project.write("app/pom.xml", "<project><a/></project>");
+    let answer = project.quick(ALL);
+    let why = answer["runs"][0]["next_time_the_build_again"]
+        .as_str()
+        .unwrap();
+    assert!(why.contains("shop.password, which is a secret"), "{why}");
+    let kept = project.0.join(".axiom/quick");
+    let states = std::fs::read_dir(kept).unwrap();
+    let states = states.map(|one| one.unwrap().path().join("kept.json"));
+    for state in states.filter(|state| state.is_file()) {
+        let text = std::fs::read_to_string(state).unwrap();
+        assert!(!text.contains("hunter2"));
+    }
+}
+
+/// The command is run by a shell, and who sends a change names its files.
+#[test]
+fn a_file_name_is_no_part_of_a_command() {
+    let project = Project::new();
+    let name = "$(touch hit)Test";
+    project.write(
+        &format!("core/src/test/java/shop/{name}.java"),
+        &test_of("shop", "HitTest", &[("runs", "")]),
+    );
+    for asked in [&["--tests", "*Test"][..], &[]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .args(["quick", "--plan", "--format", "json"])
+            .args(asked)
+            .current_dir(&project.0)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let why = "its name cannot stand in a command";
+        match serde_json::from_str::<Value>(&said) {
+            Ok(plan) => {
+                assert_eq!(plan["not_run"][format!("shop.{name}")], why, "{plan}");
+                assert!(!plan["plan"].to_string().contains("touch"), "{plan}");
+            }
+            // There is no other test that the new file is for.
+            Err(_) => {
+                let said = String::from_utf8_lossy(&out.stderr).into_owned();
+                assert!(asked.is_empty() && said.contains(why), "{said}");
+            }
+        }
+    }
+}
+
 /// A build of one module leaves the others as they are, and what they have of it is old then.
 #[test]
 fn a_module_that_was_not_built_is_compiled_again() {
@@ -647,12 +713,18 @@ fn a_module_that_was_not_built_is_compiled_again() {
     only_the_core_is_built(&project);
     // What Cart was compiled with is gone, so nothing shows that the build does it like this.
     let why = project.build("CartTest");
-    assert!(why.contains("Cart.java was compiled with classes that are not there"), "{why}");
+    assert!(
+        why.contains("Cart.java was compiled with classes that are not there"),
+        "{why}"
+    );
 
     let project = Project::new();
     project.build(ALL);
     let cart = "app/src/main/java/app/Cart.java";
-    project.write(cart, &CART.replace("375", "0").replace("sum()", "sum() /* a */"));
+    project.write(
+        cart,
+        &CART.replace("375", "0").replace("sum()", "sum() /* a */"),
+    );
     assert_eq!(project.alone("CartTest")["tests_failed"], 0);
     only_the_core_is_built(&project);
     let answer = project.alone("CartTest");
@@ -665,13 +737,19 @@ fn a_change_can_be_made_in_steps() {
     let project = Project::new();
     project.build(ALL);
     let price = "core/src/main/java/shop/Price.java";
-    let (cart, test) = ("app/src/main/java/app/Cart.java", "core/src/test/java/shop/PriceTest.java");
+    let (cart, test) = (
+        "app/src/main/java/app/Cart.java",
+        "core/src/test/java/shop/PriceTest.java",
+    );
     project.write(price, &PRICE.replace("total()", "inAll()"));
     let text = std::fs::read_to_string(project.0.join(test)).unwrap();
     project.write(test, &text.replace("total()", "inAll()"));
     let answer = project.alone(ALL);
     assert_eq!(answer["signal"], "RED", "{answer}");
-    assert!(answer["does_not_compile"]["app/target/classes"].is_array(), "{answer}");
+    assert!(
+        answer["does_not_compile"]["app/target/classes"].is_array(),
+        "{answer}"
+    );
     project.write(cart, &CART.replace("total()", "inAll()"));
     assert_eq!(project.alone(ALL)["signal"], "GREEN_SO_FAR");
 }

@@ -31,7 +31,9 @@ pub(crate) struct Kept {
     /// By the directory that the build writes them to, such as `core/target/classes`.
     pub outputs: BTreeMap<String, Output>,
     /// How tests run, by the directory with their classes.
-    pub modules: BTreeMap<String, Module>,
+    pub modules: BTreeMap<String, Runs>,
+    /// What the compiler of the build is told to refuse beside what is wrong.
+    pub refuses: BTreeSet<String>,
     /// What lies beside the source of a module and is none, by its digest.
     pub data: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -67,22 +69,51 @@ pub(crate) struct Source {
     pub is_proven: bool,
 }
 
+/// The ways in which the build runs the tests of a module, such as those with a tag in a JVM of
+/// another kind.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Runs {
+    /// By what one differs from the next in.
+    pub all: BTreeMap<String, Module>,
+    /// Whether there are as many as Maven said that it has. One by a tag starts no JVM when nobody
+    /// has the tag.
+    pub is_whole: bool,
+    /// Whether the build ended with a red test of this module, so that nothing is known of what
+    /// comes after that.
+    pub is_cut: bool,
+    /// Tests that no run is for that was seen, by their names for JUnit. The build was asked.
+    pub asked: BTreeSet<String>,
+    /// Those of them that are in a class that the build ran after that. It has no run for them.
+    pub for_nobody: BTreeSet<String>,
+}
+
+impl Kept {
+    pub fn runs(&self) -> impl Iterator<Item = &Module> {
+        self.modules.values().flat_map(|runs| runs.all.values())
+    }
+}
+
 /// How the tests of a module are run.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Module {
     pub jvm: Jvm,
     pub path: Vec<Entry>,
+    /// What the JVM has beside the class path of the tests, such as the engine for JUnit 4. No
+    /// source is compiled with it.
+    pub behind: Vec<Entry>,
     /// Whether each class can have had a JVM of its own in the build.
     pub is_apart: bool,
+    /// How many of them the build has side by side.
+    pub forks: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Entry {
     Output(String),
     Jar(String, Stamp),
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Jvm {
     /// `platform` or `junit4`
     pub runner: String,
@@ -91,6 +122,8 @@ pub(crate) struct Jvm {
     pub arguments: Vec<String>,
     pub properties: Vec<(String, String)>,
     pub environment: Vec<(String, String)>,
+    /// What JUnit is told and no property says: tags, engines and parameters.
+    pub settings: BTreeMap<String, String>,
 }
 
 /// The size and the time of a file, which is another one when the file is.

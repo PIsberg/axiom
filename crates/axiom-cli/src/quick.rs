@@ -70,6 +70,13 @@ fn explain(answer: &Value) {
         if !compiled.is_empty() {
             println!("Compiled: {}", compiled.join(", "));
         }
+        let not_checked: Vec<&str> = all(&run["not_checked"]).map(text).collect();
+        if !not_checked.is_empty() {
+            println!(
+                "Not checked, and the build does: {}",
+                not_checked.join(", ")
+            );
+        }
     }
     for (place, lines) in answer["does_not_compile"].as_object().into_iter().flatten() {
         println!("\nDoes not compile, {place}:");

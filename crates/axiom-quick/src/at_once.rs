@@ -1,17 +1,16 @@
 //! Compiles what changed since a build was kept, and runs tests with it.
 
-use crate::class_file::{ClassFile, Difference, annotations_in};
+use crate::class_file::{ClassFile, Difference, annotations_in, packages_in};
 use crate::kept::{Entry, Kept, Module, Output, Source, Stamp, Store, digest, files_below};
-use crate::reports::{Became, Case};
+use crate::runner::{Ran, Runner};
 use crate::tools::{self, Compiler};
 use crate::tree::{Tree, is_source};
 use crate::uses::{Place, Uses};
-use crate::watched::{tail_of, unescaped};
+use crate::watched::tail_of;
 use crate::{Answer, By, Plan, Project, Wanted, target};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 /// Annotations that only the compiler itself and a runner of tests ask for.
@@ -105,6 +104,8 @@ struct Bench<'a> {
 const OF_A_TOOL: &str = "";
 
 type Said = Result<(), String>;
+/// How many classes are worth a JVM of their own, which takes half a second to start.
+const FOR_A_JVM: usize = 4;
 
 /// What there is to do before the tests can run, and where they run.
 struct Ready {
@@ -157,11 +158,14 @@ fn ready(project: &Project, tree: &Tree, wanted: &[Wanted]) -> Result<Ready, Str
         }
         by_module.entry(place).or_default().push(one.clone());
     }
-    for module in by_module.keys().map(|name| &kept.modules[name]) {
+    for module in by_module
+        .keys()
+        .flat_map(|name| kept.modules[name].all.values())
+    {
         if !tools::java_of(&module.jvm.home).is_file() {
             return Err(format!("there is no JVM in {} any more", module.jvm.home));
         }
-        for entry in &module.path {
+        for entry in module.path.iter().chain(&module.behind) {
             if let Entry::Jar(jar, stamp) = entry
                 && Stamp::of(Path::new(jar)).as_ref() != Some(stamp)
             {
@@ -219,6 +223,7 @@ pub(crate) fn run(project: &Project, wanted: &[Wanted]) -> Result<Answer, String
     } = ready(project, &tree, wanted)?;
     let mut answer = Answer::of(By::Quick);
     answer.left_out = left_out;
+    answer.not_checked = kept.refuses.clone();
     answer.build_seconds = Some(kept.seconds);
 
     let is_work =
@@ -227,7 +232,8 @@ pub(crate) fn run(project: &Project, wanted: &[Wanted]) -> Result<Answer, String
     let scratch = tempfile::tempdir().map_err(wrong)?;
     if work.values().any(is_work) {
         let name = by_module.keys().next().or(kept.modules.keys().next());
-        let home = name.map(|name| kept.modules[name].jvm.home.clone());
+        let first = name.and_then(|name| kept.modules[name].all.values().next());
+        let home = first.map(|module| module.jvm.home.clone());
         let home = home.ok_or("no JVM was kept")?;
         let compiler = Compiler::start(&home, &jar, scratch.path(), project.timeout)?;
         let mut bench = Bench {
@@ -267,25 +273,77 @@ pub(crate) fn run(project: &Project, wanted: &[Wanted]) -> Result<Answer, String
         store.save(&mut kept).map_err(wrong)?;
     }
 
-    for (name, wanted) in by_module {
-        let module = &kept.modules[&name];
+    let of_module = by_module.iter().flat_map(|(name, wanted)| {
+        let all = kept.modules[name].all.values();
+        all.map(move |module| (name, module, wanted))
+    });
+    // By their names for JUnit, all tests that are in the classes, and those that ran.
+    let mut tests: BTreeMap<&String, BTreeSet<String>> = BTreeMap::new();
+    let mut theirs: BTreeSet<String> = BTreeSet::new();
+    for (run, (name, module, wanted)) in of_module.enumerate() {
         let is_broken = |entry: &Entry| matches!(entry, Entry::Output(output) if answer.did_not_compile.contains_key(output));
         if module.path.iter().any(is_broken) {
             continue;
         }
-        // Who gets a JVM of their own in the build can count on it.
-        let at_once = if module.is_apart { 1 } else { wanted.len() };
-        for (n, wanted) in wanted.chunks(at_once.max(1)).enumerate() {
-            let here = scratch
-                .path()
-                .join(format!("{}-{n}", &digest(name.as_bytes())[..16]));
-            run_tests(project, &store, module, wanted, &jar, &here, &mut answer)?;
-            if answer.unfinished.is_some() {
-                break;
-            }
+        let runner = Runner {
+            project,
+            store: &store,
+            module,
+            jar: &jar,
+            is_whole: kept.modules[name].is_whole,
+        };
+        // A run by tags has nothing to do for most classes, and a JVM for each costs half a second.
+        let is_by_tag = module.jvm.settings.contains_key("groups");
+        let wanted = match is_by_tag && module.is_apart && wanted.len() > 1 {
+            true => runner.with_tests(wanted, &scratch.path().join(format!("find-{run}")))?,
+            false => wanted.clone(),
+        };
+        // Who gets a JVM of their own in the build can count on it. The others share one, or as
+        // many as the build has side by side, where that is worth the start of another.
+        let parts = match module.is_apart {
+            true => wanted.len(),
+            false => module.forks.min(wanted.len().div_ceil(FOR_A_JVM)),
+        };
+        let part = |n: usize| {
+            let wanted = wanted.iter().skip(n).step_by(parts).cloned();
+            let wanted: Vec<Wanted> = wanted.collect();
+            runner.run(&wanted, &scratch.path().join(format!("run-{run}-{n}")))
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(module.forks.max(1));
+        let pool = pool.build().map_err(|e| e.to_string())?;
+        let ran: Vec<Result<Ran, String>> =
+            pool.install(|| (0..parts).into_par_iter().map(part).collect());
+        for ran in ran {
+            let ran = ran?;
+            answer.output += &ran.output;
+            answer.add(ran.cases);
+            tests.entry(name).or_default().extend(ran.tests);
+            theirs.extend(ran.theirs);
+            answer.unfinished = answer.unfinished.or(ran.unfinished);
         }
     }
     answer.succeeded = answer.did_not_compile.is_empty() && answer.failed.is_empty();
+    // Red is red. Green is not known where the build may have another run of these tests.
+    if answer.succeeded && by_module.keys().any(|name| kept.modules[name].is_cut) {
+        return Err("only a build that ended with a red test was kept".to_string());
+    }
+    let mut why = None;
+    for (name, mut tests) in tests {
+        let Some(runs) = kept.modules.get_mut(name).filter(|_| answer.succeeded) else {
+            continue;
+        };
+        tests.retain(|test| !theirs.contains(test) && !runs.for_nobody.contains(test));
+        if let Some(test) = tests.first() {
+            why = Some(format!(
+                "{test} has a tag, and no run of the tests with that tag was seen"
+            ));
+            runs.asked.extend(tests);
+        }
+    }
+    if let Some(why) = why {
+        store.save(&mut kept).map_err(wrong)?;
+        return Err(why);
+    }
     answer.seconds = started.elapsed().as_secs_f64();
     Ok(answer)
 }
@@ -434,9 +492,9 @@ impl Bench<'_> {
         let is_it = |entry: &Entry| matches!(entry, Entry::Output(one) if one == output);
         let first = |module: &Module| module.path.first().is_some_and(is_it);
         let has = |module: &&Module| module.path.iter().any(is_it);
-        let modules = || self.kept.modules.values().filter(has);
+        let modules = || self.kept.runs().filter(has);
         let own = modules().find(|module| first(module));
-        let tests: BTreeSet<&String> = (self.kept.modules.values())
+        let tests: BTreeSet<&String> = (self.kept.runs())
             .filter_map(|module| match module.path.first() {
                 Some(Entry::Output(first)) if own.is_none() => Some(first),
                 _ => None,
@@ -517,7 +575,9 @@ impl Bench<'_> {
         let of = &self.kept.outputs[output];
         let is_open = |path: &&String| {
             let place = (output.to_string(), path.to_string());
-            of.sources.get(*path).is_some_and(|source| !source.is_proven)
+            of.sources
+                .get(*path)
+                .is_some_and(|source| !source.is_proven)
                 && !self.proven.contains(&place)
         };
         let mut open: BTreeMap<String, String> = BTreeMap::new();
@@ -603,6 +663,47 @@ impl Bench<'_> {
             )),
             None => Ok(()),
         })
+    }
+
+    /// The class path that is known is that of the tests. Maven gives less of it to the compiler for
+    /// what is no test, so a library that nothing there was using is a question for the build.
+    fn is_in_sight(&self, output: &str, todo: &BTreeSet<String>) -> Said {
+        let is_first = |module: &Module| matches!(module.path.first(), Some(Entry::Output(one)) if one == output);
+        if self.kept.runs().any(is_first) {
+            return Ok(());
+        }
+        let of = &self.kept.outputs[output];
+        let changed = &self.work[output].changed;
+        let text_of = |path: &String| of.sources.get(path).and_then(|one| one.text.as_deref());
+        let mut known: Option<BTreeSet<String>> = None;
+        for path in todo {
+            let Some(text) = changed.get(path) else {
+                continue;
+            };
+            let mut named = packages_in(text, false);
+            let before = packages_in(text_of(path).unwrap_or(""), true);
+            named.retain(|name| !before.contains(name));
+            if named.is_empty() {
+                continue;
+            }
+            let known = known.get_or_insert_with(|| {
+                let old = of.sources.keys().filter_map(text_of);
+                let all = old.flat_map(|text| packages_in(text, true));
+                let new = changed.values().flat_map(|text| {
+                    let name = text
+                        .lines()
+                        .find_map(|line| line.trim().strip_prefix("package "));
+                    name.map(|name| name.trim_end_matches(';').trim().to_string())
+                });
+                all.chain(new).collect()
+            });
+            if let Some(name) = named.iter().find(|name| !known.contains(*name)) {
+                return Err(format!(
+                    "{path} is the first in {output} with something of {name}, and whether the build has that there is not known"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Source of before with each annotation that is new in a file. What an annotation does is the
@@ -725,6 +826,7 @@ impl Bench<'_> {
         }
         let mut known: BTreeMap<String, ClassFile> = BTreeMap::new();
         for _ in 0..ROUNDS {
+            self.is_in_sight(output, &todo)?;
             self.prove(output, &todo)?;
             let like_it = self.with_the_same_annotations(output, &todo)?;
             self.prove(output, &like_it)?;
@@ -879,7 +981,8 @@ impl Bench<'_> {
         };
         // Whoever is further back on a class path is used by those in front of it.
         let depth = |output: &String| {
-            let paths = self.kept.modules.values().map(|module| &module.path);
+            let paths = self.kept.runs();
+            let paths = paths.map(|module| &module.path);
             let at = paths.filter_map(|path| {
                 let is_it = |entry: &Entry| matches!(entry, Entry::Output(one) if one == output);
                 path.iter().position(is_it)
@@ -978,86 +1081,4 @@ impl Bench<'_> {
         self.store.save(self.kept).map_err(failed)?;
         Ok(compiled)
     }
-}
-
-fn run_tests(
-    project: &Project,
-    store: &Store,
-    module: &Module,
-    wanted: &[Wanted],
-    jar: &Path,
-    here: &Path,
-    answer: &mut Answer,
-) -> Said {
-    let failed = |e: std::io::Error| format!("the tests cannot be started: {e}");
-    let of_entry = |entry: &Entry| match entry {
-        Entry::Output(one) => store.classes(one),
-        Entry::Jar(jar, _) => PathBuf::from(jar),
-    };
-    let path = module.path.iter().map(of_entry).chain([jar.to_path_buf()]);
-    let path = std::env::join_paths(path).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(here).map_err(failed)?;
-    let text = |path: PathBuf| path.to_string_lossy().into_owned();
-    let (tests, results) = (here.join("tests"), here.join("results"));
-    let named = wanted.iter().map(|one| match &one.methods {
-        Some(methods) => format!("{}#{methods}\n", one.class),
-        None => format!("{}\n", one.class),
-    });
-    std::fs::write(&tests, named.collect::<String>()).map_err(failed)?;
-    let properties = module.jvm.properties.iter();
-    let mut arguments: Vec<String> = module.jvm.arguments.clone();
-    arguments.extend(properties.map(|(name, value)| format!("-D{name}={value}")));
-    arguments.extend(["-cp".to_string(), path.to_string_lossy().into_owned()]);
-    arguments.extend(["axiom.quick.Tests".to_string(), module.jvm.runner.clone()]);
-    arguments.extend([text(tests), text(results.clone())]);
-    let file = here.join("arguments");
-    std::fs::write(&file, tools::arguments(&arguments)).map_err(failed)?;
-    let mut command = Command::new(tools::java_of(&module.jvm.home));
-    command
-        .arg(format!("@{}", file.display()))
-        .current_dir(&module.jvm.directory);
-    let done = axiom_vmm::native::run_with(command, &module.jvm.environment, project.timeout)
-        .map_err(failed)?;
-    if done.timed_out {
-        let seconds = project.timeout.as_secs();
-        answer.unfinished = Some(format!("the tests did not end in {seconds} s"));
-    }
-    answer.output += &format!("{}{}", done.stdout, done.stderr);
-    let said = std::fs::read_to_string(&results).unwrap_or_default();
-    let mut cases = Vec::new();
-    let mut is_whole = false;
-    for line in said.lines() {
-        let parts: Vec<String> = line.split('\t').map(unescaped).collect();
-        let became = match parts[0].as_str() {
-            "passed" => Became::Passed,
-            "failed" => Became::Failed,
-            "skipped" => Became::Skipped,
-            "end" => {
-                is_whole = true;
-                continue;
-            }
-            "broken" => {
-                let why = parts
-                    .get(1)
-                    .and_then(|why| why.lines().next())
-                    .unwrap_or("");
-                return Err(format!(
-                    "JUnit could not be started as the build does it: {why}"
-                ));
-            }
-            _ => continue,
-        };
-        let part = |n: usize| parts.get(n).cloned().unwrap_or_default();
-        cases.push(Case {
-            class: part(1),
-            name: part(2),
-            became,
-            why: part(3),
-        });
-    }
-    answer.add(cases);
-    if !is_whole && answer.unfinished.is_none() {
-        return Err("the JVM of the tests ended before they did".to_string());
-    }
-    Ok(())
 }

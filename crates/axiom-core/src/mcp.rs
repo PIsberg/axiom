@@ -447,7 +447,7 @@ fn required_line<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
 
 /// A command as the one line a record shows it on. Escaped and not refused,
 /// because a command of several lines is a command that runs.
-fn on_one_line(command: &str) -> String {
+pub(crate) fn on_one_line(command: &str) -> String {
     let mut line = String::with_capacity(command.len());
     for c in command.trim().chars() {
         if c.is_control() {

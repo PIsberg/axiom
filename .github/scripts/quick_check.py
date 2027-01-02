@@ -41,7 +41,26 @@ POM = """<project xmlns="http://maven.apache.org/POM/4.0.0">
 """
 
 
-def module(name, dependencies):
+# One run of the tests without those with a tag, and one of its own for some of them.
+RUNS = """<build><plugins><plugin><artifactId>maven-surefire-plugin</artifactId>
+  <configuration><properties>
+    <configurationParameters>shop.word = b c</configurationParameters>
+  </properties></configuration>
+  <executions>
+    <execution><id>default-test</id><configuration>
+      <excludedGroups>slow, alone</excludedGroups>
+    </configuration></execution>
+    <execution><id>alone</id><goals><goal>test</goal></goals><configuration>
+      <groups>alone</groups>
+      <reuseForks>false</reuseForks>
+      <reportsDirectory>${project.build.directory}/alone-reports</reportsDirectory>
+      <systemPropertyVariables><shop.alone>yes</shop.alone></systemPropertyVariables>
+    </configuration></execution>
+  </executions>
+</plugin></plugins></build>"""
+
+
+def module(name, dependencies, more=""):
     dependencies = "".join(
         f"<dependency><groupId>{group}</groupId><artifactId>{artifact}</artifactId>"
         f"<version>{version}</version><scope>{scope}</scope></dependency>"
@@ -52,6 +71,7 @@ def module(name, dependencies):
   <parent><groupId>shop</groupId><artifactId>shop</artifactId><version>1</version></parent>
   <artifactId>{name}</artifactId>
   <dependencies>{dependencies}</dependencies>
+  {more}
 </project>
 """
 
@@ -82,8 +102,11 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
+import org.junit.jupiter.api.extension.BeforeAllCallback;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -108,6 +131,30 @@ class PriceTest {
     Stream<DynamicTest> many() {
         return List.of(4, 8).stream()
                 .map(n -> DynamicTest.dynamicTest("of " + n, () -> assertEquals(n * 5 / 4, new Price(n).total())));
+    }
+
+    private static String word;
+
+    @RegisterExtension
+    static final BeforeAllCallback ASKS =
+            context -> word = context.getConfigurationParameter("shop.word").orElse("none");
+
+    @Test
+    void isTold() {
+        assertEquals("b c", word);
+    }
+
+    @Tag("slow")
+    @Test
+    void isNotRun() {
+        throw new AssertionError("it has a tag that is left out");
+    }
+
+    @Tag("alone")
+    @Test
+    void runsAlone() {
+        assertEquals("yes", System.getProperty("shop.alone"));
+        assertEquals(5, new Price(4).total());
     }
 
     @Disabled("not yet")
@@ -159,16 +206,32 @@ public class CartTest {
 }
 """
 
+OTHER_TEST = """package shop;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import org.junit.jupiter.api.Test;
+
+class OtherTest {
+    @Test
+    void isCheap() {
+        assertEquals(1, new Price(1).total());
+    }
+}
+"""
+
 PRICE_AT = "core/src/main/java/shop/Price.java"
 TEST_AT = "core/src/test/java/shop/PriceTest.java"
+OTHER_TEST_AT = "core/src/test/java/shop/OtherTest.java"
 CART_AT = "app/src/main/java/app/Cart.java"
 FILES = {
     "pom.xml": POM,
-    "core/pom.xml": module("core", [("org.junit.jupiter", "junit-jupiter", "6.1.3", "test")]),
+    "core/pom.xml": module("core", [("org.junit.jupiter", "junit-jupiter", "6.1.3", "test")], RUNS),
     "app/pom.xml": module("app", [("shop", "core", "1", "compile"), ("junit", "junit", "4.13.2", "test")]),
     PRICE_AT: PRICE,
     "core/src/main/resources/shop/currency.txt": "kr\n",
     TEST_AT: PRICE_TEST,
+    OTHER_TEST_AT: OTHER_TEST,
     CART_AT: CART,
     "app/src/test/java/app/CartTest.java": CART_TEST,
     ".gitignore": "target/\n",
@@ -184,6 +247,7 @@ CHANGES = [
         PRICE_AT: PRICE.replace("total()", "inAll()"),
         CART_AT: CART.replace("total()", "inAll()"),
         TEST_AT: PRICE_TEST.replace("total()", "inAll()"),
+        OTHER_TEST_AT: OTHER_TEST.replace("total()", "inAll()"),
     }, "GREEN_SO_FAR"),
     ("a resource", {"core/src/main/resources/shop/currency.txt": "eur\n"}, "RED"),
     ("a test", {TEST_AT: PRICE_TEST.replace("0, 0", "1, 2")}, "RED"),
@@ -203,10 +267,18 @@ def main():
         for args in (["init", "-q"], ["add", "-A"]):
             subprocess.run(["git", *args], cwd=root, check=True, stdin=subprocess.DEVNULL)
 
-        first = quick(axiom, root)
-        if first["signal"] != "GREEN_SO_FAR" or "next_time_the_build_again" in first["runs"][0]:
-            sys.exit(f"the first build was not kept: {json.dumps(first, indent=1)}")
-        print(f"the build took {first['runs'][0]['seconds']} s")
+        # Nobody here has the tag of the second run, so Surefire does not start a JVM for it, and
+        # the tests with the tag would not be missed.
+        for tests, why in (("OtherTest,CartTest", "no build was kept"), ("PriceTest", "has a tag")):
+            answer = quick(axiom, root, tests=tests)
+            [run] = answer["runs"]
+            if (
+                answer["signal"] != "GREEN_SO_FAR"
+                or "next_time_the_build_again" in run
+                or why not in run.get("why_the_build", "")
+            ):
+                sys.exit(f"{tests} should have been built because {why}: {json.dumps(answer, indent=1)}")
+            print(f"the build took {run['seconds']} s: {run['why_the_build']}")
         wrong = 0
         for name, files, signal in CHANGES:
             for file, text in files.items():
@@ -241,8 +313,8 @@ def write(root, name, text):
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
-def quick(axiom, root, *args):
-    command = [axiom, "quick", "--tests", "*Test", "--format", "json", *args]
+def quick(axiom, root, *args, tests="*Test"):
+    command = [axiom, "quick", "--tests", tests, "--format", "json", *args]
     run = subprocess.run(command, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
     try:
         return json.loads(run.stdout)

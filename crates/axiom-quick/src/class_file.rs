@@ -358,6 +358,63 @@ pub(crate) fn words_of(text: &str, into: &mut BTreeSet<String>) {
     }
 }
 
+/// The packages that a source names, in an import or in front of a type. `is_own` is for the one
+/// that it is in.
+pub(crate) fn packages_in(text: &str, is_own: bool) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let is_type = |part: &str| {
+        let mut all = part.chars();
+        all.next().is_some_and(char::is_uppercase) && all.any(char::is_lowercase)
+    };
+    let mut in_comment = false;
+    for line in text.lines() {
+        let line = line.trim();
+        let was_in_comment = in_comment;
+        if line.starts_with("/*") || in_comment {
+            in_comment = !line.contains("*/");
+        }
+        if was_in_comment || line.starts_with("//") || line.starts_with("/*") {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("package ") {
+            if is_own {
+                found.insert(name.trim_end_matches(';').trim().to_string());
+            }
+            continue;
+        }
+        let imported = line.strip_prefix("import ");
+        let line = match imported {
+            Some(name) => name.trim_start().trim_start_matches("static ").trim(),
+            None => line,
+        };
+        // What is between quotes is no name, nor what is behind the code.
+        let line: String = line.split('"').step_by(2).collect::<Vec<_>>().join(" ");
+        let line = line.split("//").next().unwrap_or("");
+        let is_part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '*');
+        for name in line.split(|c: char| !is_part(c)) {
+            let parts: Vec<&str> = name.split('.').collect();
+            let types = |part: &&str| match imported {
+                Some(_) => **part == *"*" || part.starts_with(char::is_uppercase),
+                None => is_type(part),
+            };
+            let end = parts.iter().position(types);
+            // `a.B` can be a field of a field, and a package of one part is rare.
+            let end = match imported {
+                Some(_) => end.or(Some(parts.len() - 1)),
+                None => end.filter(|end| *end > 1 && parts[0] != "this"),
+            };
+            if let Some(end) = end.filter(|end| *end > 0) {
+                found.insert(parts[..end].join("."));
+            }
+            if imported.is_some() {
+                break;
+            }
+        }
+    }
+    found.retain(|name| !name.starts_with("java.") && !name.starts_with("jdk."));
+    found
+}
+
 /// The annotations in the source of Java, by the last part of their names. What a comment or a
 /// string has is none.
 pub(crate) fn annotations_in(text: &str) -> BTreeSet<String> {
@@ -459,5 +516,53 @@ impl Difference {
     pub fn is_for(&self, words: &BTreeSet<String>) -> bool {
         let has = |names: &BTreeSet<String>| names.iter().any(|name| words.contains(name));
         has(&self.types) && self.names.as_ref().is_none_or(has)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn of(found: &BTreeSet<String>) -> Vec<&str> {
+        found.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn the_packages_a_source_names() {
+        let text = r#"package shop.price;
+import java.util.List;
+import static org.junit.Assert.assertEquals;
+import com.acme.*;
+import com.acme.tool.Gate.Inner;
+/* import in.a.comment.Thing; */
+/*
+ * uses in.a.comment.Thing
+ */
+// in.a.comment.Thing
+class Price {
+    String said = "in.a.string.Thing"; // in.a.comment.Thing
+    org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(Price.class);
+    int n = this.other.field.Thing + a.B;
+}
+"#;
+        let named = packages_in(text, false);
+        let expected = ["com.acme", "com.acme.tool", "org.junit", "org.slf4j"];
+        assert_eq!(of(&named), expected);
+        assert!(packages_in(text, true).contains("shop.price"));
+    }
+
+    #[test]
+    fn the_annotations_of_a_source() {
+        let text = r#"
+@org.junit.jupiter.api.Test @Tag("@Slow \" @Fast")
+@ Spaced
+/* @InAComment */ // @InAnother
+@interface Mine {}
+char c = '"'; @Behind String s = """
+  @InABlock "quoted" @InIt
+  """;
+@Last"#;
+        let found = annotations_in(text);
+        assert_eq!(of(&found), ["Behind", "Last", "Spaced", "Tag", "Test"]);
     }
 }

@@ -1,8 +1,8 @@
 //! The project's own build, watched, and what is kept of it for the next time.
 
 use crate::class_file::{ClassFile, Difference};
-use crate::kept::{Entry, Jvm, Module, Output, Source, Stamp, Store, files_below};
-use crate::reports::{Reports, shell};
+use crate::kept::{Entry, Jvm, Module, Output, Runs, Source, Stamp, Store, files_below};
+use crate::reports::{Case, Reports, shell};
 use crate::tree::{Tree, is_source};
 use crate::uses::Uses;
 use crate::{Answer, By, Project, tools};
@@ -18,8 +18,11 @@ struct Seen {
     jvm: Jvm,
     path: Vec<String>,
     jars: Vec<String>,
-    /// A property with a secret in it. Without it the tests are others, and it is not written down.
-    secret: Option<String>,
+    /// Why this cannot be kept.
+    not: Option<String>,
+    /// Which of those side by side this was, and whether it was for one class, where Surefire
+    /// says so.
+    fork: Option<(usize, bool)>,
 }
 
 pub(crate) fn unescaped(text: &str) -> String {
@@ -51,6 +54,15 @@ fn from_root(root: &Path, path: &Path) -> Option<String> {
 }
 
 impl Seen {
+    /// Without a secret the tests are others, and it is not written down.
+    fn may_be_a_secret(&mut self, name: &str) {
+        if axiom_vmm::native::is_refused_secret(&name.replace(['.', '-'], "_")) {
+            self.not = Some(format!(
+                "the tests are given {name}, which is a secret and is not kept"
+            ));
+        }
+    }
+
     fn read(text: &str) -> Option<Self> {
         let mut seen = Self::default();
         let given = {
@@ -79,7 +91,11 @@ impl Seen {
                     let is_kept = !said.contains("axiom-quick-") && !said.contains("jacoco");
                     seen.jvm.arguments.extend(is_kept.then_some(said));
                 }
-                "argument" => seen.jvm.arguments.push(said),
+                "argument" => {
+                    let name = said.strip_prefix("-D").unwrap_or("");
+                    seen.may_be_a_secret(name.split('=').next().unwrap_or(name));
+                    seen.jvm.arguments.push(said);
+                }
                 "path" => {
                     let all = std::env::split_paths(&said);
                     seen.path = all
@@ -88,31 +104,57 @@ impl Seen {
                 }
                 "property" => {
                     let is_kept = |(name, _): &(String, String)| {
-                        name != "java.class.path" && !name.starts_with("surefire.")
+                        // The last is what was asked for, and not how it is run.
+                        let of_build = ["java.class.path", "test"];
+                        !of_build.contains(&name.as_str()) && !name.starts_with("surefire.")
                     };
                     let pair = pair().filter(is_kept);
-                    if let Some((name, _)) = &pair
-                        && axiom_vmm::native::is_refused_secret(&name.replace(['.', '-'], "_"))
-                    {
-                        seen.secret = Some(name.clone());
+                    if let Some((name, _)) = &pair {
+                        seen.may_be_a_secret(name);
                     }
                     seen.jvm.properties.extend(pair);
                 }
                 "environment" => {
                     let is_kept = |(name, value): &(String, String)| {
                         let name = name.to_uppercase();
-                        name != "JAVA_TOOL_OPTIONS"
-                            && !axiom_vmm::native::is_refused_secret(&name)
-                            && given.get(&name) != Some(value)
+                        name != "JAVA_TOOL_OPTIONS" && given.get(&name) != Some(value)
                     };
-                    seen.jvm.environment.extend(pair().filter(is_kept));
+                    let pair = pair().filter(is_kept);
+                    if let Some((name, _)) = &pair {
+                        seen.may_be_a_secret(name);
+                    }
+                    seen.jvm.environment.extend(pair);
+                }
+                "setting" => seen.jvm.settings.extend(pair()),
+                "unknown" => {
+                    seen.not = Some("what Surefire told JUnit was not found".to_string());
                 }
                 "jar" => seen.jars.push(said),
                 _ => {}
             }
         }
+        let is_for_one = seen.jvm.settings.remove("forkTestSet").is_some();
+        let fork = seen.jvm.settings.remove("forkNumber");
+        let fork = fork.and_then(|number| number.parse().ok());
+        seen.fork = fork.map(|number| (number, is_for_one));
+        if seen.jvm.runner == "junit4" && !seen.jvm.settings.is_empty() {
+            seen.not = Some("JUnit 4 is told by its categories what to run".to_string());
+        }
+        seen.jvm.properties.sort();
+        seen.jvm.environment.sort();
         (!seen.jvm.runner.is_empty()).then_some(seen)
     }
+}
+
+/// The JVMs that ran the tests of a module in the same way.
+struct Run {
+    module: Module,
+    started: usize,
+    /// Whether each had one class, where Surefire says so.
+    is_apart: Option<bool>,
+    /// Whether one is told something else than the next, such as a directory with its number in
+    /// it. Two cannot be given the same then.
+    is_numbered: bool,
 }
 
 /// A directory of classes as it was read.
@@ -261,50 +303,69 @@ fn keep(
     let mut kept = old.unwrap_or_default();
     (kept.root, kept.build_files, kept.seconds) = (root, build_files, seconds);
 
-    let mut modules: BTreeMap<String, Module> = BTreeMap::new();
+    // By the directory of the tests and by what one run of them differs from another in.
+    let mut modules: BTreeMap<String, BTreeMap<String, Run>> = BTreeMap::new();
     let mut outputs: BTreeSet<String> = BTreeSet::new();
-    let mut started: BTreeMap<String, usize> = BTreeMap::new();
     for seen in seen {
-        if let Some(name) = seen.secret {
-            return Err(format!(
-                "the tests are given {name}, which is a secret and is not kept"
-            ));
+        if let Some(why) = seen.not {
+            return Err(why);
         }
-        let mut path = Vec::new();
-        for entry in seen.path.iter().chain(&seen.jars) {
-            let at = Path::new(entry);
-            let is_there = |known: &Entry| matches!(known, Entry::Jar(one, _) if one == entry);
-            if path.iter().any(is_there) {
-                continue;
-            }
-            if at.is_dir() {
-                let inside = from_root(project.root, at).ok_or_else(|| {
-                    format!("{entry} is on the class path and not in the project")
-                })?;
-                let is_there =
-                    |known: &Entry| matches!(known, Entry::Output(one) if *one == inside);
-                if !path.iter().any(is_there) {
-                    outputs.insert(inside.clone());
-                    path.push(Entry::Output(inside));
+        let entries = |all: &[String], known: &[Entry]| -> Result<Vec<Entry>, String> {
+            let mut path: Vec<Entry> = Vec::new();
+            for entry in all {
+                let at = Path::new(entry);
+                let one = if at.is_dir() {
+                    let inside = from_root(project.root, at);
+                    Entry::Output(inside.ok_or_else(|| {
+                        format!("{entry} is on the class path and not in the project")
+                    })?)
+                } else if let Some(stamp) = Stamp::of(at) {
+                    Entry::Jar(entry.clone(), stamp)
+                } else {
+                    continue;
+                };
+                if !known.contains(&one) && !path.contains(&one) {
+                    path.push(one);
                 }
-            } else if let Some(stamp) = Stamp::of(at) {
-                path.push(Entry::Jar(entry.clone(), stamp));
             }
-        }
+            Ok(path)
+        };
+        let path = entries(&seen.path, &[])?;
         // Maven itself has JUnit too, and no classes of the project. The tests come first.
         let Some(Entry::Output(tests)) = path.first().cloned() else {
             continue;
         };
-        *started.entry(tests.clone()).or_default() += 1;
-        let (jvm, is_apart) = (seen.jvm, true);
-        modules.insert(
-            tests,
-            Module {
-                jvm,
-                path,
-                is_apart,
-            },
+        let behind = entries(&seen.jars, &path)?;
+        outputs.extend(path.iter().chain(&behind).filter_map(|entry| match entry {
+            Entry::Output(one) => Some(one.clone()),
+            Entry::Jar(..) => None,
+        }));
+        // A number can be that of the JVM, which the command for it may have in it.
+        let of_run = format!(
+            "{:?}{:?}{:?}{:?}",
+            seen.jvm.settings, seen.jvm.arguments, seen.jvm.properties, seen.jvm.runner
         );
+        let of_run = of_run.replace(|c: char| c.is_ascii_digit(), "");
+        let module = Module {
+            jvm: seen.jvm,
+            path,
+            behind,
+            is_apart: true,
+            forks: 1,
+        };
+        let runs = modules.entry(tests).or_default();
+        let run = runs.entry(of_run).or_insert_with(|| Run {
+            module: module.clone(),
+            started: 0,
+            is_apart: None,
+            is_numbered: false,
+        });
+        run.started += 1;
+        if let Some((number, is_for_one)) = seen.fork {
+            run.module.forks = run.module.forks.max(number);
+            run.is_apart = Some(is_for_one);
+        }
+        run.is_numbered |= run.module.jvm != module.jvm;
     }
     if outputs.is_empty() {
         return Err("no directory of classes was on the class path of the tests".to_string());
@@ -382,22 +443,81 @@ fn keep(
         copy(&all, &to).map_err(failed)?;
         kept.outputs.insert(at, output);
     }
-    for (tests, mut module) in modules {
+    for (tests, runs) in modules {
         let has = |class: &&String| {
             let file = format!("{}.class", class.replace('.', "/"));
             let mut sources = kept.outputs[&tests].sources.values();
             sources.any(|source| source.classes.contains(&file))
         };
         let classes = ran.keys().filter(has).count();
-        module.is_apart = match (started[&tests], classes) {
-            (1, 2..) => false,
-            // With one class nothing shows whether the next would have got another JVM.
-            (1, _) => kept.modules.get(&tests).is_none_or(|old| old.is_apart),
-            _ => true,
+        let was = kept.modules.remove(&tests);
+        let old = || was.iter().flat_map(|runs| runs.all.values());
+        let was_apart = old().next().is_none() || old().any(|run| run.is_apart);
+        let forks = old().map(|run| run.forks).max();
+        let run = |run: Run| {
+            let mut module = run.module;
+            module.is_apart = run.is_apart.unwrap_or(match (run.started, classes) {
+                (1, 2..) => false,
+                // With one class nothing shows whether the next would have got another JVM.
+                (1, _) => was_apart,
+                _ => true,
+            });
+            // A build of a few classes has fewer side by side than there can be.
+            module.forks = match run.is_numbered {
+                true => 1,
+                false => module.forks.max(forks.unwrap_or(1)),
+            };
+            module
         };
-        kept.modules.insert(tests, module);
+        let mut all: BTreeMap<String, Module> = runs
+            .into_iter()
+            .map(|(name, one)| (name, run(one)))
+            .collect();
+        let is_red = |case: &Case| {
+            let class = case.class.split('$').next().unwrap_or_default();
+            has(&&class.to_string())
+        };
+        let is_cut = !built.succeeded && built.failed.iter().any(is_red);
+        let was = was.unwrap_or(Runs {
+            is_cut: true,
+            ..Runs::default()
+        });
+        let (mut asked, mut for_nobody) = (was.asked, was.for_nobody);
+        if !is_cut {
+            let is_settled = |test: &String| {
+                let class = test.split_once("class:").map_or("", |(_, rest)| rest);
+                ran.contains_key(class.split(']').next().unwrap_or(""))
+            };
+            for_nobody.extend(asked.iter().filter(|test| is_settled(test)).cloned());
+            asked.retain(|test| !is_settled(test));
+        }
+        let said = tree.runs_of(&kept.outputs[&tests].module, &built.output);
+        // One that ended early has not said how many there are.
+        let is_all = !is_cut && said > 0 && all.len() >= said;
+        let seen: BTreeSet<BTreeMap<String, String>> =
+            all.values().map(|run| run.jvm.settings.clone()).collect();
+        let is_gone = |old: &Module| is_all || seen.contains(&old.jvm.settings);
+        for (name, old) in was.all.into_iter().filter(|(_, old)| !is_gone(old)) {
+            // Not seen this time, which says nothing.
+            let is_there = |entry: &Entry| match entry {
+                Entry::Jar(jar, stamp) => Stamp::of(Path::new(jar)).as_ref() == Some(stamp),
+                Entry::Output(_) => true,
+            };
+            if old.path.iter().chain(&old.behind).all(is_there) {
+                all.entry(name).or_insert(old);
+            }
+        }
+        let runs = Runs {
+            is_whole: is_all || is_cut && was.is_whole,
+            is_cut: is_cut && was.is_cut,
+            all,
+            asked,
+            for_nobody,
+        };
+        kept.modules.insert(tests, runs);
     }
     kept.data = tree.data_of(&kept);
+    kept.refuses = tree.refusals(&kept);
     store.save(&mut kept).map_err(failed)
 }
 
@@ -574,4 +694,56 @@ fn output_of(
     let plain: BTreeSet<String> = roots.filter(is_plain).map(str::to_string).collect();
     output.copied_from = plain;
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(lines: &[&str]) -> Seen {
+        let lines = ["runner\tplatform"].iter().chain(lines).copied();
+        let text: Vec<&str> = lines.collect();
+        Seen::read(&text.join("\n")).expect("a JVM of tests")
+    }
+
+    #[test]
+    fn a_secret_is_not_kept_wherever_it_is() {
+        for line in [
+            "argument\t-Ddb.password=x",
+            "property\tdb.password=x",
+            "environment\tDB_PASSWORD=x",
+        ] {
+            assert!(seen(&[line]).not.is_some(), "{line}");
+        }
+        for line in [
+            "argument\t-Dshop.word=a",
+            "property\tshop.word=a",
+            "environment\tWORD=a",
+        ] {
+            assert_eq!(seen(&[line]).not, None, "{line}");
+        }
+    }
+
+    #[test]
+    fn what_was_asked_for_is_no_part_of_how_it_runs() {
+        let [one, other] = ["ATest", "BTest"].map(|test| {
+            let test = format!("property\ttest={test}");
+            seen(&[&test, "property\tshop.word=a"]).jvm
+        });
+        assert_eq!(one, other);
+        assert_eq!(one.properties.len(), 1);
+    }
+
+    #[test]
+    fn who_shares_a_jvm_is_said_by_surefire() {
+        let shared = seen(&["setting\tforkNumber=2"]);
+        assert_eq!(shared.fork, Some((2, false)));
+        let apart = seen(&[
+            "setting\tforkNumber=1",
+            "setting\tforkTestSet=java.lang.Class|A",
+        ]);
+        assert_eq!(apart.fork, Some((1, true)));
+        assert!(apart.jvm.settings.is_empty());
+        assert_eq!(seen(&[]).fork, None);
+    }
 }

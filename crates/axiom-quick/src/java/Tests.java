@@ -2,6 +2,7 @@ package axiom.quick;
 
 import java.io.IOException;
 import java.io.PrintWriter;
+import java.io.StringReader;
 import java.io.StringWriter;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -10,9 +11,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -22,19 +26,30 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class Tests {
     private final PrintWriter out;
+    private final Map<String, String> settings = new HashMap<>();
 
     private Tests(PrintWriter out) {
         this.out = out;
     }
 
-    /** The arguments are the kind of runner, a file with the tests and the file to write to. */
+    /**
+     * The arguments are `run`, or `find` for the classes that have tests, the kind of runner, a
+     * file with the tests and the file to write to. A line with an @ is for JUnit.
+     */
     public static void main(String[] args) throws Exception {
-        List<String> wanted = Files.readAllLines(Paths.get(args[1]), StandardCharsets.UTF_8);
+        List<String> wanted = Files.readAllLines(Paths.get(args[2]), StandardCharsets.UTF_8);
         try (PrintWriter out =
-                new PrintWriter(Files.newBufferedWriter(Paths.get(args[2]), StandardCharsets.UTF_8))) {
+                new PrintWriter(Files.newBufferedWriter(Paths.get(args[3]), StandardCharsets.UTF_8))) {
             Tests tests = new Tests(out);
             try {
-                if (args[0].equals("platform")) {
+                while (!wanted.isEmpty() && wanted.get(0).startsWith("@")) {
+                    String line = wanted.remove(0);
+                    int at = line.indexOf('=');
+                    tests.settings.put(line.substring(1, at), unescaped(line.substring(at + 1)));
+                }
+                if (args[0].equals("find")) {
+                    tests.find(wanted);
+                } else if (args[1].equals("platform")) {
                     tests.runPlatform(wanted);
                 } else {
                     tests.runJUnit4(wanted);
@@ -59,6 +74,19 @@ public final class Tests {
         }
         out.println(line);
         out.flush();
+    }
+
+    private static String unescaped(String text) {
+        StringBuilder all = new StringBuilder();
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '\\' && i + 1 < text.length()) {
+                c = text.charAt(++i);
+                c = c == 'n' ? '\n' : c == 'r' ? '\r' : c;
+            }
+            all.append(c);
+        }
+        return all.toString();
     }
 
     private static String traceOf(Throwable thrown) {
@@ -97,7 +125,8 @@ public final class Tests {
         return name.matches(regex.toString());
     }
 
-    private void runPlatform(List<String> wanted) throws Exception {
+    /** What is to be run, filtered as the provider of Surefire does it. */
+    private Object requestFor(List<String> wanted, boolean isByTag) throws Exception {
         Class<?> selectors = load("org.junit.platform.engine.discovery.DiscoverySelectors");
         List<Object> selected = new ArrayList<>();
         for (String one : wanted) {
@@ -117,11 +146,84 @@ public final class Tests {
         Class<?> builders = load("org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder");
         Object builder = builders.getMethod("request").invoke(null);
         builders.getMethod("selectors", List.class).invoke(builder, selected);
-        Object request = builders.getMethod("build").invoke(builder);
+        List<Object> filters = new ArrayList<>();
+        if (isByTag) {
+            filter(filters, "groups", "org.junit.platform.launcher.TagFilter", "includeTags");
+            filter(filters, "excludegroups", "org.junit.platform.launcher.TagFilter", "excludeTags");
+        }
+        filter(filters, "includejunit5engines", "org.junit.platform.launcher.EngineFilter", "includeEngines");
+        filter(filters, "excludejunit5engines", "org.junit.platform.launcher.EngineFilter", "excludeEngines");
+        Object all = java.lang.reflect.Array.newInstance(load("org.junit.platform.engine.Filter"), filters.size());
+        for (int i = 0; i < filters.size(); i++) {
+            java.lang.reflect.Array.set(all, i, filters.get(i));
+        }
+        builders.getMethod("filters", all.getClass()).invoke(builder, all);
+        Properties parameters = new Properties();
+        parameters.load(new StringReader(settings.getOrDefault("configurationParameters", "")));
+        for (String name : parameters.stringPropertyNames()) {
+            builders.getMethod("configurationParameter", String.class, String.class)
+                    .invoke(builder, name, parameters.getProperty(name));
+        }
+        return builders.getMethod("build").invoke(builder);
+    }
+
+    private void filter(List<Object> filters, String setting, String type, String method) throws Exception {
+        List<String> names = new ArrayList<>();
+        for (String name : settings.getOrDefault(setting, "").split(",")) {
+            if (!name.trim().isEmpty()) {
+                names.add(name.trim());
+            }
+        }
+        if (!names.isEmpty()) {
+            filters.add(load(type).getMethod(method, List.class).invoke(null, names));
+        }
+    }
+
+    private static Object launcher() throws Exception {
+        return load("org.junit.platform.launcher.core.LauncherFactory").getMethod("create").invoke(null);
+    }
+
+    /** Says which of the classes have something to run, and runs nothing. */
+    private void find(List<String> wanted) throws Exception {
+        Class<?> requests = load("org.junit.platform.launcher.LauncherDiscoveryRequest");
+        Method discover = load("org.junit.platform.launcher.Launcher").getMethod("discover", requests);
+        Object launcher = launcher();
+        for (String one : wanted) {
+            Object plan = discover.invoke(launcher, requestFor(Arrays.asList(one), true));
+            Method contains = load("org.junit.platform.launcher.TestPlan").getMethod("containsTests");
+            if ((Boolean) contains.invoke(plan)) {
+                say("has", one.split("#")[0]);
+            }
+        }
+    }
+
+    /** Names what has no part any more before it runs: a test, or a method that makes some. */
+    private void name(String what, Object launcher, Object request) throws Exception {
+        Class<?> requests = load("org.junit.platform.launcher.LauncherDiscoveryRequest");
+        Class<?> identifiers = load("org.junit.platform.launcher.TestIdentifier");
+        Class<?> plans = load("org.junit.platform.launcher.TestPlan");
+        Method discover = load("org.junit.platform.launcher.Launcher").getMethod("discover", requests);
+        Object plan = discover.invoke(launcher, request);
+        for (Object root : (Iterable<?>) plans.getMethod("getRoots").invoke(plan)) {
+            Method below = plans.getMethod("getDescendants", identifiers);
+            for (Object one : (Iterable<?>) below.invoke(plan, root)) {
+                Object parts = plans.getMethod("getChildren", identifiers).invoke(plan, one);
+                if (((java.util.Collection<?>) parts).isEmpty()) {
+                    say(what, (String) asked(one, "getUniqueId"));
+                }
+            }
+        }
+    }
+
+    private void runPlatform(List<String> wanted) throws Exception {
+        Object request = requestFor(wanted, true);
         Class<?> requests = load("org.junit.platform.launcher.LauncherDiscoveryRequest");
         Class<?> listeners = load("org.junit.platform.launcher.TestExecutionListener");
-        Object launcher =
-                load("org.junit.platform.launcher.core.LauncherFactory").getMethod("create").invoke(null);
+        Object launcher = launcher();
+        if (settings.containsKey("all-tests")) {
+            name("test", launcher, requestFor(wanted, false));
+            name("for-this", launcher, request);
+        }
         Object ours =
                 Proxy.newProxyInstance(
                         Tests.class.getClassLoader(), new Class<?>[] {listeners}, this::heard);

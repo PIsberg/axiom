@@ -2,6 +2,7 @@ package axiom.quick;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.PrintWriter;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
@@ -13,10 +14,12 @@ import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.security.CodeSource;
 import java.security.ProtectionDomain;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.jar.JarFile;
 
@@ -28,7 +31,14 @@ public final class Watch implements ClassFileTransformer {
     private static final String PLATFORM = "org/junit/platform/";
 
     private final Path to;
+    /** What Surefire tells JUnit by a file, which is gone when the tests have run. */
+    private static final String[] SETTINGS = {
+        "groups", "excludegroups", "includejunit5engines", "excludejunit5engines", "configurationParameters",
+        "forkNumber", "forkTestSet"
+    };
+
     private final Map<String, String> before = properties();
+    private final Map<String, String> settings = settings();
     private final Set<String> jars = new HashSet<>();
     private boolean hasSaid;
 
@@ -40,6 +50,39 @@ public final class Watch implements ClassFileTransformer {
     public static void premain(String argument, Instrumentation jvm) {
         String name = ProcessHandle.current().pid() + "-" + System.nanoTime() + ".jvm";
         jvm.addTransformer(new Watch(Paths.get(argument).resolve(name)), false);
+    }
+
+    /** Null when there is such a file and it was not found. */
+    private static Map<String, String> settings() {
+        Map<String, String> all = new HashMap<>();
+        String command = System.getProperty("sun.java.command", "");
+        String start = command.contains("ForkedBooter ") ? "ForkedBooter " : ".jar ";
+        int at = command.indexOf(start);
+        if (at < 0 || !command.contains("surefirebooter") && !command.contains("ForkedBooter ")) {
+            return all;
+        }
+        // A directory, which can have spaces in its name, and three or four files in it.
+        String[] parts = command.substring(at + start.length()).split(" ");
+        for (int files = 3; files <= 4 && files < parts.length; files++) {
+            String directory = String.join(" ", Arrays.copyOf(parts, parts.length - files));
+            Path file = Paths.get(directory, parts[parts.length - files + 1]);
+            Properties told = new Properties();
+            try (InputStream in = Files.newInputStream(file)) {
+                told.load(in);
+            } catch (IOException | RuntimeException e) {
+                continue;
+            }
+            if (told.containsKey("providerConfiguration")) {
+                for (String name : SETTINGS) {
+                    String value = told.getProperty(name, "");
+                    if (!value.trim().isEmpty()) {
+                        all.put(name, value);
+                    }
+                }
+                return all;
+            }
+        }
+        return null;
     }
 
     private static Map<String, String> properties() {
@@ -105,6 +148,13 @@ public final class Watch implements ClassFileTransformer {
             }
             String path = System.getProperty("surefire.test.class.path");
             line(text, "path", path != null ? path : System.getProperty("java.class.path"));
+            if (settings == null) {
+                line(text, "unknown", "");
+            } else {
+                for (Map.Entry<String, String> one : settings.entrySet()) {
+                    line(text, "setting", one.getKey() + "=" + one.getValue());
+                }
+            }
             for (String entry : classPath()) {
                 line(text, "jar", entry);
             }

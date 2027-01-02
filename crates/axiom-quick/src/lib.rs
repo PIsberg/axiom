@@ -24,6 +24,7 @@ mod at_once;
 mod class_file;
 mod kept;
 pub mod reports;
+mod runner;
 mod target;
 mod tools;
 mod tree;
@@ -73,6 +74,8 @@ pub struct Answer {
     /// How many tests of each class passed, failed and were skipped.
     pub ran: BTreeMap<String, [usize; 3]>,
     pub failed: Vec<Case>,
+    /// What the compiler of the build refuses beside errors, which nobody looked at here.
+    pub not_checked: BTreeSet<String>,
     /// Classes that were wanted here and need what the build makes.
     pub left_out: BTreeMap<String, String>,
     /// What the command said, where it was one.
@@ -108,6 +111,7 @@ impl Answer {
             did_not_compile: BTreeMap::new(),
             ran: BTreeMap::new(),
             failed: Vec::new(),
+            not_checked: BTreeSet::new(),
             left_out: BTreeMap::new(),
             output: String::new(),
             succeeded: true,

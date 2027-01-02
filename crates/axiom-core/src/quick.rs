@@ -7,6 +7,7 @@
 use crate::affected::Affected;
 use crate::commands::{self, Manifests, can_be_said, jvm, quoted};
 use crate::git::{git, is_not_ours};
+use crate::mcp::on_one_line;
 use axiom_ast::AstIndex;
 use axiom_quick::reports::Case;
 use axiom_quick::{Answer, By, Plan, Project, Wanted};
@@ -318,6 +319,10 @@ impl Quick {
                 Some(("mvn", _)) if jvm::is_for_failsafe(class) => {
                     "Maven runs a class of that name with Failsafe, in `mvn verify`"
                 }
+                // The command is run here, and a repository names its files.
+                Some(("mvn", _)) if !commands::is_name(class) => {
+                    "its name cannot stand in a command"
+                }
                 Some(("mvn", dir)) if can_be_said(dir) => {
                     builds.entry(dir.to_string()).or_default().push(one);
                     continue;
@@ -440,6 +445,7 @@ impl Quick {
                     answer.build_seconds.map(|s| json!(tenths(s))),
                 ),
                 ("compiled", shown(answer.compiled.iter())),
+                ("not_checked", shown(answer.not_checked.iter())),
                 (
                     "next_time_the_build_again",
                     answer.not_kept.as_ref().map(|why| json!(why)),
@@ -465,7 +471,7 @@ impl Quick {
             "tests_failed": counts[1],
             "tests_skipped": counts[2],
             "runs": parts,
-            "note": "A first signal, and no verdict: nothing was recorded. Run confirm_with by axiom_run_tests before you rely on it.",
+            "note": "A first signal, and no verdict: tests ran, no other check of the build did, and nothing was recorded. Run confirm_with by axiom_run_tests before you rely on it.",
         });
         let shown_failures = failures.iter().take(NAMED);
         let failure = |case: &&Case| {
@@ -563,10 +569,20 @@ fn shown<'a>(all: impl ExactSizeIterator<Item = &'a String>) -> Option<Value> {
 /// runner can call a test of a table something else.
 fn compare(part: &Part, quick: &Answer, build: &Answer) -> Compared {
     let (mut differences, mut not_reached) = (Vec::new(), Vec::new());
-    let how = |answer: &Answer| match (answer.did_not_compile.is_empty(), answer.succeeded) {
-        (false, _) => "does not compile",
-        (_, true) => "is green",
-        _ => "is red",
+    let how = |answer: &Answer| {
+        let said = answer
+            .output
+            .lines()
+            .skip_while(|line| !line.contains("COMPILATION ERROR"));
+        let is_error = |line: &&str| line.starts_with("[ERROR]") && line.contains(".java");
+        match (answer.did_not_compile.is_empty(), answer.succeeded) {
+            (false, _) => "does not compile".to_string(),
+            (_, true) => "is green".to_string(),
+            _ => match said.skip(1).find(is_error) {
+                Some(line) => format!("does not compile: {}", on_one_line(line)),
+                None => "is red".to_string(),
+            },
+        }
     };
     let is_same = quick.succeeded == build.succeeded;
     if !is_same && quick.left_out.is_empty() {
@@ -583,8 +599,9 @@ fn compare(part: &Part, quick: &Answer, build: &Answer) -> Compared {
             }
             let [a, b] = [quick, build]
                 .map(|answer| answer.ran.get(&one.class).copied().unwrap_or_default());
-            // It ends with the first module that has a red test.
-            if b == [0; 3] && a != b && !build.failed.is_empty() && !quick.failed.is_empty() {
+            // It ends with the first module that has a red test, or the first run of its tests.
+            let is_part = (0..3).all(|n| b[n] <= a[n]);
+            if is_part && a != b && !build.failed.is_empty() && !quick.failed.is_empty() {
                 not_reached.push(one.class.clone());
             } else if a != b {
                 let class = &one.class;
@@ -647,4 +664,56 @@ fn maven(
         "{start}{only} \"-Dsurefire.failIfNoSpecifiedTests=false\" \"-Dtest={}\"",
         tests.join(",")
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fits, is_pattern};
+
+    #[test]
+    fn a_name_fits_a_pattern() {
+        for (name, pattern) in [
+            ("PriceTest", "PriceTest"),
+            ("PriceTest", "*Test"),
+            ("PriceTest", "P*Te*"),
+            ("PriceTest", "*"),
+            ("aa", "a*a"),
+        ] {
+            assert!(fits(name, pattern), "{name} {pattern}");
+        }
+        for (name, pattern) in [
+            ("PriceTest", "Price"),
+            ("PriceTest", "*Tests"),
+            ("PriceTest", "Test*"),
+            ("a", "a*a"),
+        ] {
+            assert!(!fits(name, pattern), "{name} {pattern}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_cannot_say_more_to_the_shell() {
+        for pattern in [
+            "PriceTest",
+            "shop.*Test",
+            "PriceTest#adds+many",
+            "Price$InnerTest",
+        ] {
+            assert_eq!(is_pattern(pattern), !pattern.contains('$'), "{pattern}");
+        }
+        for pattern in [
+            "",
+            "#adds",
+            "PriceTest#",
+            "a b",
+            "a;b",
+            "$(x)",
+            "`x`",
+            "a\"b",
+            "a%b%",
+            "a&b",
+        ] {
+            assert!(!is_pattern(pattern), "{pattern}");
+        }
+    }
 }
