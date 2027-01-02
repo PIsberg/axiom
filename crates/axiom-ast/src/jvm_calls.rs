@@ -1285,10 +1285,10 @@ impl AstIndex {
         })
     }
 
-    /// What those name.
-    pub(crate) fn names_outside(files: &[Unparsed]) -> Outside {
+    /// What those name, or nothing when there is one that is not read. It can name anything.
+    pub(crate) fn names_outside(files: &[Unparsed]) -> Option<Outside> {
         let names = |file: &Unparsed| {
-            let text = file.text().unwrap_or_default();
+            let text = file.text()?;
             // Groovy calls by any word, and a list of types has no marks around them.
             let is_list = [".groovy", ".factories", ".imports"];
             let methods: HashSet<String> = match is_list.iter().any(|end| file.key.ends_with(end)) {
@@ -1301,22 +1301,25 @@ impl AstIndex {
                 paths.filter(|path| path.contains('.') && path.contains(char::is_uppercase));
             let paths = paths.map(|path| path.trim_matches('.').replace('$', "."));
             let types: HashSet<String> = paths.collect();
-            (methods, types)
+            Some((methods, types))
         };
         let mut outside = Outside::default();
-        for (methods, types) in files.par_iter().map(names).collect::<Vec<_>>() {
+        for (methods, types) in files.par_iter().map(names).collect::<Option<Vec<_>>>()? {
             outside.methods.extend(methods);
             outside.types.extend(types);
         }
-        outside
+        Some(outside)
     }
 
     pub(crate) fn read_jvm_calls(
         &self,
         paths: &[String],
         texts: &ZoektIndex,
-        outside: Outside,
+        outside: Option<Outside>,
     ) -> JvmCalls {
+        let Some(outside) = outside else {
+            return JvmCalls::default();
+        };
         let nodes = self.nodes.read().unwrap();
         let java = paths.par_iter().filter(|path| path.ends_with(".java"));
         let before = std::mem::take(&mut *self.jvm_said.write().unwrap());

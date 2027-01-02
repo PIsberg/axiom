@@ -476,6 +476,8 @@ fn door() -> Repository {
         ("config/spotbugs-exclude.xml", "<FindBugsFilter/>\n"),
         (".pre-commit-config.yaml", "repos: []\n"),
         ("config/levels.xml", "<levels/>\n"),
+        ("tests/docs/door.json", "1\n"),
+        ("docs/fixtures/door.json", "1\n"),
         ("src/main/resources/p/levels.tsv", "1\n"),
         ("src/main/resources/p/unnamed.tsv", "1\n"),
         ("src/main/resources/application.yml", "a: 1\n"),
@@ -575,12 +577,18 @@ fn what_is_written_for_people_is_no_reason_to_run_everything() {
         "{found:?}"
     );
     door.reset();
-    door.write("config/levels.xml", "<other/>\n");
-    let found = door.affected();
-    assert!(
-        found.reasons[0].contains("can be read by the build"),
-        "{found:?}"
-    );
+    for (name, why) in [
+        ("config/levels.xml", "can be read by the build"),
+        // Documents that are data of a test are for the test.
+        ("tests/docs/door.json", "nothing names it"),
+        ("docs/fixtures/door.json", "nothing names it"),
+    ] {
+        door.write(name, "something else\n");
+        let found = door.affected();
+        let reason = found.reasons.first().map_or("", |reason| reason);
+        assert!(reason.contains(why), "{name}: {found:?}");
+        door.reset();
+    }
 }
 
 /// A resource is for the code that names it, and where nobody does it can be for anybody.

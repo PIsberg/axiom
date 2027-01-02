@@ -316,6 +316,20 @@ fn what_is_written_for_people_changes_no_symbol() {
         assert!(!found.is_for_people, "{found:?}");
     }
 
+    // For Java a line ends with a carriage return as well, and with an escape for an end of one.
+    // What is behind it is code.
+    for hidden in [
+        "// \rreturn 1;",
+        "// \\u000areturn 1;",
+        "// \\uu000Dreturn 1;",
+        "/* \\u002a/ return 1; /* */",
+    ] {
+        let text = format!("class Gate {{\n    int open() {{\n        {hidden}\n    }}\n}}\n");
+        let found = change("Gate.java", &text, &text.replace("return 1", "return 2"));
+        assert!(!found.is_for_people, "{hidden}: {found:?}");
+        assert_eq!(now(&found), ["Gate::open"], "{hidden}");
+    }
+
     // An empty line in a text is a part of it, and how git ends the lines is not.
     let text = "package p;\n\nclass Gate {\n    String open = \"\"\"\n        a\n        b\n        \"\"\";\n}\n";
     let found = change("Gate.java", text, &text.replace("a\n", "a\n\n"));
@@ -356,5 +370,15 @@ fn a_description_of_a_package_is_no_code() {
         let found = between(was, is);
         let loose = found.loose.as_deref().unwrap_or_default();
         assert!(loose.starts_with("@XmlSchema"), "{found:?}");
+    }
+    // A type can stand in there too, on any line.
+    for text in [
+        "package p; class Gate { int a = 1; }\n",
+        "package p;\nimport a.Key; class Gate { int a = 1; }\n",
+        "package p;\nimport a.Key;\nclass Gate { int a = 1; }\n",
+    ] {
+        let other = text.replace('1', "2");
+        let found = AstIndex::file_change(file, Some(text), Some(&other), &[]).expect("Java");
+        assert!(!found.is_for_people, "{text}: {found:?}");
     }
 }

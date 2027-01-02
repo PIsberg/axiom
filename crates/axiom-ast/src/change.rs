@@ -397,7 +397,7 @@ fn starts_import(code: &str, ext: &str) -> bool {
 fn code_in<'a>(file: &str, ext: &str, content: &'a str) -> Cow<'a, str> {
     let mut directories = file.split('/').rev().skip(1);
     let is_data = directories.any(|name| matches!(name, "resources" | "testdata" | "fixtures"));
-    if is_data || !matches!(ext, "java" | "kt") {
+    if is_data || !matches!(ext, "java" | "kt") || can_end_early(content) {
         return Cow::Borrowed(content);
     }
     let code = strip::without_comments(content, ext);
@@ -408,14 +408,26 @@ fn code_in<'a>(file: &str, ext: &str, content: &'a str) -> Cow<'a, str> {
     // there for it. A framework can look for anything else.
     let is_for_tools = |line: &str| {
         let name = line.strip_prefix('@').unwrap_or("");
+        let is_alone = line.find(';') == Some(line.len().saturating_sub(1));
         NULL_MARKS.contains(&name.rsplit('.').next().unwrap_or(name))
-            || line.starts_with("package ")
+            || is_alone && (line.starts_with("package ") || line.starts_with("import "))
     };
-    let lines = || code.lines().map(str::trim);
-    let has_more = lines()
-        .filter(|line| !line.is_empty() && !line.starts_with("import "))
-        .any(|line| !is_for_tools(line));
+    let mut lines = code.lines().map(str::trim);
+    let has_more = lines.any(|line| !line.is_empty() && !is_for_tools(line));
     Cow::Owned(if has_more { code } else { String::new() })
+}
+
+/// Whether a comment in this can end where it does not look like that. Java takes a carriage return
+/// alone for the end of a line, and an escape of four digits is there the character that it
+/// stands for, in a comment too.
+fn can_end_early(content: &str) -> bool {
+    let is_lone = |(at, _): (usize, &str)| !content[at + 1..].starts_with('\n');
+    let is_of_a_mark = |(at, _): (usize, &str)| {
+        let code = content[at + 1..].trim_start_matches('u');
+        let code = code.strip_prefix("00");
+        code.is_some_and(|code| code.starts_with(|c: char| ('0'..='7').contains(&c)))
+    };
+    content.match_indices('\r').any(is_lone) || content.match_indices("\\u").any(is_of_a_mark)
 }
 
 /// What a package is marked with to say what can be null.

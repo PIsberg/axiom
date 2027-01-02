@@ -385,6 +385,13 @@ fn what_a_file_without_a_parser_names() {
         assert_eq!(reaching(&index, name), all, "{name}");
     }
     assert_eq!(reaching(&index, "p.Gate::open"), [of("opens")]);
+
+    // What is in one that is not read nobody knows, so it can have any name in it.
+    let key = format!("-----BEGIN PRIVATE KEY-----\n{}\n", "Ab1".repeat(20));
+    for text in [key, " ".repeat(9 << 20)] {
+        tree.write("src/main/resources/gate.xml", &text);
+        assert_eq!(reaching(&index, "p.Gate::open"), all);
+    }
 }
 
 /// `ServiceLoader` makes an object of a class and calls what the service has.

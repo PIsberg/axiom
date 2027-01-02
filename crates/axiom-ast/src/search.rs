@@ -218,8 +218,14 @@ pub(crate) struct Unparsed {
 }
 
 impl Unparsed {
+    /// Its text, or nothing when it is there and cannot be read or may not be. One without a text
+    /// says nothing.
     pub fn text(&self) -> Option<String> {
-        text_of_any(&self.key, &self.path)?.ok()
+        match text_of_any(&self.key, &self.path) {
+            Some(text) => text.ok(),
+            None if self.path.exists() && std::fs::File::open(&self.path).is_err() => None,
+            None => Some(String::new()),
+        }
     }
 }
 

@@ -83,7 +83,7 @@ axiom-core  ──► cli            the MCP server: tool schemas and dispatch
 axiom-cli                      clap subcommands, all of which drive AxiomMcpServer
 ```
 
-Source is 46,838 lines over 62 files as of 2027-01-01. The largest are `axiom-ast/src/lib.rs` (3,868),
+Source is 46,864 lines over 62 files as of 2027-01-01. The largest are `axiom-ast/src/lib.rs` (3,868),
 `axiom-core/src/mcp.rs` (2,638), `axiom-ast/src/rust.rs` (2,283), `axiom-vmm/src/native.rs` (2,073) and
 `axiom-cli/src/main.rs` (1,945). Every other file has one subject. In axiom-ast there is one for each family of
 languages (`rust.rs`, `go.rs`, `script.rs`, `python.rs`, `jvm.rs`, `c_family.rs`), `affected.rs` and `change.rs` for

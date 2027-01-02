@@ -666,7 +666,8 @@ What is not understood goes by the class, as before. Each of these is a way to m
 - **Getters, setters and the parts of a record where something in the tree reads properties** (`READS_PROPERTIES`): Jackson
   calls them all.
 - **What a file without a parser names**, a `.xml`, a `.yml` or a template (`NAMES_CODE`), is for all. Nobody scans those, so
-  `loads` compares their stamps when somebody asks.
+  `loads` compares their stamps when somebody asks. One that is not read, for its size or for a key in it, can name anything
+  and ends all this for the tree.
 - **`getMethods` and `invoke` in one file** can call any method. In async-test-lib that is the runner of most tests, and without
   the rule 15 pairs of a method and a test class are missed there.
 - **Who reads the file of a class reads all its methods** (`READS_CLASSES`, a string that ends in `.class`, and one in `.java`

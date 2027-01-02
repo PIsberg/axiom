@@ -548,14 +548,19 @@ fn is_documentation(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
     let ext = ext.to_ascii_lowercase();
-    let directories: Vec<&str> = path.split('/').rev().skip(1).collect();
-    // A module can be called `gate-docs` and have code in it as any other.
-    let is_in_docs = !directories.contains(&"main") && !directories.contains(&"test") && {
-        let mut names = directories.iter();
-        names.any(|name| {
-            matches!(*name, "doc" | "docs" | "documentation" | "docbkx") || name.ends_with("-docs")
-        })
+    let mut directories: Vec<&str> = path.split('/').collect();
+    directories.pop();
+    // A module can be called `gate-docs` and have code in it as any other. What is in `tests/docs`
+    // is data of a test, and so is a fixture of the documents.
+    let is_docs = |name: &&str| {
+        matches!(*name, "doc" | "docs" | "documentation" | "docbkx") || name.ends_with("-docs")
     };
+    let is_in_docs = directories.iter().position(is_docs).is_some_and(|at| {
+        let has = |names: &[&str]| directories.iter().any(|name| names.contains(name));
+        let mut above = directories[..at].iter();
+        !has(&["main", "test", "testdata", "fixtures"])
+            && !above.any(|name| AstIndex::is_directory_of_tests(name))
+    });
     let is_page = matches!(
         ext.as_str(),
         "html" | "htm" | "css" | "txt" | "xml" | "json" | "yml" | "yaml" | "csv" | "puml" | "mmd"
