@@ -108,7 +108,7 @@ one, is in no command and is listed in `tests_without_a_command`.
 variables, apart from those that a secret is refused for. All of that is written to
 `.axiom/quick`, so a build whose tests are given a secret is not kept: a property, an
 argument, a variable or a parameter of JUnit with a name that says so, such as `db.passwd` or
-`serviceApiKey`, or with `password=` or `user:password@` in an address. A secret under a
+`serviceApiKey`, or with `password=` or somebody in front of the `@` in an address. A secret under a
 harmless name is not seen. What is in a `.axiom/quick` that git tracks, or that is reached
 through a link, came with the code and is not used. The command that it runs by itself holds
 names from the repository only if they are of letters, digits and `_`.

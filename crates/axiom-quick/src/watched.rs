@@ -96,12 +96,13 @@ fn is_secret(name: &str) -> bool {
     let letters = name.chars().filter(char::is_ascii_alphanumeric);
     let letters = letters.collect::<String>().to_ascii_uppercase();
     SECRETS.iter().any(|word| letters.contains(word))
-        || (letters.ends_with("PWD") && letters != "PWD" && letters != "OLDPWD")
+        || letters.ends_with("PWD")
+        || letters.ends_with("PASS")
         || axiom_vmm::native::is_refused_secret(name)
 }
 
 /// Whether a text has `key=value` with the name of a secret, as an address of a database can, or
-/// `user:password@` in an address.
+/// somebody in front of the `@` of an address: with a password, or as a token that is the user.
 fn has_secret(text: &str) -> bool {
     let is_between = |c: char| c.is_whitespace() || matches!(c, '?' | '&' | ';' | ',' | '"' | '\'');
     let mut pieces = text.split(is_between);
@@ -119,9 +120,16 @@ fn has_secret(text: &str) -> bool {
     let has_user = |address: &str| {
         let host = address.split(|c| is_between(c) || matches!(c, '/' | '#'));
         let who = host.take(1).filter_map(|host| host.rsplit_once('@'));
-        who.into_iter().any(|(who, _)| who.contains(':'))
+        who.into_iter().any(|(who, _)| !who.is_empty())
     };
-    has_key || text.split("://").skip(1).any(has_user)
+    // `thin:user/password@host`, and `thin:@host` without one.
+    let has_user_of_oracle = |address: &str| {
+        let who = address.split_once('@').map(|(who, _)| who);
+        who.is_some_and(|who| !who.ends_with(':'))
+    };
+    has_key
+        || text.split("://").skip(1).any(has_user)
+        || text.split("jdbc:oracle:").skip(1).any(has_user_of_oracle)
 }
 
 impl Seen {
@@ -195,7 +203,9 @@ impl Seen {
                     };
                     let pair = pair().filter(is_kept);
                     if let Some((name, value)) = &pair {
-                        seen.may_be_a_secret(name, value);
+                        // Where a shell is and was.
+                        let is_place = name == "PWD" || name == "OLDPWD";
+                        seen.may_be_a_secret(if is_place { "" } else { name }, value);
                     }
                     seen.jvm.environment.extend(pair);
                 }
@@ -821,6 +831,12 @@ mod tests {
             "property\tapi.token=x",
             "property\tserviceApiKey=x",
             "property\tdb.pwd=x",
+            "property\tpwd=x",
+            "property\tdb.pass=x",
+            "property\tjdbc=jdbc:sqlserver://h;user=a;pwd=x",
+            "property\tjdbc=jdbc:oracle:thin:a/x@h:1521/shop",
+            "property\trepository=https://x@h/repository",
+            "environment\tDB_PASS=x",
             "property\trepository=https://a:x@h/repository",
             "environment\tSSH_PASSPHRASE=x",
             "environment\tDATABASE_URL=postgres://a:x@h/shop",
@@ -833,6 +849,9 @@ mod tests {
             "property\tshop.word=a",
             "environment\tWORD=a",
             "environment\tPWD=/shop",
+            "environment\tOLDPWD=/shop",
+            "property\tjdbc=jdbc:oracle:thin:@h:1521/shop",
+            "property\tmail=a@b",
             "argument\t-Dshop.at=https://h:80/a@b",
             "argument\t-javaagent:/lib/token/agent.jar=word=a",
             "argument\t--add-opens=java.base/java.lang=ALL-UNNAMED",
