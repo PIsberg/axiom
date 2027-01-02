@@ -4,7 +4,8 @@
 //! for itself leads into the tree: `Path.of("src/main/java")`. One that is told to something else
 //! leads wherever that is: `dir.resolve("src/main/java")` is a project that a test makes up, and
 //! where `dir` is a directory of this tree somebody asked for that first, which `WHERE_IT_IS` and
-//! `WHERE_IT_STARTS` in `affected` see.
+//! `WHERE_IT_STARTS` in `affected` see. `target/classes` is made from the sources, so it leads to
+//! those.
 
 use crate::{AstIndex, strip};
 use rayon::prelude::*;
@@ -160,10 +161,53 @@ fn leads_to(start: &str, path: &str, files: &[&str]) -> bool {
             part => parts.push(part),
         }
     }
+    if let Some((sources, of_package)) = sources_of(&parts) {
+        // Kotlin and Scala can leave directories of a package out.
+        let is_exact = |file: &str| !file.ends_with(".kt") && !file.ends_with(".scala");
+        return files.iter().any(|file| {
+            let in_set = file.strip_prefix(sources.as_str());
+            in_set.is_some_and(|rest| {
+                let below = &rest[rest.find('/').unwrap_or(rest.len())..];
+                let on = below.strip_prefix(of_package.as_str());
+                of_package.is_empty()
+                    || !is_exact(file)
+                    || on.is_some_and(|on| on.is_empty() || on.starts_with(['/', '.']))
+            })
+        });
+    }
     let to = parts.join("/");
     is_somewhere
         && files.iter().any(|file| {
             let rest = file.strip_prefix(to.as_str());
             rest.is_some_and(|rest| to.is_empty() || rest.is_empty() || rest.starts_with('/'))
         })
+}
+
+/// What a path to class files is made from: where the sources of the module are, and the package
+/// or the class in them, `/p/Gate`, where the path has one.
+fn sources_of(path: &[&str]) -> Option<(String, String)> {
+    let at = |pair: &[&str]| {
+        matches!(
+            pair,
+            ["target", "classes" | "test-classes"] | ["build", "classes"]
+        )
+    };
+    let at = path.windows(2).position(at)?;
+    let set = if path[at + 1] == "test-classes" {
+        "test"
+    } else {
+        "main"
+    };
+    let mut below = path[at + 2..].iter().copied();
+    // Gradle has a directory for the language and one for the source set.
+    let set = match path[at] {
+        "build" => below.by_ref().nth(1),
+        _ => Some(set),
+    };
+    let module = path[..at].iter().copied().chain(["src"]).chain(set);
+    let sources: Vec<&str> = module.collect();
+    let of_package = below.fold(String::new(), |all, part| all + "/" + part);
+    let of_package = of_package.trim_end_matches(".class");
+    let of_package = of_package.split('$').next().unwrap_or_default();
+    Some((sources.join("/") + "/", of_package.to_string()))
 }

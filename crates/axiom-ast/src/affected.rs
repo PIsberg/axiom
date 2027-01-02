@@ -841,7 +841,7 @@ fn goes_on_from(line: &str, word: &str) -> bool {
 }
 
 /// How code asks where it is, in the languages that are read.
-const WHERE_IT_IS: [&str; 9] = [
+const WHERE_IT_IS: [&str; 11] = [
     "CARGO_MANIFEST_DIR",
     "__file__",
     "__dirname",
@@ -851,4 +851,6 @@ const WHERE_IT_IS: [&str; 9] = [
     "user.dir",
     "ClassFileImporter",
     "AnalyzeClasses",
+    "ApplicationModules",
+    "Konsist.",
 ];

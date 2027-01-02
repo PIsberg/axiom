@@ -599,7 +599,11 @@ into this tree, and it counts for the files that it leads to and for no others. 
 `WHERE_IT_IS` where it is this tree. Judged against the files that recorded tests opened (2027-01-02): with a comment changed in each of 149 files of codekoll, 148 of 149
 pairs of a file and a test class were missing and now 24, and with a new method in each of 29 files of async-test-lib 27 of 147 and
 now none, for 1,146 tests on average where it was 1,105. Over 158 commits of eight projects the mean stays at 47.6%. The 24 are one test that runs
-a program, and the program looks around itself. Only a recording shows that. Python, Rust and Go have the same gap, which is open.
+a program, and the program looks around itself. Only a recording shows that. Python, Rust and Go have the same gap, which is open (#215).
+A path into `target/classes` or `build/classes` leads to the sources that are compiled to there (`sources_of`), by the package and the class
+if it has one; Kotlin and Scala may leave directories of a package out, so there it is all of the module. None of ten cloned projects has
+a test like that for its own classes, so this is pinned and not measured. It selects no test more in the 158 commits.
+Who uses ArchUnit, `ApplicationModules` of Spring Modulith or Konsist reads a whole project and always runs (`WHERE_IT_IS`).
 `a_test_that_opens_the_sources` in axiom-core has a case for each rule.
 
 **What runs without a call is in `src/loads.rs`.** A view of Flask, a Spring controller behind `MockMvc`, a function

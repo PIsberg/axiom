@@ -438,7 +438,15 @@ fn a_test_that_reads_the_tree_is_always_run() {
                 "filter.accept(new java.io.File(\".\"), \"a.txt\");",
             ),
         ),
-        // ArchUnit reads the class files of a package.
+        // ArchUnit and Spring Modulith read the class files of a package, and Konsist the sources.
+        (
+            "src/test/java/p/ModulesTest.java",
+            &test("ModulesTest", "ApplicationModules.of(Shop.class).verify();"),
+        ),
+        (
+            "src/test/kotlin/p/RulesTest.kt",
+            "package p\n\nclass RulesTest {\n    @Test\n    fun runs() {\n        Konsist.scopeFromProject()\n    }\n}\n",
+        ),
         (
             "src/test/java/p/LayersTest.java",
             &test(
@@ -448,12 +456,20 @@ fn a_test_that_reads_the_tree_is_always_run() {
         ),
     ]);
     door.edit("src/main/java/p/Door.java", "return 1", "return 2");
-    let reached = ["DoorTest", "FileTest", "LayersTest", "PathTest", "TreeTest"];
+    let reached = [
+        "DoorTest",
+        "FileTest",
+        "LayersTest",
+        "ModulesTest",
+        "PathTest",
+        "RulesTest",
+        "TreeTest",
+    ];
     assert_eq!(door.tests(), reached.map(|name| format!("p.{name}::runs")));
     door.reset();
     // A change to that itself is one for each of them.
     door.edit("src/test/java/p/Where.java", "root(", "top(");
-    assert_eq!(door.tests().len(), 8);
+    assert_eq!(door.tests().len(), 10);
 }
 
 /// A test of Java with one line of code in it.
@@ -1809,6 +1825,31 @@ fn a_test_that_opens_the_sources() {
             "",
             "Files.walk(Path.of(\"src\", \"main\", \"java\", \"p\"));",
         ),
+        // What is compiled is made of the sources.
+        (
+            "core",
+            "Compiled",
+            "",
+            "Files.walk(Path.of(\"target/classes\"));",
+        ),
+        (
+            "web",
+            "Gradle",
+            "",
+            "new File(\"../core/build/classes/java/main/p\").list();",
+        ),
+        (
+            "core",
+            "Bytes",
+            "",
+            "Files.readAllBytes(Path.of(\"target\", \"classes\", \"q\", \"Lamp$Key.class\"));",
+        ),
+        (
+            "core",
+            "OfTests",
+            "",
+            "Files.walk(Path.of(\"target/test-classes\"));",
+        ),
         // A module in another one is started in its own directory.
         (
             "core/it",
@@ -1833,6 +1874,35 @@ fn a_test_that_opens_the_sources() {
         ("core/src/main/java/p/Gate.java", gate),
         ("core/src/main/java/q/Lamp.java", lamp),
         ("web/src/main/java/w/Page.java", page),
+        (
+            "deep/src/main/java/ab/a/Tap.java",
+            "package ab.a;\nclass Tap {\n  int drops() { return 1; }\n}\n",
+        ),
+        // Kotlin can leave directories of a package out.
+        (
+            "deep/src/main/kotlin/Bolt.kt",
+            "package ab.a\n/** A bolt. */\nclass Bolt {\n}\n",
+        ),
+        (
+            "deep/src/test/java/p/DeepTest.java",
+            "package p;\nclass DeepTest {\n  @Test void one() { Files.list(Path.of(\"target/classes/ab/a\")); }\n}\n",
+        ),
+        (
+            "deep/src/test/java/p/KlassTest.java",
+            "package p;\nclass KlassTest {\n  @Test void one() { Files.size(Path.of(\"target/classes/ab/a/Tap.class\")); }\n}\n",
+        ),
+        (
+            "deep/src/test/java/p/TapsTest.java",
+            "package p;\nclass TapsTest {\n  @Test void one() { new ab.a.Tap().drops(); }\n}\n",
+        ),
+        (
+            "deep/src/test/java/p/OfATest.java",
+            "package p;\nclass OfATest {\n  @Test void one() { Files.list(Path.of(\"target/classes/a\")); }\n}\n",
+        ),
+        (
+            "deep/src/test/java/p/PartTest.java",
+            "package p;\nclass PartTest {\n  @Test void one() { Files.list(Path.of(\"target/classes/ab/a/Ta\")); }\n}\n",
+        ),
         // Not every project has a `src`.
         ("flat/code/Bell.java", "/** A bell. */\nclass Bell {\n}\n"),
         (
@@ -1851,20 +1921,20 @@ fn a_test_that_opens_the_sources() {
             "core/src/main/java/p/Gate.java",
             "return 1",
             "return 2",
-            "Above All Beside Calls FromTheRoot Lists OfP One",
+            "Above All Beside Calls Compiled FromTheRoot Gradle Lists OfP One",
         ),
         // What is there for people is read as well.
         (
             "core/src/main/java/p/Gate.java",
             "A gate",
             "A door",
-            "Above All Beside FromTheRoot Lists OfP One",
+            "Above All Beside Compiled FromTheRoot Gradle Lists OfP One",
         ),
         (
             "core/src/main/java/q/Lamp.java",
             "A lamp",
             "A light",
-            "Above All Beside Lists OfQ",
+            "Above All Beside Bytes Compiled Lists OfQ",
         ),
         (
             "web/src/main/java/w/Page.java",
@@ -1873,6 +1943,18 @@ fn a_test_that_opens_the_sources() {
             "Above Other",
         ),
         ("flat/code/Bell.java", "A bell", "A gong", "Above Flat"),
+        (
+            "deep/src/main/java/ab/a/Tap.java",
+            "return 1",
+            "return 2",
+            "Above Deep Klass Taps",
+        ),
+        (
+            "deep/src/main/kotlin/Bolt.kt",
+            "A bolt",
+            "A bar",
+            "Above Deep Klass OfA Part",
+        ),
     ] {
         project.edit(file, from, to);
         let found = project.tests();

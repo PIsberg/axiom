@@ -183,8 +183,8 @@ this repository, at depth 1:
 
 ```text
 suite             824 tests
-non-test symbols  2576
-reach >= 1 test   642 of 2576 asked
+non-test symbols  2577
+reach >= 1 test   643 of 2577 asked
 tests selected    mean 6.3, median 3, max 127
 pruned            mean 99.2%, median 99.6%
 mean Jaccard      0.00

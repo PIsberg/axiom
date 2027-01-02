@@ -275,8 +275,8 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 test, its class.
 
 Measured on this repository on 2027-01-02 with
-`.github/scripts/blast_radius_stats.py`, 2576 non-test symbols against 824 tests at
-depth 1: 642 symbols reach at least one test, and those select a mean of 6.3 and
+`.github/scripts/blast_radius_stats.py`, 2577 non-test symbols against 824 tests at
+depth 1: 643 symbols reach at least one test, and those select a mean of 6.3 and
 a median of 3, pruning a mean of 99.2% and a median of 99.6%. Mean pairwise
 Jaccard overlap between two symbols' answers is below 0.01. The 1,934 symbols that reach
 no test are the honest answer for what nothing exercises directly, not a claim that
@@ -833,7 +833,9 @@ for the names it brings in, and in Rust and Go a name that means something else 
 the change is a change in each place that uses it. A test that reads files of the
 project by a path it puts together is always run, as one that starts at `user.dir`,
 `__file__` or `Path.of("")`. In Java, Kotlin and Scala one that opens a path of its module, as
-`Path.of("src/main/java")`, is run when something changed there.
+`Path.of("src/main/java")`, is run when something changed there, and with
+`target/classes` or `build/classes` when something changed that is compiled to there.
+Tests that use ArchUnit, Spring Modulith or Konsist are always run.
 
 Some code runs and is called by nobody, so it counts for the tests that make it run:
 
