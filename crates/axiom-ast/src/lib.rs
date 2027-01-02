@@ -33,6 +33,7 @@ mod jvm_calls;
 mod jvm_names;
 mod jvm_strings;
 mod jvm_uses;
+mod kept;
 mod loads;
 mod locals;
 mod python;
@@ -541,8 +542,8 @@ pub struct AstIndex {
     saved_as: RwLock<Stamp>,
     /// What runs without a call, once somebody asked. Until the next scan.
     loads: RwLock<Option<Arc<loads::Loads>>>,
-    /// What each file of Java said as somebody asked last.
-    jvm_said: RwLock<jvm_calls::SaidByFile>,
+    /// What was read out of the files as somebody asked last.
+    kept: Arc<kept::KeptByFile>,
     /// Services with the types that provide them, which no source says.
     services: RwLock<Vec<loads::Service>>,
 }
@@ -581,8 +582,17 @@ impl AstIndex {
             recorded: RwLock::new(HashSet::new()),
             saved_as: RwLock::new(None),
             loads: RwLock::new(None),
-            jvm_said: RwLock::new(HashMap::new()),
+            kept: Arc::default(),
             services: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// An index with nothing in it that has what this one read out of the files, and the other
+    /// way round. To work that out is most of the time that an answer about tests takes.
+    pub fn beside(&self) -> Self {
+        Self {
+            kept: self.kept.clone(),
+            ..Self::new()
         }
     }
 
@@ -1999,8 +2009,12 @@ impl AstIndex {
 
     /// The index of the tree with these files as they were: with another text, or not there.
     /// Everything else is read as it is now, and there is no text to search in it.
-    pub fn as_it_was(root: &Path, was: &HashMap<String, Option<String>>) -> std::io::Result<Self> {
-        let index = Self::new();
+    pub fn as_it_was(
+        &self,
+        root: &Path,
+        was: &HashMap<String, Option<String>>,
+    ) -> std::io::Result<Self> {
+        let index = self.beside();
         index.scan(root, Some(was))?;
         Ok(index)
     }
@@ -2971,7 +2985,7 @@ impl AstIndex {
             recorded: RwLock::new(payload.recorded.into_iter().collect()),
             saved_as: RwLock::new(saved_as),
             loads: RwLock::new(None),
-            jvm_said: RwLock::new(HashMap::new()),
+            kept: Arc::default(),
             services: RwLock::new(Vec::new()),
         };
         index.rebuild_reverse_deps();

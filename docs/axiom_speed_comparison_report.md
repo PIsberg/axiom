@@ -49,6 +49,7 @@ Tree A unless noted.
 | `axiom_query_symbol`, warm | 165 to 203 ms median | Per call. It also reads the symbol's file. Tree B: 10 ms. |
 | `axiom_get_blast_radius`, warm | 331 to 452 ms median | Per call. One in ten takes 2.6 to 3.3 s or more. Tree B: 8 ms. |
 | The first call after an edit | 2.9 to 6.5 s | The changed file is read again and the graph worked out anew. On a TypeScript tree of 669 files: 0.2 to 0.5 s. |
+| `axiom_affected_tests`, after an edit | 8.9 s median, 17.4 s on a busy machine | Taken 2027-01-02 on a newer commit of Tree A with 12,044 tests, 7 and 8 edits with the version before asked in turn: 9.9 and 20.6 s. The tree is read twice in that, once for the server's own index, which can have come with a clone. A Java project of 1,019 tests: about 1 s. |
 | `git grep --no-index -n` over the same tree | 1.05 s median | For comparison with search, taken 2026-12-30: eight words, 12 times each, in random order with axiom. Plain `git grep -n`, which reads what git tracks, took 0.36 s in the other run, 8 times each. On 2026-12-24 `ripgrep` took 1.27 s, and GNU `grep -rn` from Git for Windows 3.0 to 4.7 s, 2.5 s of it in system calls. |
 | Evaluate a Rust snippet (`axiom bench`, 20 iterations) | median 220 ms, 125 ms with the artifact cache | Taken 2026-09-01; 1,084 and 159 ms on the busy machine of 2026-12-24. `rustc` dominates. With the cache on, every iteration after the first reuses the compiled binary and still runs it. |
 | `axiom swarm --agents 10 --ops 50` | 9.5 ms for 1,000 operations | Taken 2026-08-25; 24 to 39 ms on the busy machine of 2026-12-24. Zero merge conflicts, replicas converged. |
@@ -56,11 +57,11 @@ Tree A unless noted.
 Blast-radius selection across many symbols, from
 `.github/scripts/blast_radius_stats.py` at depth 1, Tree A on 2026-12-29 and Tree B on 2027-01-02:
 
-| | Tree A (sample of 60) | Tree B (all 2,559) |
+| | Tree A (sample of 60) | Tree B (all 2,567) |
 |---|---|---|
-| Source files | 3,398 | 180 |
-| Suite | 11,427 tests | 821 tests |
-| Reach at least one test | 54 of 60 asked | 637 of 2,559 |
+| Source files | 3,398 | 181 |
+| Suite | 11,427 tests | 823 tests |
+| Reach at least one test | 54 of 60 asked | 642 of 2,567 |
 | Tests selected | mean 69.7, median 7, max 1,037 | mean 6.3, median 3, max 127 |
 | Pruned | mean 99.4%, median 99.9% | mean 99.2%, median 99.6% |
 | Mean pairwise Jaccard | 0.01 | below 0.01 |
@@ -111,8 +112,8 @@ returned the same tests for every symbol would report the same pruning
 percentage and predict nothing. At 0.01 on Tree A, two symbols' answers are
 almost disjoint.
 
-**Symbols that reach no test are not a defect and not a pass.** 1,922 of Tree B's
-2,559 reach nothing at depth 1. For a private helper nothing exercises directly
+**Symbols that reach no test are not a defect and not a pass.** 1,925 of Tree B's
+2,567 reach nothing at depth 1. For a private helper nothing exercises directly
 that is the honest answer. It is not a statement that changing it is safe.
 
 **Zero-clone setup is not free, it is prepaid.** Querying a running server does

@@ -519,6 +519,7 @@ impl<'a> Builds<'a> {
     /// they have one or not: another module can take in one that has none.
     fn of(root: &Path, index: &'a AstIndex, files: &[String], also: &BTreeSet<String>) -> Self {
         let manifests = Manifests::of(index, root);
+        manifests.look_ahead(files.iter().cloned().collect());
         let mut found = Self {
             parts: Vec::new(),
             texts: Vec::new(),

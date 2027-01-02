@@ -261,7 +261,7 @@ impl AstIndex {
             saved_as,
             loads,
             // What is in there goes by the texts of the files, so that of this one is as good.
-            jvm_said: _,
+            kept: _,
             services,
         } = other;
         set(&self.nodes, nodes);

@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-struct Repository(PathBuf);
+/// With what was read out of its files, as a server keeps it from one question to the next.
+struct Repository(PathBuf, AstIndex);
 
 impl Repository {
     fn of(files: &[(&str, &str)]) -> Self {
@@ -19,7 +20,7 @@ impl Repository {
         let root = std::env::temp_dir().join(format!("axiom-diff-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("create the test directory");
-        let repository = Self(root);
+        let repository = Self(root, AstIndex::new());
         repository.git(&["init", "-q", "-b", "main"]);
         for (name, text) in files {
             repository.write(name, text);
@@ -72,7 +73,7 @@ impl Repository {
     }
 
     fn affected(&self) -> Affected {
-        Affected::since(&self.0, "HEAD").expect("an answer")
+        Affected::since_beside(&self.0, "HEAD", &self.1).expect("an answer")
     }
 
     /// The tests to run, when those are enough.
@@ -1696,4 +1697,42 @@ fn a_service_for_tests_runs_where_a_build_of_gradle_takes_it_in() {
             "{setting} {name} {text}"
         );
     }
+}
+
+/// A server keeps what it read out of the files for the next question, and by then a test can call
+/// something else.
+#[test]
+fn an_answer_goes_by_the_code_as_it_is_now() {
+    let door = Repository::of(&[
+        ("pom.xml", "<project/>\n"),
+        (
+            "src/main/java/p/Door.java",
+            "package p;\npublic class Door {\n  int open() { return 1; }\n  int shut() { return 1; }\n}\n",
+        ),
+        (
+            "src/test/java/p/DoorTest.java",
+            "package p;\nclass DoorTest {\n  @Test void one() { new Door().open(); }\n  @Test void other() { new Door().shut(); }\n}\n",
+        ),
+    ]);
+    let of_open = || {
+        door.edit(
+            "src/main/java/p/Door.java",
+            "open() { return 1",
+            "open() { return 2",
+        );
+        let tests = door.tests();
+        door.reset();
+        tests
+    };
+    assert_eq!(of_open(), ["p.DoorTest::one"]);
+    door.edit("src/test/java/p/DoorTest.java", "shut()", "open()");
+    door.commit();
+    assert_eq!(of_open(), ["p.DoorTest::one", "p.DoorTest::other"]);
+    door.edit(
+        "src/test/java/p/DoorTest.java",
+        "one() { new Door().open()",
+        "one() { new Door().shut()",
+    );
+    door.commit();
+    assert_eq!(of_open(), ["p.DoorTest::other"]);
 }

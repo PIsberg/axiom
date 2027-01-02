@@ -3,6 +3,7 @@
 pub(crate) mod jvm;
 
 use axiom_ast::AstIndex;
+use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -48,6 +49,7 @@ pub(crate) fn to_run(
 ) -> ToRun {
     let by_file = index.by_file(every);
     let manifests = Manifests::of(index, root);
+    manifests.look_ahead(manifests_above(by_file.keys()));
     let mut by_hand = BTreeSet::new();
     let mut because = BTreeSet::new();
     let mut by_language: BTreeMap<&str, BTreeMap<(&str, &str), Build>> = BTreeMap::new();
@@ -136,6 +138,32 @@ fn language_of(file: &str) -> &str {
     }
 }
 
+/// The manifests that `build_of` can ask for to say who runs these files.
+fn manifests_above<'a>(files: impl Iterator<Item = &'a String>) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut done = BTreeSet::new();
+    for file in files {
+        let language = language_of(file);
+        let names: &[&str] = match language {
+            "jvm" => &["pom.xml", jvm::BUILDS[0], jvm::BUILDS[1]],
+            "rs" => &["Cargo.toml"],
+            "go" => &["go.mod"],
+            "script" => &["package.json"],
+            _ => continue,
+        };
+        let mut rest = file.as_str();
+        while !rest.is_empty() {
+            rest = rest.rsplit_once('/').map_or("", |(above, _)| above);
+            // What is above this one is there as well.
+            if !done.insert((language, rest)) {
+                break;
+            }
+            found.extend(names.iter().map(|name| jvm::joined(rest, name)));
+        }
+    }
+    found
+}
+
 /// What says how a directory is built, each file read once.
 pub(crate) struct Manifests<'a> {
     index: &'a AstIndex,
@@ -152,6 +180,21 @@ impl<'a> Manifests<'a> {
             read: RefCell::default(),
             poms: RefCell::default(),
         }
+    }
+
+    /// Reads these at once, whether they are there or not. In a tree with 900 directories of Java
+    /// that is 11,000 questions to the disk, and one after the other they take longer than the
+    /// graph.
+    pub(crate) fn look_ahead(&self, paths: BTreeSet<String>) {
+        let index = self.index;
+        let read = |path: String| {
+            let text = index.manifest(&path);
+            (path, text)
+        };
+        let found: Vec<(String, Option<String>)> = paths.into_par_iter().map(read).collect();
+        let found = found.into_iter();
+        let found = found.map(|(path, text)| (path, text.map(Rc::from)));
+        self.read.borrow_mut().extend(found);
     }
 
     pub(crate) fn text(&self, dir: &str, name: &str) -> Option<Rc<str>> {

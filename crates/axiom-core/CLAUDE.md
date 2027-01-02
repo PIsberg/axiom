@@ -1,6 +1,6 @@
 # axiom-core
 
-The MCP server. `src/mcp.rs` (2,638 lines) declares and dispatches every surface the agent sees:
+The MCP server. `src/mcp.rs` (2,639 lines) declares and dispatches every surface the agent sees:
 9 tools, 3 prompts, 3 resources. The CLI is not a separate code path; every subcommand constructs
 an `AxiomMcpServer` and calls these same functions, so a bug reproduced through
 `axiom blast-radius` is the bug an agent sees through `axiom_get_blast_radius`.
@@ -173,6 +173,10 @@ comes up, the default is a reason, never silence.
 - **What is gone is followed where it was.** `AstIndex::as_it_was` scans the tree with the old texts of the
   changed files in place of the new ones. It was a checkout in a temporary directory, which took 43 of
   the 52 s that a commit of 34 files needed on a tree of 3,300; now that commit takes 21 s.
+- **Each answer reads the tree anew, and a server gives it what the last one read out of the files** (`since_beside`). The
+  server's own index is not used for the rest: it can have come with a clone. `Manifests::look_ahead` asks for all manifests at
+  once. In a tree with 900 directories of Java they are 11,000 questions to the disk, most of them for files that are not
+  there, and one after the other they took 1.5 to 3 s of an answer.
 - **`commands.rs` writes for a shell.** An agent runs its output, and a repository names its files. Nothing
   goes into a command that `can_be_said` did not pass; the rest goes to `by_hand`. It lists what a name may have in
   it. The list of what it may not have lacked three characters that PowerShell takes for a double quote, and there are
