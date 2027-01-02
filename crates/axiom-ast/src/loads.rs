@@ -14,6 +14,8 @@ mod apart;
 mod modules;
 
 use crate::AstIndex;
+use crate::jvm_calls::JvmCalls;
+use crate::search::Unparsed;
 use crate::tokens::{Kind, Strings, Text};
 pub(crate) use apart::Group;
 use apart::Python;
@@ -122,6 +124,11 @@ pub(crate) struct Loads {
     provides: HashMap<String, Vec<Service>>,
     modules: Modules,
     python: Python,
+    /// Who runs the methods of Java.
+    pub(crate) jvm_calls: JvmCalls,
+    /// The files without a parser that this was read from. A change to one of them is none of
+    /// the graph, so nothing else would say that this is out of date.
+    outside: Vec<Unparsed>,
 }
 
 /// What was found to run for some symbol.
@@ -1528,15 +1535,19 @@ impl AstIndex {
 
     /// What runs in this tree without a call that names it.
     pub(crate) fn loads(&self) -> Arc<Loads> {
-        if let Some(loads) = &*self.loads.read().unwrap() {
+        let outside = self.files_outside();
+        if let Some(loads) = &*self.loads.read().unwrap()
+            && loads.outside == outside
+        {
             return loads.clone();
         }
-        let loads = Arc::new(self.read_loads());
+        let loads = Arc::new(self.read_loads(outside));
         *self.loads.write().unwrap() = Some(loads.clone());
         loads
     }
 
-    fn read_loads(&self) -> Loads {
+    fn read_loads(&self, outside: Vec<Unparsed>) -> Loads {
+        let names_outside = Self::names_outside(&outside);
         let texts = self.zoekt_index.read().unwrap();
         let mut paths = self.files();
         paths.sort();
@@ -1702,6 +1713,8 @@ impl AstIndex {
         loads.read_modules(&paths, script, of_script);
         self.read_go(&mut loads, &paths, &texts);
         self.read_jvm(&mut loads, &paths, &texts);
+        loads.jvm_calls = self.read_jvm_calls(&paths, &texts, names_outside);
+        loads.outside = outside;
         loads
     }
 

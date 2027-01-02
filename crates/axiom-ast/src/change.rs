@@ -7,6 +7,8 @@
 
 use crate::AstIndex;
 use crate::extents::Owner;
+use crate::strip;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// What an edit of a file is an edit of.
@@ -28,6 +30,10 @@ pub struct FileChange {
     /// the lines they were on, counted from one. Nobody notices such a change without running
     /// the method, so a record of who ran it says more than the graph.
     pub bodies: BTreeMap<String, Vec<(usize, usize)>>,
+    /// Whether nothing is different but what is written for people: a comment in Java or Kotlin,
+    /// an empty line, or the description of a package. Only who reads the file as a text can
+    /// tell.
+    pub is_for_people: bool,
 }
 
 /// The lines of one symbol, from what is written above it. The end is exclusive.
@@ -51,15 +57,15 @@ enum Loose {
 }
 
 /// A file cut up.
-struct Parts<'a> {
-    raw: Vec<&'a str>,
+pub(crate) struct Parts<'a> {
+    pub(crate) raw: Vec<&'a str>,
     /// The digest of each symbol's own lines.
     own: BTreeMap<String, blake3::Hash>,
     /// Which symbols each line belongs to.
-    of_line: Vec<Vec<usize>>,
-    keys: Vec<String>,
+    pub(crate) of_line: Vec<Vec<usize>>,
+    pub(crate) keys: Vec<String>,
     /// The first and the last line of each symbol, counted from one.
-    lines: Vec<(usize, usize)>,
+    pub(crate) lines: Vec<(usize, usize)>,
     /// What each says before its body, where it is a method in Java.
     heads: Vec<Option<String>>,
     /// The lines of no symbol that have something on them.
@@ -67,7 +73,7 @@ struct Parts<'a> {
 }
 
 impl<'a> Parts<'a> {
-    fn of(file: &str, ext: &str, content: &'a str) -> Self {
+    pub(crate) fn of(file: &str, ext: &str, content: &'a str) -> Self {
         let now = AstIndex::new();
         now.parse_file_content(file, ext, content, &mut 0);
         let raw: Vec<&str> = content.lines().collect();
@@ -385,6 +391,42 @@ fn starts_import(code: &str, ext: &str) -> bool {
     }
 }
 
+/// What a compiler makes of a text. A comment is for people in Java and in Kotlin, where one in
+/// Python or JavaScript can be for a tool that runs the code. What is there to be read by a test
+/// is a text, whatever is in it.
+fn code_in<'a>(file: &str, ext: &str, content: &'a str) -> Cow<'a, str> {
+    let mut directories = file.split('/').rev().skip(1);
+    let is_data = directories.any(|name| matches!(name, "resources" | "testdata" | "fixtures"));
+    if is_data || !matches!(ext, "java" | "kt") {
+        return Cow::Borrowed(content);
+    }
+    let code = strip::without_comments(content, ext);
+    if !file.ends_with("package-info.java") {
+        return Cow::Owned(code);
+    }
+    // What says here that nothing is null is for the compiler and for tools, and an import is
+    // there for it. A framework can look for anything else.
+    let is_for_tools = |line: &str| {
+        let name = line.strip_prefix('@').unwrap_or("");
+        NULL_MARKS.contains(&name.rsplit('.').next().unwrap_or(name))
+            || line.starts_with("package ")
+    };
+    let lines = || code.lines().map(str::trim);
+    let has_more = lines()
+        .filter(|line| !line.is_empty() && !line.starts_with("import "))
+        .any(|line| !is_for_tools(line));
+    Cow::Owned(if has_more { code } else { String::new() })
+}
+
+/// What a package is marked with to say what can be null.
+const NULL_MARKS: [&str; 5] = [
+    "NonNullApi",
+    "NonNullFields",
+    "NullMarked",
+    "NullUnmarked",
+    "ParametersAreNonnullByDefault",
+];
+
 /// The names on a line, without the words that say what kind of line it is.
 fn words_of(line: &str) -> impl Iterator<Item = &str> {
     let words = line.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'));
@@ -434,8 +476,21 @@ impl AstIndex {
         if !Self::indexed_extensions().any(|known| known == ext) {
             return None;
         }
-        let (was, is) = (before.unwrap_or(""), after.unwrap_or(""));
-        let (was, is) = (Parts::of(file, ext, was), Parts::of(file, ext, is));
+        let text = |text: Option<&str>| text.map_or(0, |text| text.trim().len());
+        let has_text = text(before) + text(after) > 0;
+        let was = code_in(file, ext, before.unwrap_or(""));
+        let is = code_in(file, ext, after.unwrap_or(""));
+        fn lines(code: &str) -> impl Iterator<Item = &str> {
+            let lines = code.lines().map(str::trim_end);
+            lines.filter(|line| !line.is_empty())
+        }
+        if has_text && lines(&was).eq(lines(&is)) {
+            return Some(FileChange {
+                is_for_people: true,
+                ..FileChange::default()
+            });
+        }
+        let (was, is) = (Parts::of(file, ext, &was), Parts::of(file, ext, &is));
         let mut change = FileChange {
             gone: was
                 .own

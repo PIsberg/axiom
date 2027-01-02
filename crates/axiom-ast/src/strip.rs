@@ -50,8 +50,13 @@ struct Stripper {
     after_condition: bool,
     /// How many holes the code being read is inside of.
     depth: usize,
+    /// Whether only the comments go.
+    keeps_strings: bool,
     language: Language,
 }
+
+/// Stands before the end of a line in a string that is kept.
+const IN_A_STRING: char = '\0';
 
 /// Deeper than anybody nests strings in strings, and well inside the stack.
 const DEEPEST_HOLE: usize = 32;
@@ -60,6 +65,16 @@ const DEEPEST_HOLE: usize = 32;
 /// still on its own line. Code inside a string, `${helper()}` in a template,
 /// is kept. `ext` is the file's extension.
 pub(crate) fn strip(content: &str, ext: &str) -> String {
+    read(content, ext, false)
+}
+
+/// `content` with its comments blanked and its strings as they are, but for a mark at the end of
+/// each line that ends inside of one.
+pub(crate) fn without_comments(content: &str, ext: &str) -> String {
+    read(content, ext, true)
+}
+
+fn read(content: &str, ext: &str, keeps_strings: bool) -> String {
     let language = match ext {
         "go" => Language::Go,
         "java" => Language::Java,
@@ -78,6 +93,7 @@ pub(crate) fn strip(content: &str, ext: &str) -> String {
         conditions: Vec::new(),
         after_condition: false,
         depth: 0,
+        keeps_strings,
         language,
     };
     stripper.code(None);
@@ -103,13 +119,27 @@ impl Stripper {
         self.at.checked_sub(back).map(|i| self.chars[i])
     }
 
-    /// Step over `count` characters, leaving only their line breaks.
+    /// Step over `count` characters of a comment, leaving only their line breaks.
     fn blank(&mut self, count: usize) {
+        self.pass(count, false);
+    }
+
+    /// The same for those of a string, which can be wanted.
+    fn blank_string(&mut self, count: usize) {
+        self.pass(count, self.keeps_strings);
+    }
+
+    fn pass(&mut self, count: usize, is_kept: bool) {
         for _ in 0..count {
-            if let Some(c) = self.peek(0) {
-                self.out.push(if c == '\n' { '\n' } else { ' ' });
-                self.at += 1;
+            let Some(c) = self.peek(0) else { return };
+            match c {
+                // An empty line of a string is not one of the code. How a line ends is up to git.
+                '\n' if is_kept => self.out.extend([IN_A_STRING, '\n']),
+                '\r' if is_kept && self.peek(1) == Some('\n') => {}
+                c if c == '\n' || is_kept => self.out.push(c),
+                _ => self.out.push(' '),
             }
+            self.at += 1;
         }
     }
 
@@ -173,7 +203,7 @@ impl Stripper {
                 '\n' if literal.one_line => return,
                 _ if self.sees(literal.close) => return,
                 '{' => self.hole(1, literal),
-                _ => self.blank(1),
+                _ => self.blank_string(1),
             }
         }
     }
@@ -333,7 +363,7 @@ impl Stripper {
                 );
                 // The last three quotes of a run close it.
                 while self.peek(0) == Some('"') {
-                    self.blank(1);
+                    self.blank_string(1);
                 }
                 true
             }
@@ -380,19 +410,19 @@ impl Stripper {
         if !self.closes(open, literal.close, literal.escapes, literal.one_line) {
             return false;
         }
-        self.blank(open);
+        self.blank_string(open);
         while let Some(c) = self.peek(0) {
             if self.sees(literal.close) {
-                self.blank(literal.close.chars().count());
+                self.blank_string(literal.close.chars().count());
                 break;
             }
             match (literal.holes, c) {
-                (_, '\\') if literal.escapes => self.blank(self.escaped(0)),
-                (Holes::Brace, '{') if self.sees("{{") => self.blank(2),
+                (_, '\\') if literal.escapes => self.blank_string(self.escaped(0)),
+                (Holes::Brace, '{') if self.sees("{{") => self.blank_string(2),
                 (Holes::Dollar, '$') if self.sees("${") => self.hole(2, literal),
                 (Holes::Brace, '{') => self.hole(1, literal),
                 (_, '\n') if literal.one_line => break,
-                _ => self.blank(1),
+                _ => self.blank_string(1),
             }
         }
         self.last = Some('"');
@@ -400,7 +430,7 @@ impl Stripper {
     }
 
     fn hole(&mut self, open: usize, literal: &Literal) {
-        self.blank(open);
+        self.blank_string(open);
         if self.depth == DEEPEST_HOLE {
             return;
         }
@@ -408,7 +438,7 @@ impl Stripper {
         self.code(Some(literal));
         self.depth -= 1;
         if self.peek(0) == Some('}') {
-            self.blank(1);
+            self.blank_string(1);
         }
     }
 
@@ -459,7 +489,7 @@ impl Stripper {
         let Some(close) = close.filter(|i| self.peek(*i) == Some('\'')) else {
             return false;
         };
-        self.blank(close + 1);
+        self.blank_string(close + 1);
         self.last = Some('"');
         true
     }
@@ -508,9 +538,9 @@ impl Stripper {
                 '[' => in_class = true,
                 ']' => in_class = false,
                 '/' if !in_class => {
-                    self.blank(ahead + 1);
+                    self.blank_string(ahead + 1);
                     while self.peek(0).is_some_and(in_name) {
-                        self.blank(1);
+                        self.blank_string(1);
                     }
                     self.last = Some('"');
                     return true;

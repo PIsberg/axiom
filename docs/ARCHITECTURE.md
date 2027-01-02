@@ -201,8 +201,8 @@ than be silently over- or under-served.
 **What it prunes is measured, not asserted.** Run
 `.github/scripts/blast_radius_stats.py` against a scanned tree; the README quotes
 its output for two trees. The short version: on an 11,427-test Java suite a symbol
-selects a median of 7 tests, and on this 789-test repository it selects a median
-of 3 (2026-12-29, depth 1). The saving scales with the suite, and no fixed percentage holds across
+selects a median of 7 tests, and on this 821-test repository it selects a median
+of 3 (2027-01-02, depth 1). The saving scales with the suite, and no fixed percentage holds across
 repositories.
 
 **Ground truth comes from `axiom cache-validate`, not from the graph's opinion of
@@ -223,6 +223,15 @@ follows what was removed in the graph from before the change, and a change it ca
 follow makes it answer "run everything" with the reason. The graph from before is built
 from the files as they are with the old texts of the changed ones, so nothing is
 checked out.
+
+**In Java the name of the method has a say.** The graph has types there, so a change to one method was
+one for whoever has its class, and for whoever has one of those. A test is now left out when nobody on its
+way to the class says the name of the method, unless something can run that method without its name: an annotation,
+a type from a library above it, a library that reads properties, reflection, or JUnit itself when a test hands it a
+class. Over the last 158 commits
+to code of eight Java projects the median share of the tests fell from 100% to 32.8%, and no test that ran a changed
+method was left out in the three of them that were recorded, 14,195 pairs of a method and a test class (2027-01-01). In a
+library whose every test goes through the same runner, as in async-test-lib, this gains nothing, and a recording does.
 
 **In JavaScript and TypeScript the imports have a say.** A name such as `describe` or `run`
 connects nearly everything there. A test runs nothing that it does not load, so one that
@@ -421,7 +430,7 @@ never measured against anything.
 | Zero-syscall memory cycling via `MADV_DONTNEED` | Not built. There is no guest RAM to cycle. |
 | `<0.1ms` and `<15ms` sandbox latencies | A snippet is compiled and run. Rust median 220 ms on the development machine, or 125 ms when the compiled artifact is reused; `rustc` dominates. Measure with `axiom bench`. |
 | Global CAS reuse of pre-compiled bytecode for `0ms` compilation | Built differently. The compiled artifact of a snippet is kept on disk and reused for the same source under the same toolchain (`crates/axiom-vmm/src/artifact_cache.rs`). It still runs, and nothing takes 0 ms. |
-| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 7 of 11,427 on a Java tree, 3 of 789 here. Some symbols reach no test at all. |
+| `99.9%` of tests pruned, `1-3` tests in a 5,000-test repository | Depends entirely on the symbol and the suite. Measured medians: 7 of 11,427 on a Java tree, 3 of 821 here. Some symbols reach no test at all. |
 | Optimistic staging pipeline re-evaluating merged CRDT deltas | Not built. The CRDT converges; nothing type-checks the merged result. |
 | Synthetic dependency edges for `@Inject` and `@Provides` | Built for Java's annotations, read from the source like everything else (`crates/axiom-ast/tests/synthetic_di_blast_radius.rs`). |
 | SLSA Level 4+ attestation | A provenance record tying a prompt, a symbol and a check together. Not SLSA at any level. |

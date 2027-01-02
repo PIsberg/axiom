@@ -258,8 +258,18 @@ impl Affected {
                 self.reasons.push(format!("{path} is a part of the build"));
                 continue;
             }
-            let Some(change) = change else {
-                self.not_source(path, now, &mut seeds);
+            // Whoever asks for a service names it, and only they can tell what it gained or lost.
+            let service = service_of(path).filter(|name| {
+                let found = now.get_symbol(name);
+                found.is_some_and(|node| node.symbol_path == *name)
+            });
+            if let Some(service) = service {
+                seeds.insert(service);
+                continue;
+            }
+            let is_for_people = change.as_ref().is_some_and(|change| change.is_for_people);
+            let Some(change) = change.filter(|_| !is_for_people) else {
+                self.not_source(path, is_for_people, now, &mut seeds);
                 continue;
             };
             if !now.reads(path, file.is_there) {
@@ -378,24 +388,40 @@ impl Affected {
         Ok(())
     }
 
-    /// A file that there is no parser for.
-    fn not_source(&mut self, path: &str, now: &AstIndex, seeds: &mut BTreeSet<String>) {
-        let name = path.rsplit('/').next().unwrap_or(path);
-        let is_text = is_documentation(path);
-        if !is_text && !AstIndex::is_for_tests(path) {
+    /// A file that there is no parser for, or a source in which only what is written
+    /// `for_people` is different.
+    fn not_source(
+        &mut self,
+        path: &str,
+        for_people: bool,
+        now: &AstIndex,
+        seeds: &mut BTreeSet<String>,
+    ) {
+        let is_data = AstIndex::is_for_tests(path);
+        let is_resource = is_resource(path);
+        let is_text = for_people || is_documentation(path);
+        if !is_text && !is_data && !is_resource {
             self.reasons.push(format!(
                 "{path} can be read by the build or by anything in it"
             ));
             return;
         }
-        let who = now.symbols_with_text(name);
-        if !who.is_empty() {
-            seeds.extend(who);
-        } else if is_text {
+        let who = now.symbols_that_name(path, for_people || is_text && !is_resource);
+        let is_unread = is_text && who.symbols.is_empty();
+        seeds.extend(who.symbols);
+        if who.is_named {
+            return;
+        }
+        if is_unread {
             self.unread.push(path.to_string());
-        } else {
+        } else if is_text {
+        } else if is_data {
             self.reasons
                 .push(format!("{path} is data of a test, and nothing names it"));
+        } else {
+            self.reasons.push(format!(
+                "{path} can be read by the build or by anything in it, and nothing names it"
+            ));
         }
     }
 
@@ -479,20 +505,86 @@ fn is_build_code(path: &str) -> bool {
         )
 }
 
+/// The type that a service file of the program is for, as a symbol.
+fn service_of(path: &str) -> Option<String> {
+    let path = format!("/{path}");
+    let (_, name) = path.split_once("/src/main/resources/META-INF/services/")?;
+    Some(name.replace('$', "."))
+}
+
+/// What a class path brings to the code of a program, and only to what asks for it by its name. A
+/// framework looks for the others by names of its own, whether somebody else says them or not.
+fn is_resource(path: &str) -> bool {
+    let Some((_, inside)) = format!("/{path}")
+        .split_once("/src/main/resources/")
+        .map(|(before, inside)| (before.len(), inside.to_string()))
+    else {
+        return false;
+    };
+    let name = inside.rsplit('/').next().unwrap_or(&inside);
+    const BY_THEMSELVES: [&str; 12] = [
+        "application",
+        "banner",
+        "beans",
+        "bootstrap",
+        "data",
+        "ehcache",
+        "hibernate",
+        "import",
+        "log4j",
+        "logback",
+        "persistence",
+        "schema",
+    ];
+    let is_found = BY_THEMSELVES.iter().any(|start| name.starts_with(start))
+        || [".properties", ".sql", ".xsd"]
+            .iter()
+            .any(|end| name.ends_with(end));
+    !is_found && !inside.starts_with("META-INF/")
+}
+
 /// What is there for people and for services, and not for the program.
 fn is_documentation(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let ext = name
-        .rsplit_once('.')
-        .map_or("", |(_, ext)| ext)
-        .to_ascii_lowercase();
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let ext = ext.to_ascii_lowercase();
+    let directories: Vec<&str> = path.split('/').rev().skip(1).collect();
+    // A module can be called `gate-docs` and have code in it as any other.
+    let is_in_docs = !directories.contains(&"main") && !directories.contains(&"test") && {
+        let mut names = directories.iter();
+        names.any(|name| {
+            matches!(*name, "doc" | "docs" | "documentation" | "docbkx") || name.ends_with("-docs")
+        })
+    };
+    let is_page = matches!(
+        ext.as_str(),
+        "html" | "htm" | "css" | "txt" | "xml" | "json" | "yml" | "yaml" | "csv" | "puml" | "mmd"
+    ) && !matches!(
+        name,
+        "pom.xml" | "build.xml" | "package.json" | "tsconfig.json"
+    );
+    let is_plain = matches!(ext.as_str(), "" | "txt")
+        && (stem.starts_with("llms")
+            || matches!(
+                stem,
+                "AUTHORS"
+                    | "CHANGELOG"
+                    | "CHANGES"
+                    | "CODEOWNERS"
+                    | "CONTRIBUTING"
+                    | "CONTRIBUTORS"
+                    | "COPYING"
+                    | "HISTORY"
+                    | "LICENSE"
+                    | "NOTICE"
+                    | "README"
+            ));
     let is_for_people = matches!(
         ext.as_str(),
         "md" | "markdown" | "rst" | "adoc" | "png" | "jpg" | "jpeg" | "gif" | "svg" | "ico" | "pdf"
-    ) || matches!(
-        name,
-        "LICENSE" | "NOTICE" | "CODEOWNERS" | ".gitignore" | ".gitattributes" | ".editorconfig"
-    );
+    ) || is_plain
+        || (is_in_docs && is_page)
+        || is_for_a_tool(name, &ext);
     // What services, editors and agents have in a repository. `.cargo` and `.mvn` are the
     // build's, so it is not enough that a directory is hidden.
     const NOT_THE_PROJECT: [&str; 11] = [
@@ -509,7 +601,34 @@ fn is_documentation(path: &str) -> bool {
         ".windsurf",
     ];
     let first = path.split_once('/').map_or("", |(first, _)| first);
-    (is_for_people && !AstIndex::is_for_tests(path)) || NOT_THE_PROJECT.contains(&first)
+    // `CLI-SPEC.md` and `build-and-test.md` are no tests for their names, and what is in
+    // `docs/spec` is not for tests either.
+    let is_data = !is_in_docs
+        && directories
+            .iter()
+            .any(|name| AstIndex::is_directory_of_tests(name));
+    (is_for_people && !is_data) || NOT_THE_PROJECT.contains(&first)
+}
+
+/// What only a tool reads that says something about the code, or an editor or git. A build can
+/// fail for it, and no test does.
+fn is_for_a_tool(name: &str, ext: &str) -> bool {
+    const ANALYSE: [&str; 6] = [
+        "checkstyle",
+        "detekt",
+        "findbugs",
+        "findsecbugs",
+        "pmd",
+        "spotbugs",
+    ];
+    let lower = name.to_ascii_lowercase();
+    (matches!(ext, "xml" | "txt" | "yml" | "yaml")
+        && ANALYSE.iter().any(|tool| lower.starts_with(tool)))
+        || (name.starts_with('.') && name.ends_with("ignore"))
+        || matches!(
+            name,
+            ".editorconfig" | ".gitattributes" | ".mailmap" | ".pre-commit-config.yaml"
+        )
 }
 
 /// The files that a commit has another version of, and those that git does not know yet.

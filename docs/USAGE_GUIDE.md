@@ -274,11 +274,11 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 `com.example.GateTest::opens when it is deep`, and a ScalaTest or Kotest spec is one
 test, its class.
 
-Measured on this repository on 2026-12-31 with
-`.github/scripts/blast_radius_stats.py`, 2450 non-test symbols against 789 tests at
-depth 1: 617 symbols reach at least one test, and those select a mean of 6.2 and
+Measured on this repository on 2027-01-02 with
+`.github/scripts/blast_radius_stats.py`, 2558 non-test symbols against 821 tests at
+depth 1: 637 symbols reach at least one test, and those select a mean of 6.3 and
 a median of 3, pruning a mean of 99.2% and a median of 99.6%. Mean pairwise
-Jaccard overlap between two symbols' answers is below 0.01. The 1,833 symbols that reach
+Jaccard overlap between two symbols' answers is below 0.01. The 1,921 symbols that reach
 no test are the honest answer for what nothing exercises directly, not a claim that
 changing one is safe.
 
@@ -849,6 +849,13 @@ Some code runs and is called by nobody, so it counts for the tests that make it 
   service file in `src/test/resources` counts for the tests of that module, and for those of
   the modules whose Maven or Gradle build takes its test resources in.
 
+In Java a changed method is for the tests that get to its class and on the way say its name: whoever calls
+`gate.open()`, and not whoever has a `Gate`. All who have the class count where something can run the method without
+saying its name: a constructor, a method with an annotation, one that overrides a method of a library, and a getter,
+where the project has Jackson or something else that reads properties. Whoever calls methods by reflection, reads a
+class file, or gives a test class to JUnit counts for all that it has the class of. A name in a string, and in the XML, YAML and
+properties files and the templates of the project, counts as said. Kotlin and Scala go by the class.
+
 In Python a name is followed by the imports of its file. Where those do not say what it is,
 as for a method of a parameter, it stands for everything that is called so. A helper in a file for
 tests counts for the tests that can load that file: those that import it, those below a
@@ -866,7 +873,7 @@ program or a server that it starts, a browser.
 **When it cannot tell, it says so.** `run_everything` is true, `run_everything_because`
 has the reasons, and `commands` runs the whole suite. The reasons are a manifest, a lock
 file or another part of the build; a file that is neither source nor documentation and
-that no source names; source in a language that is not read or in a directory that is
+that no source names, or that a framework finds by itself, as `application.yml`; source in a language that is not read or in a directory that is
 skipped; code in no symbol of a file that has none; a pytest hook; and a changed symbol
 that nothing leads from to a test. That last one can mean that it has no test, or that
 something runs it that the code does not show, as a template or a name in a string does.
@@ -901,8 +908,10 @@ they are worth running first.
   end at 100, and `commands` at 40; `axiom affected --format commands` prints them all.
 * `changed_and_untested`: changed symbols that no test leads to. A green run says nothing
   about them. Where one may still be run by a test, everything is.
-* `assumed_not_read_by_a_test`: documentation and the settings of an editor, an agent or
-  a CI service that changed. No test names them, so they were left out.
+* `assumed_not_read_by_a_test`: what changed and is there for people or for a tool, as documentation, the
+  settings of an editor, an agent, a CI service or a static analysis, and source in which nothing but
+  comments is different. No test names them, so they were left out. A test that reads
+  the sources or the directory of the documents is run.
 
 **What it does not see.** It reads the code as it is written. A test that gets to the
 code by a name put together at run time, through a network, a database or a program that
@@ -911,8 +920,8 @@ costs nobody a wait.
 
 #### With a recorded run (Java)
 
-In Java a class that many others use leads to most of the suite, and no reading of the
-code can say less. A run can:
+In Java a method that most of the program calls leads to most of the suite, and no reading of
+the code can say less. A run can:
 
 ```bash
 axiom record --test-command "mvn test -DreuseForks=false"

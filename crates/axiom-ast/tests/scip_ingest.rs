@@ -673,3 +673,67 @@ fn a_saved_index_is_not_of_a_tree_that_the_workspace_leaves_out() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(found, [""; 0]);
 }
+
+/// Here an edge leads to the method that is called and not to its type. So what the source says
+/// about the type is no reason to leave a test out.
+#[test]
+fn a_test_is_not_left_out_by_what_the_source_says() {
+    let dir = std::env::temp_dir().join(format!("axiom_scip_says_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    let files = [
+        (
+            "Gate.java",
+            "package p;\nclass Gate {\n  void open() {}\n}\n",
+        ),
+        (
+            "Hall.java",
+            "package p;\nclass Hall {\n  Gate gate() { return new Gate(); }\n}\n",
+        ),
+        (
+            "HallTest.java",
+            "package p;\nclass HallTest {\n  @Test void opens() { new Hall().gate().open(); }\n}\n",
+        ),
+        (
+            "GateTest.java",
+            "package p;\nclass GateTest {\n  @Test void opens() { new Gate().open(); }\n}\n",
+        ),
+    ];
+    let method = |name: &str| (sym(&format!("p/{name}().")), Kind::Method);
+    let class = |name: &str| (sym(&format!("p/{name}#")), Kind::Class);
+    let uses: [&[&str]; 4] = [
+        &[],
+        &["p/Gate#"],
+        &["p/Hall#gate().", "p/Gate#open()."],
+        &["p/Gate#", "p/Gate#open()."],
+    ];
+    let names = ["Gate#open", "Hall#gate", "HallTest#opens", "GateTest#opens"];
+    let mut index = Index::new();
+    for (((name, text), uses), of) in files.iter().zip(uses).zip(names) {
+        std::fs::write(dir.join(name), text).expect("write");
+        let mut doc = Document::new();
+        doc.relative_path = name.to_string();
+        let (type_, kind) = class(of.split('#').next().unwrap());
+        doc.occurrences.push(occ(type_.clone(), 1, DEF, 3));
+        doc.symbols.push(info(type_, kind, name));
+        let (one, kind) = method(of);
+        let roles = if name.contains("Test") {
+            DEF | TEST
+        } else {
+            DEF
+        };
+        doc.occurrences.push(occ(one.clone(), 2, roles, 2));
+        doc.symbols.push(info(one, kind, of));
+        for used in uses {
+            doc.occurrences.push(occ(sym(used), 2, 8, 2));
+        }
+        index.documents.push(doc);
+    }
+    let ast = AstIndex::new();
+    ast.ingest_scip_index(&index, &dir).expect("ingest");
+    let both = ["p.GateTest#opens", "p.HallTest#opens"];
+    for name in ["p.Gate#open", "p.Gate::open"] {
+        let found: Vec<String> = ast.tests_reaching([name]).into_iter().collect();
+        assert_eq!(found, both, "{name}: {:?}", ast.symbol_paths());
+    }
+    std::fs::remove_dir_all(&dir).expect("remove it");
+}

@@ -57,6 +57,14 @@ In a TypeScript project of 5,113 tests, 14 functions drawn at random were made t
 2026-12-29. 13 of them broke 3,805 unit tests, `axiom affected` had every one, and it
 listed 47% of the suite on average.
 
+For Java it was asked about the last commits to code of eight projects, 158 in all (2027-01-01).
+Before a name of a method counted, and a changelog was a reason to run everything, 65 of them ran
+the whole suite. Now 29 do, and the median commit selects 32.8% of the tests where it was 100%.
+Three of the projects were recorded as well: of 14,195 pairs of a method and a test class that
+ran it, none is missing. In a library whose every test goes through one runner nothing is gained.
+There most commits still select nearly the whole suite, and [a recording](docs/USAGE_GUIDE.md#with-a-recorded-run-java)
+is what narrows that.
+
 ### Coordinate many agents on one codebase
 
 Mutations are recorded to a shared, commutative operation log backed by a
@@ -168,16 +176,16 @@ which 10,312 are tests.
 
 The latencies above are from 2026-12-24, apart from the search. The blast-radius figures were taken again after
 the parsers had been rewritten, on newer commits of both trees: 3,398 files and 11,427
-tests in Tree A on 2026-12-29, 178 files and 789 tests in Tree B on 2026-12-31. They come from
+tests in Tree A on 2026-12-29, 180 files and 821 tests in Tree B on 2027-01-02. They come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
 which asks a running server about each non-test symbol in turn. Its output on
 this repository, at depth 1:
 
 ```text
-suite             789 tests
-non-test symbols  2450
-reach >= 1 test   617 of 2450 asked
-tests selected    mean 6.2, median 3, max 124
+suite             821 tests
+non-test symbols  2558
+reach >= 1 test   637 of 2558 asked
+tests selected    mean 6.3, median 3, max 127
 pruned            mean 99.2%, median 99.6%
 mean Jaccard      0.00
 ```
@@ -193,7 +201,7 @@ tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
 The two trees together show how the value scales: a median of 99.6% pruned on a
-789-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
+821-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -431,9 +439,9 @@ for the other.
 
 ## Running Tests
 
-The suite is 789 test functions across 107 integration test files. 43 of those
+The suite is 821 test functions across 108 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 784 of the 789: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+Windows runs 816 of the 821: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
 `execve` race that has no Windows equivalent, so its three compile to nothing there, and
 two tests about files behind a symbolic link are for Unix alone.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is
