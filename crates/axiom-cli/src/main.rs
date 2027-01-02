@@ -10,6 +10,7 @@ mod demo;
 mod export;
 mod gate;
 mod mutate;
+mod quick;
 mod record;
 mod serve;
 mod suite;
@@ -67,6 +68,29 @@ enum Commands {
         /// text explains; commands prints what to run and nothing else; json is what
         /// the tool of the server answers
         #[arg(long, default_value = "text", value_parser = ["text", "commands", "json"])]
+        format: String,
+    },
+    /// Run tests of a Java project without its build, for a first answer in seconds
+    Quick {
+        /// The test classes, as Maven takes them: GateTest, 'shop.Gate*', 'GateTest#opens'.
+        /// Without any, those that the change since --since can make fail
+        #[arg(short, long, value_delimiter = ',')]
+        tests: Vec<String>,
+        #[arg(long, default_value = "HEAD")]
+        since: String,
+        #[arg(short, long, default_value = ".")]
+        path: String,
+        /// The command for when the build is needed, which the first time it is. It is
+        /// started at the root of the repository
+        #[arg(long)]
+        test_command: Option<String>,
+        /// Run the build as well, and fail when it says something else
+        #[arg(long)]
+        check: bool,
+        /// Only say what would be compiled and run, and whether that needs the build
+        #[arg(long)]
+        plan: bool,
+        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
         format: String,
     },
     /// Run the tests of a Java project once and keep what each of them ran
@@ -298,6 +322,7 @@ async fn main() -> Result<()> {
         Commands::Scan { .. }
         | Commands::Watch { .. }
         | Commands::Affected { .. }
+        | Commands::Quick { .. }
         | Commands::Record { .. } => AxiomMcpServer::with_index(None)?,
         _ => AxiomMcpServer::new()?,
     });
@@ -412,6 +437,25 @@ async fn main() -> Result<()> {
             path,
             format,
         } => affected::print(std::path::Path::new(&path), &since, &format)?,
+
+        Commands::Quick {
+            tests,
+            since,
+            path,
+            test_command,
+            check,
+            plan,
+            format,
+        } => {
+            let asked = axiom_core::Asked {
+                dir: std::path::Path::new(&path),
+                tests,
+                since: &since,
+                command: test_command.as_deref(),
+                timeout: axiom_core::mcp::test_timeout(),
+            };
+            quick::run(&server, &asked, &format, check, plan)?;
+        }
 
         Commands::Record { path, test_command } => {
             record::run(std::path::Path::new(&path), &test_command)?;

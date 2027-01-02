@@ -19,6 +19,8 @@ When interacting with a codebase equipped with the Axiom engine, ALWAYS follow t
 4. **Targeted Test Execution (`axiom_run_tests`)**:
    - Run test commands targeted to the impacted tests to capture real execution verification.
 
+   - In a Java project that Maven builds, call `axiom_quick_tests` after each edit first: it compiles only what changed and answers in seconds. `GREEN_SO_FAR` is a reason to go on and no result: run its `confirm_with` by `axiom_run_tests` before you say that something works.
+
 5. **Atomic Multi-Agent Mutation (`axiom_apply_mutation`)**:
    - Apply Tree-CRDT atomic symbol updates to prevent textual diff conflicts in multi-agent swarms.
    - Set `write_source` to change the file as well. `edit` replaces a symbol, adds one after it (`insert_after`) or deletes it. What other agents wrote there meanwhile is kept, or the answer is `CONFLICT` and the file is as it was.

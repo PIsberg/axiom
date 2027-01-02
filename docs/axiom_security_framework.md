@@ -103,6 +103,16 @@ letters, digits, spaces and `_-./:=@+,[]()`. A test with any other name, or in a
 one, is in no command and is listed in `tests_without_a_command`.
 `crates/axiom-core/tests/affected_tests_of_a_diff.rs` pins it.
 
+**`axiom quick` runs your build, your compiler and your tests**, on the host like
+`axiom_run_tests`. The tests get what the build gave them: the JVM, its arguments and the
+variables, apart from those that a secret is refused for. All of that is written to
+`.axiom/quick`, so a build whose tests are given a secret is not kept: a property, an
+argument, a variable or a parameter of JUnit with a name that says so, such as `db.passwd` or
+`serviceApiKey`, or with `password=` or somebody in front of the `@` in an address. A secret under a
+harmless name is not seen. What is in a `.axiom/quick` that git tracks, or that is reached
+through a link, came with the code and is not used. The command that it runs by itself holds
+names from the repository only if they are of letters, digits and `_`.
+
 **A recording is trusted as far as whoever made it.** `axiom record` runs the test command
 as you would, unconfined, with an agent in each JVM that it compiles into a new directory of
 its own. What it keeps, `.axiom/ran.json`, decides which tests `axiom affected` leaves out,

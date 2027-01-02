@@ -144,6 +144,7 @@ dependencies = [
  "axiom-core",
  "axiom-crdt",
  "axiom-proto",
+ "axiom-quick",
  "axiom-vmm",
  "chrono",
  "clap",
@@ -159,6 +160,7 @@ dependencies = [
  "axiom-ast",
  "axiom-crdt",
  "axiom-proto",
+ "axiom-quick",
  "axiom-vmm",
  "chrono",
  "rayon",
@@ -189,6 +191,18 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "axiom-quick"
+version = "0.1.0"
+dependencies = [
+ "axiom-vmm",
+ "blake3",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -112,6 +112,16 @@ jobs:
         if: runner.os == 'Windows'
         run: python .github/scripts/concurrent_agents_check.py "$env:GITHUB_WORKSPACE\target\release\axiom.exe"
 
+      # What Surefire tells the JVM of the tests is its own affair and moves with its
+      # versions, so axiom quick is compared with the real one. Both runners have Maven.
+      - name: Quick tests answer as Maven does (Unix)
+        if: runner.os != 'Windows'
+        run: python3 .github/scripts/quick_check.py "$PWD/target/release/axiom"
+
+      - name: Quick tests answer as Maven does (Windows)
+        if: runner.os == 'Windows'
+        run: python .github/scripts/quick_check.py "$env:GITHUB_WORKSPACE\target\release\axiom.exe"
+
       - name: Verify plugin installation and live MCP runtime (Unix)
         if: runner.os != 'Windows'
         run: python3 .github/scripts/test_plugin_installation.py "$PWD/target/release/axiom"

@@ -130,6 +130,12 @@ measurements; the figures to quote are in
   commands. Where a change cannot be followed, such as one to a manifest, it says
   to run everything and names the reason. For Java, `axiom record` keeps what each
   test really ran, which leaves out far more.
+* **A first answer from Java tests without the build.** `axiom quick` watches one run of
+  your Maven build and then compiles only what changed and who uses it, apart from
+  `target`. A source is compiled that way only after it gave the classes of the build,
+  byte for byte. It is a signal and no verdict, and where it cannot know, the build runs.
+  On async-test-lib on 2027-01-02, one changed line and the 64 tests of `LockOrder*` took a
+  median of 9.2 s, and 113.7 s by `mvn test`, over five files on a busy machine.
 * **Snippet evaluation in the symbol's own language.** Rust goes to `rustc`,
   WebAssembly to wasmtime, and Python, JavaScript, TypeScript, Go, Java, Kotlin
   and Scala to their own toolchains. Every verdict comes from a real run of the
@@ -176,17 +182,17 @@ which 10,312 are tests.
 
 The latencies above are from 2026-12-24, apart from the search. The blast-radius figures were taken again after
 the parsers had been rewritten, on newer commits of both trees: 3,398 files and 11,427
-tests in Tree A on 2026-12-29, 183 files and 825 tests in Tree B on 2027-01-02. They come from
+tests in Tree A on 2026-12-29, 201 files and 851 tests in Tree B on 2027-01-02. They come from
 [`.github/scripts/blast_radius_stats.py`](.github/scripts/blast_radius_stats.py),
 which asks a running server about each non-test symbol in turn. Its output on
 this repository, at depth 1:
 
 ```text
-suite             825 tests
-non-test symbols  2599
-reach >= 1 test   643 of 2599 asked
+suite             851 tests
+non-test symbols  2860
+reach >= 1 test   681 of 2860 asked
 tests selected    mean 6.3, median 3, max 127
-pruned            mean 99.2%, median 99.6%
+pruned            mean 99.3%, median 99.6%
 mean Jaccard      0.00
 ```
 
@@ -201,7 +207,7 @@ tests were indexed as ordinary functions. Every percentage taken against that
 count was taken against a denominator a third of the real one.
 
 The two trees together show how the value scales: a median of 99.6% pruned on a
-825-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
+851-test suite, 99.9% on an 11,427-test one, and the wall-clock saving grows with
 every test the suite adds. A symbol that reaches no test gets that reported as
 the answer, which is the honest result for a helper nothing exercises directly.
 
@@ -385,13 +391,14 @@ For Claude Code, Cursor and custom agents:
 
 ---
 
-## The Nine MCP Tools
+## The Ten MCP Tools
 
 | Tool | What it does |
 |---|---|
 | `axiom_query_symbol` | Symbol metadata: kind, signature, docstring, hash, line range, direct dependencies, and `source_text`, the symbol as its file reads now. On a miss it also returns `total_symbols_in_index`, which tells a real index from an empty one |
 | `axiom_get_blast_radius` | The tests that can reach a symbol, with deeper layers surveyed and reported separately |
 | `axiom_affected_tests` | Every test that the change since a git revision can make fail, with the commands that run them. When that cannot be told it says `run_everything` and why |
+| `axiom_quick_tests` | Runs tests of a Java project without its build, for a first answer while an agent works: `RED`, `GREEN_SO_FAR` or `NOT_ESTABLISHED`, and never a verdict. Asks the build where it cannot know, and says why |
 | `axiom_eval_patch` | Compiles and runs a snippet in the symbol's own language and reports the real outcome |
 | `axiom_apply_mutation` | Records a mutation to the shared, commutative operation log. With `write_source` it also changes the symbol's file: `edit` replaces a symbol, adds one after it or deletes it. Other agents' edits are kept, and two changes to the same lines, or that do not fit together by the names in them, are refused as `CONFLICT`. Who else uses what was changed is in `used_elsewhere`, and what others changed under an agent's own code in `others_changed` |
 | `axiom_run_tests` | Runs the project's own test command and records the outcome as an `executed` verification, or `NO_TESTS_RAN` when it ran none |
@@ -419,6 +426,7 @@ for the other.
 | `axiom eval --symbol <SYM> -c <CODE>` | Compiles and runs a snippet in the symbol's own language and reports the real outcome |
 | `axiom blast-radius --symbol <SYM> [--depth N] [--format text\|json\|dot]` | The tests that can reach a symbol, and the percentage pruned. `json` is the whole answer with its causal paths; `dot` draws those paths for Graphviz, `\| dot -Tsvg > radius.svg` |
 | `axiom affected [--since REV] [--format text\|commands\|json]` | Every test that the change since a git revision can make fail, and the commands that run them, or what makes a full run necessary. `HEAD`, the default, is what is not committed yet; `main` is the whole branch |
+| `axiom quick [--tests NAMES] [--since REV] [--plan] [--check] [--test-command CMD] [--format text\|json]` | Runs tests of a Java project without its build: those that are named, or those that the change can make fail. `--plan` says what would be compiled and run. `--check` runs the build as well and fails when it says something else |
 | `axiom symbol --path <SYM>` | AST node metadata, signature and direct dependencies |
 | `axiom record --test-command <CMD>` | Runs the tests of a Java project once and keeps which test ran which methods and read which files, in `.axiom/ran.json`. `axiom affected` then leaves out the tests that did not run a method whose body changed |
 | `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select, and what each depth and `axiom affected` would have selected. `--symbol <SYM>` breaks that one instead of a sample. `--test-command <CMD>` is `cargo test --no-fail-fast` unless given; another suite is read from the JUnit XML reports it writes |
@@ -439,9 +447,9 @@ for the other.
 
 ## Running Tests
 
-The suite is 825 test functions across 108 integration test files. 43 of those
+The suite is 851 test functions across 109 integration test files. 43 of those
 are the end-to-end integration tests in `crates/axiom-cli/tests/e2e_test.rs`.
-Windows runs 820 of the 825: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
+Windows runs 846 of the 851: `crates/axiom-vmm/tests/spawn_retry.rs` pins a Linux
 `execve` race that has no Windows equivalent, so its three compile to nothing there, and
 two tests about files behind a symbolic link are for Unix alone.
 The counted figure is the one `docs_quote_the_real_numbers` pins, because it is
@@ -452,8 +460,9 @@ cargo test --release --all-targets
 ```
 
 The gates CI runs on both ubuntu and windows are that command,
-`cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, and
-`.github/scripts/concurrent_agents_check.py`.
+`cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`,
+`.github/scripts/concurrent_agents_check.py`, and `.github/scripts/quick_check.py`, which
+compares `axiom quick` with Maven on a small project.
 
 CI sets `AXIOM_REQUIRE_TOOLCHAINS`, which turns a missing toolchain into a
 failure rather than a skip, so a green CI run means every evaluator recipe

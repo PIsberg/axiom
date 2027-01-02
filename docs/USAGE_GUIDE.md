@@ -64,7 +64,7 @@ sequenceDiagram
 
 ## 3. MCP Tool Reference
 
-Nine tools. Every response below is what the current build returns; the shapes
+Ten tools. Every response below is what the current build returns; the shapes
 were captured from a running server rather than written from memory.
 
 A tool that cannot answer returns an `error` field rather than a plausible
@@ -114,7 +114,7 @@ command run of its own.
 While the repository has more than one checkout, each answer has a `workspace` with the one that
 it is about. Look at it before you act on the answer. In a server that was started in the main
 checkout, a call without `workspace` is then refused where the wrong checkout would do harm:
-`axiom_apply_mutation` with `write_source`, `axiom_run_tests`, `axiom_affected_tests`,
+`axiom_apply_mutation` with `write_source`, `axiom_run_tests`, `axiom_quick_tests`, `axiom_affected_tests`,
 `axiom_record_verification` and `axiom_attest_commit`. The refusal has the checkouts in
 `workspaces`, and nothing was done. To work in the main checkout, name that one. A directory that is in no checkout of the repository is refused as well, and
 nothing is read there. What counts is what git keeps of the checkouts, and not what the `.git`
@@ -275,10 +275,10 @@ is called `sum`. A Kotlin test is keyed by the name between its backticks,
 test, its class.
 
 Measured on this repository on 2027-01-02 with
-`.github/scripts/blast_radius_stats.py`, 2599 non-test symbols against 825 tests at
-depth 1: 643 symbols reach at least one test, and those select a mean of 6.3 and
-a median of 3, pruning a mean of 99.2% and a median of 99.6%. Mean pairwise
-Jaccard overlap between two symbols' answers is below 0.01. The 1,956 symbols that reach
+`.github/scripts/blast_radius_stats.py`, 2860 non-test symbols against 851 tests at
+depth 1: 681 symbols reach at least one test, and those select a mean of 6.3 and
+a median of 3, pruning a mean of 99.3% and a median of 99.6%. Mean pairwise
+Jaccard overlap between two symbols' answers is below 0.01. The 2,179 symbols that reach
 no test are the honest answer for what nothing exercises directly, not a claim that
 changing one is safe.
 
@@ -776,6 +776,9 @@ Maven, node, deno, vitest or ctest printed, and skipped tests are not in it. It
 is `null` when the output gives no number, as `go test` without `-v` does not, and
 the record says that too.
 
+In a Java project that Maven builds, [`axiom_quick_tests`](#310-axiom_quick_tests) has a first answer
+sooner. It is not recorded, so run this one at the end.
+
 **Build the command from what `axiom_get_blast_radius` named**, so only the
 affected tests run. That is the whole point of pairing the two:
 `cargo test --test e2e_test search_modes`, `pytest tests/test_gate.py::test_is_open`,
@@ -974,6 +977,77 @@ only one of them (2026-12-27).
 
 ---
 
+### 3.10 `axiom_quick_tests`
+
+Run tests of a Java project without its build, for a first answer while you work. Maven compiles
+a whole module for one changed line. This compiles what changed and what uses a declaration that
+changed, and runs the tests in a JVM that is started as the build started it.
+
+* **Request**: `{"tests": ["PriceTest", "CartTest"]}`, or `{}` for the tests that the change can
+  make fail
+* **Response**, for a change to the body of `Price.total`:
+  ```json
+  {
+    "signal": "RED",
+    "tests_passed": 7,
+    "tests_failed": 6,
+    "tests_skipped": 1,
+    "failures": [{
+      "test": "app.CartTest::sums",
+      "why": "java.lang.AssertionError: expected:<375> but was:<225>\n\tat org.junit.Assert.fail(Assert.java:89)..."
+    }],
+    "runs": [{
+      "ran_by": "axiom",
+      "seconds": 5.4,
+      "the_build_took": 12.3,
+      "compiled": ["core/src/main/java/shop/Price.java"],
+      "confirm_with": "mvn test -pl \"app,core\" -am \"-Dsurefire.failIfNoSpecifiedTests=false\" \"-Dtest=CartTest,OtherTest,PriceTest\""
+    }],
+    "note": "A first signal, and no verdict: tests ran, no other check of the build did, and nothing was recorded. Run confirm_with by axiom_run_tests before you rely on it."
+  }
+  ```
+
+| `signal` | What it means |
+| --- | --- |
+| `RED` | A test failed, in `failures`, or source does not compile, in `does_not_compile` |
+| `GREEN_SO_FAR` | Every test that was asked for ran and passed. It is a reason to go on, and no `PASSED` |
+| `NOT_ESTABLISHED` | Nothing failed, and some of it did not run. `not_run` names the classes and why |
+
+**It is no verdict.** Nothing is recorded, and there is no `task_id` to attest. Before you say that
+you are done, run `confirm_with` by `axiom_run_tests`.
+
+**The first call runs the build**, to learn from it, and so does each one where this cannot know the
+answer. `why_the_build` says why: a `pom.xml` or a library changed, the classes of the build are not
+what the compiler alone makes of the source, as with Lombok, a test has a tag that no run of the
+tests was seen for. `next_time_the_build_again` is there when nothing could be kept, as when the
+tests are given something that may be a secret, by its name or as `password=` in an address. No file of the project is changed for that, and `target` is only written
+by your build. What was learned is in `.axiom/quick`, which can be deleted at any time.
+
+* `tests`: names as Maven takes them: `GateTest`, `shop.GateTest`, `Gate*`, `GateTest#opens`.
+  Without it, those that the change since `since` (`HEAD`) can make fail, in the build of what
+  changed. Past 50 classes only the nearest ones run, and `beside_these` says how many there are more.
+* `test_command`: what to run when the build is needed, in place of `mvn test` for these classes.
+* `not_checked`: what the build refuses beside errors and was not looked at, such as
+  `-Xplugin:ErrorProne` or `-Werror`. The build can be red for that where this is green.
+* A class that your build does not run, as one that Surefire passes over for its name, is not run
+  here either. The build is asked once, and again when the class changes.
+* A class that can read `target` is left to the build, since what is in there is from before the
+  change. So are integration tests of Failsafe, and classes in a build of Gradle.
+
+Maven with Surefire is known, and JUnit 4, 5 and 6, with a JDK of 11 or later. Gradle, TestNG, Kotlin
+and modules with a `module-info.java` are not.
+
+`axiom quick` is the same on the command line. `--plan` runs nothing and says what would be
+compiled and run, or why that needs the build. `--check` runs the build as well and fails when it
+says something else. Do that once in a project before you trust it there.
+
+In async-test-lib one changed line and 64 tests took a median of 9.2 s over five files, and 113.7 s by
+`mvn test` (2027-01-02, a busy machine). In three projects 80 answers were compared with Maven's after
+random faults. 2 were green where the build was red, both for the same parameter that Error Prone refuses, and
+`not_checked` named it.
+
+---
+
 ## 4. CLI Reference Commands
 
 | Command | Purpose |
@@ -983,6 +1057,7 @@ only one of them (2026-12-27).
 | `axiom symbol --path <SYM>` | Queries AST node metadata and type signatures |
 | `axiom blast-radius --symbol <SYM> [--depth N] [--format text\|json\|dot]` | The tests that can reach a symbol, and the percentage pruned. `json` is the whole answer with its causal paths; `dot` draws those paths for Graphviz, `\| dot -Tsvg > radius.svg` |
 | `axiom affected [--since REV] [--format text\|commands\|json]` | Every test that the change since a git revision can make fail, and the commands that run them, or what makes a full run necessary. `--format commands` prints the commands alone, for a script. `HEAD`, the default, is what is not committed yet; `main` is the whole branch |
+| `axiom quick [--tests NAMES] [--since REV] [--plan] [--check] [--test-command CMD] [--format text\|json]` | Runs tests of a Java project without its build, for a first answer in seconds. Without `--tests`, those that the change can make fail. Exits non-zero unless every one ran and passed. `--plan` says what would be compiled and run, and `--check` runs the build as well and compares. See [3.10](#310-axiom_quick_tests) |
 | `axiom record --test-command <CMD>` | Runs the tests of a Java project once and keeps in `.axiom/ran.json` what each of them ran and read, for `axiom affected` to leave out more. See [3.9](#39-axiom_affected_tests) |
 | `axiom cache-validate --samples <N> --depth <N>` | Breaks symbols on purpose, runs the project's own suite, and reports each test that really failed and that the blast radius did not select. Tests that fail without a change are left out. Ends with a table of what each depth and `axiom affected` would have found, and how many tests they select. `--symbol <SYM>`, more than once if need be, breaks that one instead of a sample. `--test-command <CMD>` is run by a shell. Which tests failed is read from cargo's output and from the JUnit XML reports written below `--path`. Surefire and Gradle write them, so `mvn test` will do, with `--fail-at-end` where there are modules. For pytest it is `python -m pytest --junitxml=report.xml --continue-on-collection-errors`: without the last one, a change that keeps one module from loading ends the run before any test. A command that fails and names no test is counted apart, since that may have been a compiler |
 | `axiom cache-audit --path <DIR>` | Measures what a verdict cache would decide against what the blast radius selects, without caching anything or skipping any test |

@@ -34,7 +34,7 @@ enum Runner {
 }
 
 /// Whether Failsafe takes a class by its name and Surefire does not.
-fn is_for_failsafe(class: &str) -> bool {
+pub(crate) fn is_for_failsafe(class: &str) -> bool {
     let is_unit = class.starts_with("Test")
         || ["Test", "Tests", "TestCase"]
             .iter()

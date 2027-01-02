@@ -1,7 +1,8 @@
 //! Asking git, which is a program that may not be there.
 
+use std::collections::HashMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn command(dir: &Path, args: &[&str]) -> Command {
@@ -41,6 +42,52 @@ pub fn folded(name: &str) -> String {
     let is_seen = |c: &char| !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}');
     let seen: String = name.chars().filter(is_seen).collect();
     seen.to_uppercase().to_lowercase()
+}
+
+/// Why nobody should go by what is kept in `.axiom` by this name, a file or a directory. What is in
+/// git came with the code, and whoever sends a change could have sent it, to say that no test runs
+/// that or how a JVM is started.
+pub(crate) fn is_not_ours(root: &Path, name: &str) -> Result<Option<String>, String> {
+    let (directory, kept) = (root.join(".axiom"), root.join(".axiom").join(name));
+    for path in [&directory, &kept] {
+        match std::fs::symlink_metadata(path) {
+            Ok(there) if there.is_symlink() => {
+                return Ok(Some(format!("{} is a link", path.display())));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
+        }
+    }
+    // A disk that does not tell letters apart gives it by any spelling, and a submodule
+    // has no files here, only itself. Windows also gives a long name a short one, such as
+    // AXIOM~1, so whatever is as deep is asked for where it leads.
+    let listed = git(root, &["ls-files", "-z"])?;
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let (directory, kept) = (real(&directory), real(&kept));
+    let is =
+        |there: &Option<PathBuf>, path: &str| there.is_some() && real(&root.join(path)) == *there;
+    let mut firsts: HashMap<&str, bool> = HashMap::new();
+    let mut listed = listed.split('\0').filter(|path| !path.is_empty());
+    let found = listed.find(|path| {
+        let mut parts = path.splitn(3, '/');
+        let (first, second) = (parts.next().unwrap_or(""), parts.next());
+        let is_directory = *firsts
+            .entry(first)
+            .or_insert_with(|| folded(first) == ".axiom" || is(&directory, first));
+        is_directory
+            && second.is_none_or(|second| {
+                folded(second) == name || is(&kept, &format!("{first}/{second}"))
+            })
+    });
+    Ok(found.map(|path| {
+        let ours = format!(".axiom/{name}");
+        let other = match path == ours {
+            true => String::new(),
+            false => format!(" as {}", path.escape_debug()),
+        };
+        format!("{ours} is in git{other}, so it can say what whoever sent it wants")
+    }))
 }
 
 /// The bytes of these blobs as they were committed. No filter runs, which could be a program

@@ -850,6 +850,11 @@ pub fn confine_environment(command: &mut Command) -> &mut Command {
     command
 }
 
+/// Whether the request that runs now was taken back, for who waits for a program of its own.
+pub fn is_cancelled() -> bool {
+    CANCELLED.load(Ordering::SeqCst)
+}
+
 /// Whether the request that commands run for was taken back. One for the whole process,
 /// since `axiom serve` handles one request at a time.
 static CANCELLED: AtomicBool = AtomicBool::new(false);
@@ -1034,7 +1039,17 @@ fn spawn_retrying_text_file_busy(command: &mut Command) -> std::io::Result<Child
 
 ///
 /// An error of the kind `Interrupted` when [`cancel_commands`] ended it.
-pub fn run_with_timeout(mut command: Command, timeout: Duration) -> std::io::Result<Finished> {
+pub fn run_with_timeout(command: Command, timeout: Duration) -> std::io::Result<Finished> {
+    run_with(command, &[], timeout)
+}
+
+/// [`run_with_timeout`] with variables of its own beside those that every command gets. What a
+/// command was given before it came here is cleared with the rest of the environment.
+pub fn run_with(
+    mut command: Command,
+    variables: &[(String, String)],
+    timeout: Duration,
+) -> std::io::Result<Finished> {
     let cancelled = || {
         let kind = std::io::ErrorKind::Interrupted;
         std::io::Error::new(kind, "the request it ran for was cancelled")
@@ -1043,6 +1058,12 @@ pub fn run_with_timeout(mut command: Command, timeout: Duration) -> std::io::Res
         return Err(cancelled());
     }
     confine_environment(&mut command);
+    for (name, value) in variables
+        .iter()
+        .filter(|(name, _)| !is_refused_secret(name))
+    {
+        command.env(name, value);
+    }
     crate::sandbox::prepare_command(&mut command);
 
     let mut sandbox = crate::sandbox::SandboxGuard::new();

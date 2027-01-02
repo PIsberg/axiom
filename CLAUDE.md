@@ -2,11 +2,11 @@
 
 ## What this is
 
-A Rust workspace of six crates that build one binary, `axiom`, which is simultaneously a CLI and
+A Rust workspace of seven crates that build one binary, `axiom`, which is simultaneously a CLI and
 an MCP server speaking JSON-RPC 2.0 over stdio. It indexes a target codebase into an in-memory
 symbol graph, persists that graph to `.axiom/index.json`, and answers agent queries against it:
-symbol lookup, blast-radius test selection, sandboxed snippet evaluation, CRDT mutation, and
-Ed25519 attestation.
+symbol lookup, blast-radius test selection, a first answer from the tests of a Java project without
+its build, sandboxed snippet evaluation, CRDT mutation, and Ed25519 attestation.
 
 The consumer is an autonomous agent, not a human. Every tool response is JSON an agent will act on
 without checking, which is why the invariants below are about never returning a confident wrong
@@ -16,7 +16,7 @@ answer rather than about coverage.
 
 ```bash
 cargo build --release --bin axiom     # Windows needs the MSVC env loaded first, see below
-cargo test --release --all-targets    # 825 tests over 114 binaries; 820 run on Windows, see README
+cargo test --release --all-targets    # 851 tests over 116 binaries; 846 run on Windows, see README
 cargo test --test e2e_test            # one test file
 cargo test test_e2e_same_package      # one test by name substring
 ```
@@ -54,7 +54,7 @@ printf '%s\n' \
 
 `cargo test --release --all-targets`, `cargo fmt --all --check`, and
 `cargo clippy --all-targets -- -D warnings`. `.github/workflows/ci.yml` runs all three plus
-`.github/scripts/concurrent_agents_check.py` on ubuntu and windows. Run them before opening a PR;
+`.github/scripts/concurrent_agents_check.py` and `.github/scripts/quick_check.py`, which needs Maven, on ubuntu and windows. Run them before opening a PR;
 the lint job fails the build on a single warning.
 
 **A green run on one host does not type-check the files gated to another.** `--all-targets`
@@ -77,19 +77,20 @@ Dependencies run one way. `axiom-proto` is the leaf; nothing depends on `axiom-c
 ```
 axiom-proto ──► everything     wire types only: AstNode, CtopReport, ProvenanceAttestation
 axiom-ast   ──► core           the indexer: parsers, symbol graph, blast radius, Zoekt, disk I/O
-axiom-vmm   ──► core           the evaluator: wasmtime (a sandbox) and native toolchains (not)
+axiom-vmm   ──► core, quick    the evaluator: wasmtime (a sandbox) and native toolchains (not)
+axiom-quick ──► core           the tests of a change to Java, compiled and run without the project's build
 axiom-crdt  ──► core           Tree-CRDT, the 3-way merge source writes use, swarm simulation
 axiom-core  ──► cli            the MCP server: tool schemas and dispatch
 axiom-cli                      clap subcommands, all of which drive AxiomMcpServer
 ```
 
-Source is 47,712 lines over 65 files as of 2027-01-02. The largest are `axiom-ast/src/lib.rs` (3,883),
-`axiom-core/src/mcp.rs` (2,639), `axiom-ast/src/rust.rs` (2,283), `axiom-vmm/src/native.rs` (2,073) and
-`axiom-cli/src/main.rs` (1,946). Every other file has one subject. In axiom-ast there is one for each family of
+Source is 52,496 lines over 78 files as of 2027-01-02. The largest are `axiom-ast/src/lib.rs` (3,890),
+`axiom-core/src/mcp.rs` (2,687), `axiom-ast/src/rust.rs` (2,283), `axiom-vmm/src/native.rs` (2,094) and
+`axiom-cli/src/main.rs` (1,990). Every other file has one subject. In axiom-ast there is one for each family of
 languages (`rust.rs`, `go.rs`, `script.rs`, `python.rs`, `jvm.rs`, `c_family.rs`), `affected.rs` and `change.rs` for
 what a diff reaches, `jvm_calls.rs` for who can run a method of Java, `opens.rs` for which tests open a file by its path, `kept.rs` for what was read out of the files and is good for the next question, `loads.rs` for what runs without a call, `loads/modules.rs` for which tests of JavaScript and TypeScript can load a
 file, `loads/apart.rs` for which of Python can load one for tests, `loads/processors.rs` for whom an annotation processor of Java is, `python/names.rs` for what a name in Python means, and `sources.rs` and `search.rs` for which files there are and the text in them. In axiom-core `checkouts.rs` says which checkout a call is about, `affected.rs`, `commands.rs` with `commands/jvm.rs` for Maven and Gradle,
-`services.rs` and `recording.rs` make the answer of `axiom affected`, and `names.rs` and `clashes.rs` see what a merge
+`services.rs` and `recording.rs` make the answer of `axiom affected`, `quick.rs` that of `axiom quick`, and `names.rs` and `clashes.rs` see what a merge
 of lines does not: changes of two agents that do not fit together.
 
 The CLI is not a separate code path. Every subcommand constructs an `AxiomMcpServer` and calls the
@@ -98,8 +99,8 @@ agent sees through `axiom_get_blast_radius`.
 
 **The agent-visible surface**, all declared and dispatched in `axiom-core/src/mcp.rs`:
 
-- 9 tools: `axiom_query_symbol`, `axiom_get_blast_radius`, `axiom_affected_tests`, `axiom_eval_patch`,
-  `axiom_apply_mutation`, `axiom_attest_commit`, `axiom_record_verification`,
+- 10 tools: `axiom_query_symbol`, `axiom_get_blast_radius`, `axiom_affected_tests`, `axiom_quick_tests`,
+  `axiom_eval_patch`, `axiom_apply_mutation`, `axiom_attest_commit`, `axiom_record_verification`,
   `axiom_search_regex`, `axiom_run_tests`.
 - 3 prompts: `axiom_review_patch`, `axiom_targeted_refactor`, `axiom_attest_task`.
 - 3 resources: `axiom://symbols`, `axiom://ledger`, `axiom://fixes`.
@@ -171,6 +172,7 @@ Per-crate context files, loaded when you work in that crate:
 | --- | --- |
 | `crates/axiom-ast/CLAUDE.md` | parsers, symbol keys, dependency edges, SCIP, persistence |
 | `crates/axiom-vmm/CLAUDE.md` | tiers, verdicts, toolchains, confinement, artifact cache |
+| `crates/axiom-quick/CLAUDE.md` | Java tests without the build: what is kept of a build, when the build is asked |
 | `crates/axiom-core/CLAUDE.md` | MCP surface, index discovery, seeding, doc drift |
 | `crates/axiom-proto/CLAUDE.md` | the seal and what it covers |
 | `crates/axiom-cli/CLAUDE.md` | cache-validate versus cache-audit, in-place mutation |
