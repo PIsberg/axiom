@@ -5,6 +5,7 @@
 //! and goes on where `loads` knows that something runs without one.
 
 use crate::AstIndex;
+use crate::drift::stays_below_root;
 use crate::loads::{Below, Group, Language, Loaders, Loads, Met, Unit, is_below};
 use crate::sources::{inside, is_on_the_way, may_be_read, source_in};
 use crate::strip;
@@ -638,7 +639,10 @@ impl AstIndex {
     /// leads out of the tree is not followed, and what is no file is not read.
     pub fn manifest(&self, path: &str) -> Option<String> {
         let root = self.scan_root.read().unwrap().clone()?;
-        let file = inside(&root, path)?;
+        // Most of those that are asked for are not there, and to see that costs much less than to
+        // find out where a path leads.
+        let is_there = stays_below_root(path) && std::fs::symlink_metadata(root.join(path)).is_ok();
+        let file = is_there.then(|| inside(&root, path))??;
         let is_file = std::fs::metadata(&file).ok()?.is_file();
         let bytes = is_file.then(|| std::fs::read(&file))?.ok()?;
         Some(String::from_utf8_lossy(&bytes).into_owned())

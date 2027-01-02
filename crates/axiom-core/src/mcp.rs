@@ -2460,7 +2460,8 @@ impl AxiomMcpServer {
                 };
                 let workspace = self.axiom_dir.parent();
                 let workspace = workspace.unwrap_or(std::path::Path::new("."));
-                Ok(match crate::Affected::since(workspace, since) {
+                let found = crate::Affected::since_beside(workspace, since, &self.ast_index);
+                Ok(match found {
                     Ok(affected) => affected.answer(),
                     Err(why) => json!({ "error": why }),
                 })

@@ -1902,17 +1902,22 @@ impl AstIndex {
                 owner.split(['.', '$']).any(|part| part == name)
             })
         };
-        let annotated = of_jvm.into_par_iter().filter(|path| {
+        let marked = of_jvm.par_iter().filter_map(|path| {
+            let text = texts.text_of(path)?;
+            text.contains('@').then_some((*path, text))
+        });
+        let marked = self.kept.annotated.of(marked, |path, content| {
             let strings = match Self::extension_of(path) {
                 "java" => Strings::Plain,
                 _ => Strings::Template,
             };
-            let content = texts.text_of(path).unwrap_or("");
-            content.contains('@')
-                && annotated(&text_of(path, content, strings))
-                    .iter()
-                    .any(|(name, is_bean)| *is_bean || !has_tests(path, name))
+            Arc::new(annotated(&text_of(path, content, strings)))
         });
-        loads.managed = annotated.cloned().collect();
+        let can_be_found = |(path, types): (String, Arc<Vec<(String, bool)>>)| {
+            let mut types = types.iter();
+            let found = types.any(|(name, is_bean)| *is_bean || !has_tests(&path, name));
+            found.then_some(path)
+        };
+        loads.managed = marked.into_par_iter().filter_map(can_be_found).collect();
     }
 }

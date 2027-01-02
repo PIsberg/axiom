@@ -83,6 +83,12 @@ impl Affected {
     /// The tests that the change since `rev` can make fail, committed or not. What was
     /// committed there after this branch left it is no part of the change.
     pub fn since(dir: &Path, rev: &str) -> Result<Self, String> {
+        Self::since_beside(dir, rev, &AstIndex::new())
+    }
+
+    /// The same for who asks more than once. The tree is read anew, and nothing but what is worked
+    /// out of the text of a file is kept in `known` for the next answer.
+    pub fn since_beside(dir: &Path, rev: &str, known: &AstIndex) -> Result<Self, String> {
         let commit = format!("{rev}^{{commit}}");
         let commit = git(dir, &["rev-parse", "--verify", "--end-of-options", &commit])
             .map_err(|why| format!("There is no commit {rev} to compare with: {why}"))?;
@@ -101,7 +107,7 @@ impl Affected {
         };
         let changed = changed_files(&root, &base)?;
         found.files = changed.iter().map(|file| file.path.clone()).collect();
-        let now = AstIndex::new();
+        let now = known.beside();
         let summary = now.scan_directory(&root).map_err(|e| e.to_string())?;
         found.services.provide(&root, &now);
         found.total = now.total_tests_count();
@@ -311,7 +317,7 @@ impl Affected {
             names.extend(named.into_iter().map(|(words, line)| (words, path, line)));
         }
 
-        let old = needs_old.then(|| AstIndex::as_it_was(&self.root, &before));
+        let old = needs_old.then(|| now.as_it_was(&self.root, &before));
         let old = old.transpose().map_err(|e| e.to_string())?;
         if let Some(old) = &old {
             self.services.provide(&self.root, old);

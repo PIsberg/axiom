@@ -89,15 +89,12 @@ pub(crate) struct Outside {
     types: HashSet<String>,
 }
 
-/// What each file of Java says, with the hash of the text that it was read from. Of a tree with
-/// 3,000 files this takes as long as a scan, and an edit changes one of them.
-pub(crate) type SaidByFile = HashMap<String, (blake3::Hash, Option<Arc<Said>>)>;
-
 /// What a file says.
 pub(crate) struct Said {
-    /// Each word once. The symbols have their places here, or a long class would be copied for
-    /// each of its methods.
-    words: Vec<String>,
+    /// Each word once, a line for each. The symbols have their places here, or a long class would
+    /// be copied for each of its methods. This is kept for every file: with a string for each word, and
+    /// lists with room in them, a tree with 3,400 files took 210 MB, and it takes 50.
+    words: Box<str>,
     /// What it imports.
     imports: Arc<Vec<String>>,
     symbols: Vec<Symbol>,
@@ -124,9 +121,9 @@ impl Table {
 
 struct Symbol {
     key: Arc<str>,
-    words: Vec<Word>,
+    words: Box<[Word]>,
     /// The words that stand in a string as the name of a method can.
-    named: Vec<Word>,
+    named: Box<[Word]>,
     is_by_name: bool,
     /// Whether that is not so where something reads the properties of objects.
     is_property: bool,
@@ -553,7 +550,7 @@ fn said(file: &str, content: &str) -> Option<Said> {
         let says = |word: &Word| words[i].binary_search(word).is_ok();
         Symbol {
             key: key.as_str().into(),
-            named: std::mem::take(&mut named[i]),
+            named: std::mem::take(&mut named[i]).into(),
             is_by_name: method.is_some_and(|(_, name)| is_by_name(name, head, tags)),
             is_property: method
                 .is_some_and(|(of, name)| is_property(name, head, records.contains(of))),
@@ -572,7 +569,7 @@ fn said(file: &str, content: &str) -> Option<Said> {
     let imports = imports.map(|path| path.split(';').next().unwrap_or(path).trim().to_string());
     Some(Said {
         imports: Arc::new(imports.collect()),
-        words: table.words,
+        words: table.words.join("\n").into(),
         symbols,
     })
 }
@@ -1322,23 +1319,14 @@ impl AstIndex {
         };
         let nodes = self.nodes.read().unwrap();
         let java = paths.par_iter().filter(|path| path.ends_with(".java"));
-        let before = std::mem::take(&mut *self.jvm_said.write().unwrap());
-        let read = |path: &String| {
-            let content = texts.text_of(path).unwrap_or("");
-            let digest = blake3::hash(content.as_bytes());
-            let known = before.get(path).filter(|(of, _)| *of == digest);
-            let found = match known {
-                Some((_, known)) => known.clone(),
-                None => said(path, content).map(Arc::new),
-            };
-            (path.clone(), (digest, found))
-        };
-        let files: SaidByFile = java.map(read).collect();
-        drop(before);
-        *self.jvm_said.write().unwrap() = files.clone();
+        let java = java.map(|path| (path, texts.text_of(path).unwrap_or("")));
+        let files = self
+            .kept
+            .said
+            .of(java, |path, text| said(path, text).map(Arc::new));
         let Some(mut files) = files
             .into_iter()
-            .map(|(path, (_, said))| Some((path, said?)))
+            .map(|(path, said)| Some((path, said?)))
             .collect::<Option<Vec<(String, Arc<Said>)>>>()
         else {
             // That one of them says too much to be followed can hide any call.
@@ -1369,7 +1357,11 @@ impl AstIndex {
         let (mut by_name, mut others) = (HashSet::new(), HashSet::new());
         let mut imports: HashMap<Arc<str>, Vec<Arc<Vec<String>>>> = HashMap::new();
         for (_, file) in files {
-            let ids: Vec<Word> = file.words.iter().map(|word| calls.word(word)).collect();
+            let ids: Vec<Word> = file
+                .words
+                .split('\n')
+                .map(|word| calls.word(word))
+                .collect();
             for symbol in &file.symbols {
                 let key = symbol.key.clone();
                 let of_it = match symbol.is_by_name && !(symbol.is_property && reads_properties) {

@@ -1,7 +1,7 @@
 # axiom-ast
 
 The indexer: parsers, the symbol graph, blast radius, Zoekt search, disk I/O, SCIP ingestion.
-`src/lib.rs` is 3,868 lines as of 2027-01-01 and holds several indexes that must stay in
+`src/lib.rs` is 3,882 lines as of 2027-01-02 and holds several indexes that must stay in
 agreement: `nodes` (symbol to `AstNode`), `reverse_deps` (symbol to dependents), and the
 type hierarchy and injection tables. Anything that inserts into one usually has to update the others.
 What only serves to work out edges at the end of a scan (`extents`, `jvm_files`, `pending_refs`) is not saved.
@@ -680,8 +680,10 @@ What is not understood goes by the class, as before. Each of these is a way to m
 - **A file that says more than `MOST_WORDS`** ends all this for the tree, since any call could be in it.
 
 Three things keep it fast. Users that many methods have in common are one node (`NAMED`, `CUT`, `ANY`, `OTHERS`, `SAID`), those who
-hand on come first (`in_order`), and what a file says is kept by its hash (`SaidByFile`). The first version took the last one off
-a list, and one answer on async-test-lib took 30 s. `who_says` has two ways to one answer and takes the shorter one, so a hole in
+hand on come first (`in_order`), and what a file says is kept by its hash (`KeptByFile` in `src/kept.rs`). The first version took
+the last one off a list, and one answer on async-test-lib took 30 s. The third did nothing until 2027-01-02: `axiom-core` makes a
+new index for each answer, and only one that comes from `beside` has what the last one read. Put into it only what follows from
+the name and the text of one file, or an answer is about code that is no more. `who_says` has two ways to one answer and takes the shorter one, so a hole in
 one of them does not show in a small tree: `both_ways_to_the_callers_give_the_same` is for that.
 
 **A recording does not show all.** It has the methods that a test ran, so the two rules above, of the class file and of who runs a
