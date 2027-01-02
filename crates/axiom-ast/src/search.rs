@@ -6,6 +6,7 @@
 //! of nothing did not say so (#148). Those are read when somebody searches: they are few, an
 //! answer about them is never old, and a start does not wait for them.
 
+use crate::drift::{Stamp, stamp};
 use crate::sources::{Rest, Unread, is_source, source_files, text_of_any};
 use crate::trigram::{Query, lines_with};
 use crate::{AstIndex, SearchMode, ZoektMatch, looks_like_a_pattern};
@@ -159,6 +160,19 @@ impl AstIndex {
             .collect()
     }
 
+    /// The files that there is no parser for, as far as they are wanted.
+    pub(crate) fn without_parser(&self, wanted: impl Fn(&str) -> bool + Sync) -> Vec<Unparsed> {
+        let files = self.not_indexed().files;
+        let files = files.into_par_iter().filter(|(key, _)| wanted(key));
+        files
+            .map(|(key, path)| Unparsed {
+                stamp: stamp(&path),
+                key,
+                path,
+            })
+            .collect()
+    }
+
     /// What there is in the trees this was made from that the trigram index does not have. It is
     /// as at the last look at the tree, which every request begins with.
     fn not_indexed(&self) -> NotIndexed {
@@ -192,6 +206,26 @@ impl AstIndex {
         found.files.sort();
         found.directories = by_frequency(passed_over).map(|(name, _)| name).collect();
         found
+    }
+}
+
+/// A file that there is no parser for, with how it looked when it was listed.
+#[derive(PartialEq)]
+pub(crate) struct Unparsed {
+    pub key: String,
+    path: PathBuf,
+    stamp: Stamp,
+}
+
+impl Unparsed {
+    /// Its text, or nothing when it is there and cannot be read or may not be. One without a text
+    /// says nothing.
+    pub fn text(&self) -> Option<String> {
+        match text_of_any(&self.key, &self.path) {
+            Some(text) => text.ok(),
+            None if self.path.exists() && std::fs::File::open(&self.path).is_err() => None,
+            None => Some(String::new()),
+        }
     }
 }
 

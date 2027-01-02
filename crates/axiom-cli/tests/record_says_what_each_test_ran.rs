@@ -297,9 +297,16 @@ fn a_test_that_did_not_run_a_method_is_not_run_for_its_body() {
         "{said}"
     );
     project.write("src/main/java/p/Lone.java", LONE);
-    // All of them use the class, and that is as far as the graph can tell.
-    let (mut every, recording) = edit("return WIDTH;", "return WIDTH + 1;");
-    assert_eq!((every.len(), recording.is_null()), (14, true), "{every:?}");
+    // These use the class, and what is beside them does not.
+    let (mut every, recording) = edit("class Gate", "final class Gate");
+    assert!(recording.is_null());
+    let users = ["Bytes", "Child", "Killed", "Open", "Red", "Shut", "Waiting"];
+    assert_eq!(every, users.map(|name| format!("p.{name}Test::works")));
+    // For a method the graph has who says its name, who starts a test class that does, and who
+    // reads the class file.
+    let (open, _) = edit("return WIDTH;", "return WIDTH + 1;");
+    let callers = ["Bytes", "Child", "Open", "Red", "Waiting"];
+    assert_eq!(open, callers.map(|name| format!("p.{name}Test::works")));
     project.write("src/main/java/p/Gate.java", GATE);
     project.record();
 
@@ -314,47 +321,43 @@ fn a_test_that_did_not_run_a_method_is_not_run_for_its_body() {
         "p.WaitingTest::isLeftOut",
         "p.WaitingTest::works",
     ];
-    let with = |more: &[&str]| -> Vec<String> {
-        let mut all: Vec<String> = always
-            .iter()
-            .chain(more)
-            .map(|one| one.to_string())
-            .collect();
-        all.extend(["p.OpenTest::isLeftOut", "p.ShutTest::isLeftOut"].map(str::to_string));
-        // These read the source or the class file and run nothing of it.
-        let read = [
-            "p.BytesTest::isLeftOut",
-            "p.BytesTest::works",
-            "p.SourceTest::works",
-        ];
-        all.extend(read.map(str::to_string));
-        all.sort();
-        all
+    let works = |names: &[&str]| -> Vec<String> {
+        let names = names.iter();
+        names.map(|name| format!("p.{name}Test::works")).collect()
     };
     let (open, recording) = edit("return WIDTH;", "return WIDTH + 1;");
-    assert_eq!(open, with(&["p.OpenTest::works", "p.ChildTest::works"]));
+    // Two of them read the source or the class file and run nothing of it. The graph has one.
+    let of_open = ["Bytes", "Child", "Open", "Red", "Source", "Waiting"];
+    assert_eq!(open, works(&of_open));
+    assert_eq!(
+        (&recording["tests_left_out"], &recording["tests_added"]),
+        (&0.into(), &1.into())
+    );
+    // The child of one could run any method, and it is known that it did not run these.
+    let of_shut = ["Bytes", "Shut", "Source", "Waiting"];
+    let (shut, recording) = edit("return 0;", "return 2;");
+    assert_eq!(shut, works(&of_shut));
     assert_eq!(
         (&recording["tests_left_out"], &recording["tests_added"]),
         (&1.into(), &1.into())
     );
-    assert_eq!(
-        edit("return 0;", "return 2;").0,
-        with(&["p.ShutTest::works"])
-    );
-    assert_eq!(edit("return 1;", "return 2;").0, with(&[]));
+    let (never, _) = edit("return 1;", "return 2;");
+    assert_eq!(never, works(&["Bytes", "Source", "Waiting"]));
 
-    // What is not a body is for the graph, and who read the file is one more.
+    // What is not a body is for the graph, and who read the file is one more. Of a method that is
+    // new nobody says the name.
     every.push("p.SourceTest::works".to_string());
     every.sort();
     assert_eq!(edit("WIDTH = 3", "WIDTH = 4").0, every);
-    assert_eq!(edit("int shut()", "long shut()").0, every);
+    let of_a_head = ["Bytes", "Child", "Shut", "Source", "Waiting"];
+    assert_eq!(edit("int shut()", "long shut()").0, works(&of_a_head));
     assert_eq!(
         edit(
             "    int never()",
             "    int more() {\n        return 1;\n    }\n\n    int never()"
         )
         .0,
-        every
+        works(&["Bytes", "Child", "Source", "Waiting"])
     );
 
     // That nobody runs it is known as well.
@@ -383,22 +386,27 @@ fn a_test_that_did_not_run_a_method_is_not_run_for_its_body() {
             .replace("return 1;", "return 2;")
             .replace("return 0;", "return 5;"),
     );
-    assert_eq!(project.affected().0, with(&["p.ShutTest::works"]));
+    assert_eq!(project.affected().0, works(&of_shut));
 }
 
 /// Whoever sends a change could send a recording along that says no test runs it.
 #[test]
 fn a_recording_that_came_with_the_code_is_not_gone_by() {
     let project = Project::new();
-    let edit = || {
-        let edited = GATE.replace("return 1;", "return 2;");
-        project.write("src/main/java/p/Gate.java", &edited);
+    let edit = |from: &str, to: &str| {
+        project.write("src/main/java/p/Gate.java", &GATE.replace(from, to));
+        project.affected()
     };
-    edit();
-    let every = project.affected().0;
-    assert_eq!(every.len(), 14, "{every:?}");
+    let (by_the_graph, _) = edit("return 1;", "return 2;");
+    assert!(!by_the_graph.is_empty());
+    let every = [
+        "Bytes", "Child", "Killed", "Module", "Open", "Red", "Shut", "Source", "Waiting",
+    ];
+    let every = every
+        .iter()
+        .flat_map(|name| ["works", "isLeftOut"].map(|method| format!("p.{name}Test::{method}")));
     let tests: serde_json::Map<String, serde_json::Value> =
-        every.iter().map(|test| (test.clone(), 0.into())).collect();
+        every.map(|test| (test, 0.into())).collect();
     let recording = serde_json::json!({
         "at": project.head(), "command": "", "processes": 1, "unknown": [],
         "tests": tests, "files": {}, "read": {}, "sets": [[0]],
@@ -410,9 +418,8 @@ fn a_recording_that_came_with_the_code_is_not_gone_by() {
     project.write("src/main/java/p/Gate.java", GATE);
     project.git(&["add", "-f", ".axiom/ran.json"]);
     project.commit();
-    edit();
-    let (tests, recording) = project.affected();
-    assert_eq!(tests, every);
+    let (tests, recording) = edit("return 1;", "return 2;");
+    assert_eq!(tests, by_the_graph);
     let why = recording["not_used"].as_str().unwrap_or_default();
     assert!(why.contains("ran.json is in git"), "{recording}");
     project.write("src/main/java/p/Gate.java", GATE);
@@ -468,12 +475,13 @@ fn a_recording_that_came_with_the_code_is_not_gone_by() {
         let (here, there) = (project.0.join(".axiom"), project.0.join("target/axiom"));
         std::fs::rename(&here, &there).unwrap();
         std::os::unix::fs::symlink(&there, &here).unwrap();
-        edit();
+        let edited = GATE.replace("return 1;", "return 2;");
+        project.write("src/main/java/p/Gate.java", &edited);
         // git leaves out the directory and not a link of that name, which is then a change
         // that cannot be followed.
         let (_, said) = project.axiom(&["affected", "--format", "json"]);
         let answer: serde_json::Value = serde_json::from_str(&said).expect("json");
-        assert_eq!(answer["affected_tests"], serde_json::json!(every));
+        assert_eq!(answer["affected_tests"], serde_json::json!(by_the_graph));
         assert_eq!(answer["run_everything"], true, "{answer}");
         let why = answer["recording"]["not_used"].as_str().unwrap_or_default();
         assert!(why.contains(".axiom is a link"), "{answer}");

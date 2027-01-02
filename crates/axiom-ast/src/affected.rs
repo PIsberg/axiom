@@ -7,6 +7,7 @@
 use crate::AstIndex;
 use crate::loads::{Below, Group, Language, Loaders, Loads, Met, Unit, is_below};
 use crate::sources::{inside, is_on_the_way, may_be_read, source_in};
+use crate::strip;
 use crate::trigram::Query;
 use axiom_proto::AstNode;
 use rayon::prelude::*;
@@ -20,6 +21,14 @@ pub struct Untested<'a> {
     /// Whether that means that no test runs it. A framework, a name in a string or a program
     /// that a test starts can run what nothing in the code leads to.
     pub is_certain: bool,
+}
+
+/// Who names a file that has no symbols.
+#[derive(Debug, Default)]
+pub struct Naming {
+    pub symbols: BTreeSet<String>,
+    /// Whether one of them means this file, or the directory that it is in.
+    pub is_named: bool,
 }
 
 /// How a walk goes from a symbol to those that use it.
@@ -79,6 +88,9 @@ impl AstIndex {
         let loads = self.loads();
         let (mut known, mut other) = (Vec::new(), Vec::new());
         let mut files = BTreeSet::new();
+        let symbols = symbols.into_iter();
+        let (java, symbols): (Vec<&str>, Vec<&str>) =
+            symbols.partition(|symbol| loads.jvm_calls.knows(symbol));
         for symbol in symbols {
             match self.file_of_key(symbol).filter(|file| loads.knows(file)) {
                 Some(file) => {
@@ -99,7 +111,10 @@ impl AstIndex {
             loaders: Some(&loaders),
             ..way
         };
-        let mut tests = self.tests_from(&known, known_way);
+        let of_java = self.tests_from(&java, way);
+        let (mut tests, without) = self.keep_those_that_call(&java, &loads, &of_java);
+        tests.extend(self.tests_from(&without, way));
+        tests.extend(self.tests_from(&known, known_way));
         tests.extend(self.tests_from(&other, way));
         tests
     }
@@ -450,8 +465,8 @@ impl AstIndex {
     fn tests_that_read_the_tree(&self) -> BTreeSet<String> {
         let asks = WHERE_IT_IS
             .iter()
-            .flat_map(|word| self.symbols_with(word, |line| goes_on_from(line, word)));
-        let starts = |text: &&str| self.symbols_with(text, |line| starts_there(line, text));
+            .flat_map(|word| self.symbols_with(word, |_, line| goes_on_from(line, word)));
+        let starts = |text: &&str| self.symbols_with(text, |_, line| starts_there(line, text));
         let asks = asks.chain(WHERE_IT_STARTS.iter().flat_map(starts));
         let nodes = self.nodes.read().unwrap();
         let is_of_test = |key: &String| {
@@ -484,14 +499,93 @@ impl AstIndex {
         tests
     }
 
-    /// The symbols on whose lines a text is, comments and strings included. A line of no
-    /// symbol stands for all in its file.
-    pub fn symbols_with_text(&self, text: &str) -> BTreeSet<String> {
-        self.symbols_with(text, |line| line.contains(text))
+    /// The symbols that name a file in their code, by its last name or by a directory that it is
+    /// in. A comment that does so reads nothing.
+    ///
+    /// What is there `for_people` is only read by a test. That the program has a `README.md` in a
+    /// string is about the projects that it is used on, unless it has the directory as well.
+    pub fn symbols_that_name(&self, file: &str, for_people: bool) -> Naming {
+        let (directory, name) = file.rsplit_once('/').unwrap_or(("", file));
+        let nearest = last_of(directory);
+        let whole = (!nearest.is_empty()).then(|| format!("{nearest}/{name}"));
+        let mut found = self.symbols_with(name, |user, line| match &whole {
+            _ if !for_people || Self::is_for_tests(user) => has_name(line, name),
+            Some(whole) => has_name(line, whole),
+            None => false,
+        });
+        // `GateTest-context.xml` and `GateTest.json` are beside the class that they are for, and
+        // Spring looks for the first without being told.
+        let end = name.find(|c: char| !(c.is_alphanumeric() || c == '_'));
+        let class = end.map_or("", |end| &name[..end]);
+        if !for_people && Self::is_test_path_or_file(&format!("{class}.java")) {
+            let nodes = self.nodes.read().unwrap();
+            let of_class = nodes.iter().filter(|(key, node)| {
+                !key.contains("::")
+                    && matches!(node.kind.as_str(), "class" | "test")
+                    && Self::simple_name_of(key) == class
+            });
+            found.extend(of_class.map(|(key, _)| key.clone()));
+        }
+        // Of `docs/agent/a.md` both are. Data has to be below what is there for data: who says
+        // `"src"` has not said that it reads `src/test/java/p/a.xml`.
+        let in_slashes = format!("/{directory}/");
+        let root = ["resources/", "testdata/", "fixtures/"]
+            .iter()
+            .find_map(|root| {
+                let (at, _) = in_slashes.rmatch_indices(&format!("/{root}")).next()?;
+                Some(at + root.len())
+            });
+        let root = root.or(for_people.then_some(0));
+        let root = root.unwrap_or(directory.len()).min(directory.len());
+        let mut is_named = !found.is_empty();
+        let below = directory[root..].trim_matches('/');
+        let start = root + directory[root..].find(below).unwrap_or(0);
+        let mut above = below;
+        while !above.is_empty() {
+            // From a class in `a/b` the directory `a/b/words` is `"words/"`. As a word alone that
+            // can be anything, other than at the top.
+            let here = last_of(above);
+            let rest = file[start + above.len()..].trim_start_matches('/');
+            // The files of a package stand in directories called like it, and `"opennlp"` is a
+            // command, a logger and a word in a text there.
+            let is_package = !above.contains('/') && self.has_package(above);
+            let names_it = |line: &str| match is_package {
+                true => [format!("{above}/"), format!("/{above}")]
+                    .iter()
+                    .any(|above| names_directory(line, above, rest)),
+                false => names_directory(line, above, rest),
+            };
+            let users = self.symbols_with(here, |user, line| {
+                (!for_people || Self::is_for_tests(user))
+                    && (names_it(line)
+                        || above == below
+                            && (names_directory(line, &format!("{here}/"), rest)
+                                || names_directory(line, &format!("/{here}"), rest)))
+            });
+            // Who says `"a"` may be somebody else than who reads what is far below it.
+            is_named |= above == below && !users.is_empty();
+            found.extend(users);
+            above = above.rsplit_once('/').map_or("", |(above, _)| above);
+        }
+        Naming {
+            symbols: found,
+            is_named,
+        }
     }
 
-    /// The same, for the lines with the text that count.
-    fn symbols_with(&self, text: &str, counts: impl Fn(&str) -> bool) -> BTreeSet<String> {
+    /// Whether there is code of the JVM in a package that starts with this name.
+    fn has_package(&self, name: &str) -> bool {
+        let files = self.symbol_to_file.read().unwrap();
+        files.iter().any(|(key, file)| {
+            let rest = key.strip_prefix(name);
+            rest.is_some_and(|rest| rest.starts_with('.'))
+                && Self::JVM.contains(&Self::extension_of(file))
+        })
+    }
+
+    /// The symbols on whose lines a text is, where the line counts. It is given without its
+    /// comments, after the file that it is in. A line of no symbol stands for all in its file.
+    fn symbols_with(&self, text: &str, counts: impl Fn(&str, &str) -> bool) -> BTreeSet<String> {
         let mut lines: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let found = self
             .zoekt_index
@@ -499,13 +593,25 @@ impl AstIndex {
             .unwrap()
             .search(&Query::new(text, None), usize::MAX);
         for hit in found {
-            if let Some(line) = hit.line_number.filter(|_| counts(&hit.line_content)) {
+            if let Some(line) = hit
+                .line_number
+                .filter(|_| counts(&hit.file_path, &hit.line_content))
+            {
                 lines.entry(hit.file_path).or_default().push(line);
             }
         }
         let mut symbols = BTreeSet::new();
-        for (file, lines) in lines {
-            if let Some(content) = self.text_of(&file) {
+        for (file, mut lines) in lines {
+            let Some(content) = self.text_of(&file) else {
+                continue;
+            };
+            let code = strip::without_comments(&content, Self::extension_of(&file));
+            let code: Vec<&str> = code.lines().collect();
+            lines.retain(|line| {
+                let line = code.get(line.wrapping_sub(1));
+                line.is_some_and(|line| counts(&file, line))
+            });
+            if !lines.is_empty() {
                 symbols.extend(Self::symbols_on_lines(&file, &content, &lines));
             }
         }
@@ -624,6 +730,48 @@ impl AstIndex {
         Self::is_test_path_or_file(file)
             || parts.any(|part| matches!(part, "testdata" | "fixtures"))
     }
+
+    /// Whether what is in a directory of this name is for tests, whatever the files are called.
+    pub fn is_directory_of_tests(name: &str) -> bool {
+        matches!(
+            name,
+            "testdata" | "fixtures" | "test" | "tests" | "__tests__" | "spec"
+        )
+    }
+}
+
+/// Whether a line has a name of a file, and not only as the end or the start of another one.
+fn has_name(line: &str, name: &str) -> bool {
+    let of_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    line.match_indices(name).any(|(at, _)| {
+        !line[..at].ends_with(of_name) && !line[at + name.len()..].starts_with(of_name)
+    })
+}
+
+/// Whether a string on a line has the path of a directory in it, and leads from there to `rest` as
+/// far as it goes: `"docs"`, `"../docs/"`, `"docs/" + name` and `"docs/*.md"` have `docs` for
+/// `a.md`, and `"docs/agent"` has not. A slash at an end of the directory has to be there.
+fn names_directory(line: &str, directory: &str, rest: &str) -> bool {
+    let rest = format!("/{rest}");
+    let strings = line.split(['"', '\'']).skip(1).step_by(2);
+    strings.into_iter().any(|text| {
+        text.match_indices(directory).any(|(at, _)| {
+            let (before, after) = (
+                &text[..at],
+                &text[at + directory.trim_end_matches('/').len()..],
+            );
+            let starts = before.is_empty() || before.ends_with('/') || directory.starts_with('/');
+            // `https://example.com/docs/` is a directory of somebody else.
+            let is_here = before.starts_with("file:") || !before.contains("://");
+            let is_open = |c: char| matches!(c, '*' | '%' | '{' | '$' | '?');
+            let is_told = &after[..after.find(is_open).unwrap_or(after.len())];
+            starts && is_here && rest.starts_with(is_told)
+        })
+    })
+}
+
+fn last_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 /// The directory that a program is started in, as Java, Kotlin and Scala have it. A test looks

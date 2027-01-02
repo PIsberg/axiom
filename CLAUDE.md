@@ -16,7 +16,7 @@ answer rather than about coverage.
 
 ```bash
 cargo build --release --bin axiom     # Windows needs the MSVC env loaded first, see below
-cargo test --release --all-targets    # 789 tests over 113 binaries; 784 run on Windows, see README
+cargo test --release --all-targets    # 821 tests over 114 binaries; 816 run on Windows, see README
 cargo test --test e2e_test            # one test file
 cargo test test_e2e_same_package      # one test by name substring
 ```
@@ -83,11 +83,11 @@ axiom-core  ──► cli            the MCP server: tool schemas and dispatch
 axiom-cli                      clap subcommands, all of which drive AxiomMcpServer
 ```
 
-Source is 44,820 lines over 61 files as of 2026-12-31. The largest are `axiom-ast/src/lib.rs` (3,856),
+Source is 46,864 lines over 62 files as of 2027-01-01. The largest are `axiom-ast/src/lib.rs` (3,868),
 `axiom-core/src/mcp.rs` (2,638), `axiom-ast/src/rust.rs` (2,283), `axiom-vmm/src/native.rs` (2,073) and
 `axiom-cli/src/main.rs` (1,945). Every other file has one subject. In axiom-ast there is one for each family of
 languages (`rust.rs`, `go.rs`, `script.rs`, `python.rs`, `jvm.rs`, `c_family.rs`), `affected.rs` and `change.rs` for
-what a diff reaches, `loads.rs` for what runs without a call, `loads/modules.rs` for which tests of JavaScript and TypeScript can load a
+what a diff reaches, `jvm_calls.rs` for who can run a method of Java, `loads.rs` for what runs without a call, `loads/modules.rs` for which tests of JavaScript and TypeScript can load a
 file, `loads/apart.rs` for which of Python can load one for tests, `python/names.rs` for what a name in Python means, and `sources.rs` and `search.rs` for which files there are and the text in them. In axiom-core `checkouts.rs` says which checkout a call is about, `affected.rs`, `commands.rs` with `commands/jvm.rs` for Maven and Gradle,
 `services.rs` and `recording.rs` make the answer of `axiom affected`, and `names.rs` and `clashes.rs` see what a merge
 of lines does not: changes of two agents that do not fit together.

@@ -29,6 +29,7 @@ mod edit;
 mod extents;
 mod go;
 mod jvm;
+mod jvm_calls;
 mod jvm_names;
 mod jvm_strings;
 mod jvm_uses;
@@ -45,7 +46,7 @@ mod strip;
 mod tokens;
 mod trigram;
 
-pub use affected::Untested;
+pub use affected::{Naming, Untested};
 pub use change::FileChange;
 pub use drift::{Drift, real_path};
 use drift::{PARSERS, Source, Sources, Stamp, digest, portable_root, root_in, stamp};
@@ -540,6 +541,8 @@ pub struct AstIndex {
     saved_as: RwLock<Stamp>,
     /// What runs without a call, once somebody asked. Until the next scan.
     loads: RwLock<Option<Arc<loads::Loads>>>,
+    /// What each file of Java said as somebody asked last.
+    jvm_said: RwLock<jvm_calls::SaidByFile>,
     /// Services with the types that provide them, which no source says.
     services: RwLock<Vec<loads::Service>>,
 }
@@ -578,6 +581,7 @@ impl AstIndex {
             recorded: RwLock::new(HashSet::new()),
             saved_as: RwLock::new(None),
             loads: RwLock::new(None),
+            jvm_said: RwLock::new(HashMap::new()),
             services: RwLock::new(Vec::new()),
         }
     }
@@ -1663,6 +1667,13 @@ impl AstIndex {
     /// Whoever uses this one name.
     fn users_of(&self, key: &str, rev: &HashMap<String, Vec<Arc<str>>>) -> Vec<Arc<str>> {
         let mut users: Vec<Arc<str>> = rev.get(key).into_iter().flatten().cloned().collect();
+        users.extend(self.given(key));
+        users
+    }
+
+    /// Whoever implements a type or is given one by a framework.
+    fn given(&self, key: &str) -> Vec<Arc<str>> {
+        let mut users: Vec<Arc<str>> = Vec::new();
         let mut add = |found: Option<&Vec<String>>| {
             let found = found.into_iter().flatten();
             users.extend(found.map(|one| Arc::from(one.as_str())));
@@ -2960,6 +2971,7 @@ impl AstIndex {
             recorded: RwLock::new(payload.recorded.into_iter().collect()),
             saved_as: RwLock::new(saved_as),
             loads: RwLock::new(None),
+            jvm_said: RwLock::new(HashMap::new()),
             services: RwLock::new(Vec::new()),
         };
         index.rebuild_reverse_deps();

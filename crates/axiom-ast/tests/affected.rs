@@ -81,9 +81,10 @@ fn a_test_reaches_itself() {
             "def test_opens(): pass\ndef test_closes(): pass\n",
         ),
     ]);
+    // The one beside it has nothing of it, other than in a class that shares what it has.
     assert_eq!(
         reaching(&index, "GateTest::opens"),
-        ["GateTest::closes", "GateTest::opens", "WideTest"]
+        ["GateTest::opens", "WideTest"]
     );
     assert_eq!(
         reaching(&index, "test_gate.py::test_opens"),

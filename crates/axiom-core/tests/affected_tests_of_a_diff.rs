@@ -455,6 +455,229 @@ fn a_test_that_reads_the_tree_is_always_run() {
     assert_eq!(door.tests().len(), 8);
 }
 
+/// A test of Java with one line of code in it.
+fn java_test(name: &str, code: &str) -> String {
+    format!(
+        "package p;\n\nclass {name} {{\n    @Test\n    void runs() {{\n        {code}\n    }}\n}}\n"
+    )
+}
+
+/// A project of Java with the files that most commits to one change as well.
+fn door() -> Repository {
+    Repository::of(&[
+        ("pom.xml", "<project/>\n"),
+        ("README.md", "A door.\n"),
+        ("CHANGELOG.md", "# 1\n"),
+        ("llms.txt", "A door.\n"),
+        ("docs/CLI-SPEC.md", "door\n"),
+        ("docs/agent/TESTS.md", "door\n"),
+        ("docs/diagrams/viewer.html", "<p>\n"),
+        ("door-docs/src/docbkx/door.xml", "<book/>\n"),
+        ("config/spotbugs-exclude.xml", "<FindBugsFilter/>\n"),
+        (".pre-commit-config.yaml", "repos: []\n"),
+        ("config/levels.xml", "<levels/>\n"),
+        ("tests/docs/door.json", "1\n"),
+        ("docs/fixtures/door.json", "1\n"),
+        ("src/main/resources/p/levels.tsv", "1\n"),
+        ("src/main/resources/p/unnamed.tsv", "1\n"),
+        ("src/main/resources/application.yml", "a: 1\n"),
+        ("src/test/resources/stub/a.txt", "1\n"),
+        ("src/test/resources/lone/a.txt", "1\n"),
+        (
+            "src/main/java/q/Lamp.java",
+            "package q;\n\nclass Lamp {\n}\n",
+        ),
+        ("src/test/resources/q/deep/b.txt", "1\n"),
+        ("src/test/resources/corpus/deep/c.txt", "1\n"),
+        ("src/test/resources/test/part.txt", "1\n"),
+        (
+            "src/main/java/p/Door.java",
+            "package p;\n\n/** See CHANGELOG.md, levels.xml and docs/agent/TESTS.md. */\nclass Door {\n    /** Opens. */\n    Object open() {\n        return Door.class.getResource(\"levels.tsv\");\n    }\n}\n",
+        ),
+        (
+            "src/main/java/p/Sign.java",
+            "package p;\n\nclass Sign {\n    String name() {\n        return \"README.md\" + \"application.yml\";\n    }\n}\n",
+        ),
+        (
+            "src/test/java/p/DoorTest.java",
+            &java_test("DoorTest", "new Door().open();"),
+        ),
+        (
+            "src/test/java/p/NameTest.java",
+            &java_test("NameTest", "new Sign().name();"),
+        ),
+        (
+            "src/test/java/p/StubTest.java",
+            &java_test("StubTest", "load(\"/stub/\" + name + \".txt\");"),
+        ),
+        (
+            "src/test/java/p/DocsTest.java",
+            &java_test("DocsTest", "walk(Path.of(\"../door/docs/agent\"));"),
+        ),
+        (
+            "src/test/java/p/OtherTest.java",
+            &java_test("OtherTest", ""),
+        ),
+        (
+            "src/test/java/p/DeepTest.java",
+            &java_test("DeepTest", "load(\"deep/b.txt\", \"deep/c.txt\");"),
+        ),
+        (
+            "src/test/java/p/WalkTest.java",
+            &java_test("WalkTest", "walk(\"/q/\", \"corpus\");"),
+        ),
+        (
+            "src/test/java/p/WordTest.java",
+            &java_test("WordTest", "log(\"q\", \"https://example.com/q/\");"),
+        ),
+        (
+            "src/test/java/p/PartTest.java",
+            &java_test("PartTest", "load(\"/test/pa\" + name);"),
+        ),
+    ])
+}
+
+/// Of 682 commits to ten projects of Java, 251 changed a file without symbols, and for most of
+/// those the whole suite was run. A specification of the command line was data of a test for its
+/// name, and a changelog that a comment names was a change of the type below that comment.
+#[test]
+fn what_is_written_for_people_is_no_reason_to_run_everything() {
+    let door = door();
+    for name in [
+        "README.md",
+        "CHANGELOG.md",
+        "llms.txt",
+        "docs/CLI-SPEC.md",
+        "docs/diagrams/viewer.html",
+        "door-docs/src/docbkx/door.xml",
+        "config/spotbugs-exclude.xml",
+        ".pre-commit-config.yaml",
+    ] {
+        door.write(name, "something else\n");
+        let found = door.affected();
+        assert_eq!(
+            (&found.reasons[..], found.tests.len()),
+            (&[][..], 0),
+            "{name}: {found:?}"
+        );
+        // It is said, since a test that puts the name together is not seen.
+        assert_eq!(found.unread, [name]);
+        door.reset();
+    }
+    // Who names a directory reads what is in it.
+    door.write("docs/agent/TESTS.md", "something else\n");
+    assert_eq!(door.tests(), ["p.DocsTest::runs"]);
+    door.reset();
+    // A comment in a source is for people too.
+    door.edit("src/main/java/p/Door.java", "Opens.", "Opens it.");
+    let found = door.affected();
+    assert_eq!(
+        (&found.unread[..], found.tests.len()),
+        (&["src/main/java/p/Door.java".to_string()][..], 0),
+        "{found:?}"
+    );
+    door.reset();
+    for (name, why) in [
+        ("config/levels.xml", "can be read by the build"),
+        // Documents that are data of a test are for the test.
+        ("tests/docs/door.json", "nothing names it"),
+        ("docs/fixtures/door.json", "nothing names it"),
+    ] {
+        door.write(name, "something else\n");
+        let found = door.affected();
+        let reason = found.reasons.first().map_or("", |reason| reason);
+        assert!(reason.contains(why), "{name}: {found:?}");
+        door.reset();
+    }
+}
+
+/// A resource is for the code that names it, and where nobody does it can be for anybody.
+#[test]
+fn a_resource_is_for_who_names_it() {
+    let door = door();
+    let tests = |name: &str| {
+        door.write(name, "something else\n");
+        let tests = door.tests();
+        door.reset();
+        tests
+    };
+    assert_eq!(
+        tests("src/main/resources/p/levels.tsv"),
+        ["p.DoorTest::runs"]
+    );
+    assert_eq!(tests("src/test/resources/stub/a.txt"), ["p.StubTest::runs"]);
+    // The directory has a name that is in the path before it as well.
+    assert_eq!(
+        tests("src/test/resources/test/part.txt"),
+        ["p.PartTest::runs"]
+    );
+    // The files of a package stand in directories called like it, and its name alone is mostly
+    // that of the program: `"opennlp"` is a command, a logger and a word in a text.
+    for name in ["q/deep/b.txt", "corpus/deep/c.txt"] {
+        let name = format!("src/test/resources/{name}");
+        assert_eq!(
+            tests(&name),
+            ["p.DeepTest::runs", "p.WalkTest::runs"],
+            "{name}"
+        );
+    }
+    for (name, why) in [
+        (
+            "src/main/resources/p/unnamed.tsv",
+            "can be read by the build",
+        ),
+        // Spring reads it, whoever names it besides.
+        (
+            "src/main/resources/application.yml",
+            "can be read by the build",
+        ),
+        ("src/test/resources/lone/a.txt", "nothing names it"),
+    ] {
+        door.write(name, "something else\n");
+        let found = door.affected();
+        assert!(found.reasons[0].contains(why), "{name}: {found:?}");
+        door.reset();
+    }
+}
+
+/// A service file is a list of types, and what it gained or lost is a change of those.
+#[test]
+fn a_line_in_a_service_file_is_a_change_of_its_type() {
+    let lock = |name: &str| format!("package p;\n\nclass {name} implements Lock {{\n}}\n");
+    let services = "src/main/resources/META-INF/services/p.Lock";
+    let door = Repository::of(&[
+        ("pom.xml", "<project/>\n"),
+        (
+            "src/main/java/p/Lock.java",
+            "package p;\n\ninterface Lock {\n}\n",
+        ),
+        ("src/main/java/p/Iron.java", &lock("Iron")),
+        ("src/main/java/p/Wood.java", &lock("Wood")),
+        (services, "p.Iron\n"),
+        (
+            "src/test/java/p/LockTest.java",
+            &java_test("LockTest", "ServiceLoader.load(Lock.class);"),
+        ),
+        (
+            "src/test/java/p/OtherTest.java",
+            &java_test("OtherTest", ""),
+        ),
+    ]);
+    for text in ["p.Iron\np.Wood\n", "", "# none\np.Wood\n"] {
+        door.write(services, text);
+        assert_eq!(door.tests(), ["p.LockTest::runs"], "{text}");
+        door.reset();
+    }
+    // Who asks for this one is not in the tree.
+    let outside = "src/main/resources/META-INF/services/javax.annotation.processing.Processor";
+    door.write(outside, "p.Iron\n");
+    let found = door.affected();
+    assert!(
+        found.reasons[0].contains("can be read by the build"),
+        "{found:?}"
+    );
+}
+
 /// What PowerShell writes to a file is UTF-16. One fixture like that was a file that could not
 /// be read, and that was a reason to run all 2,108 tests of a project for any change in it.
 #[test]

@@ -1,7 +1,7 @@
 # axiom-ast
 
 The indexer: parsers, the symbol graph, blast radius, Zoekt search, disk I/O, SCIP ingestion.
-`src/lib.rs` is 3,856 lines as of 2026-12-31 and holds several indexes that must stay in
+`src/lib.rs` is 3,868 lines as of 2027-01-01 and holds several indexes that must stay in
 agreement: `nodes` (symbol to `AstNode`), `reverse_deps` (symbol to dependents), and the
 type hierarchy and injection tables. Anything that inserts into one usually has to update the others.
 What only serves to work out edges at the end of a scan (`extents`, `jvm_files`, `pending_refs`) is not saved.
@@ -644,6 +644,59 @@ them, and 1 of 9,132 pairs is missing, a class that a program only defines. For 
 1,347 of 4,258 tests, and for all 398 of glom from 153 to 131 of 182, with 0 of 23,393 and 0 of 3,714 missing. It costs
 some time: on sympy and pandas together, 71,996 symbols, 60 answers take 33 seconds where they took 29, and a scan 2.0
 where it took 1.7. Compare two versions one after the other: a busy machine made the old one look twice as slow.
+
+**In Java a method is for who says its name** (`src/jvm_calls.rs`, 2027-01-01). The graph has types there: whoever mentions a
+class was a user of each method in it. So a line in a small method selected all who have the class, all who have one of
+those, and so on. Two rules narrow that, as the least answer over sets of tests, and only among the tests that the walk finds:
+
+- **A class is for who says it in their own lines**, and for those who can get to one of them. The graph has more: a test that
+  gets a `Gate` from `hall.gate()` depends on `Gate`, and here it comes by `hall`, which says it.
+- **A method is for who says its name and has one of the types that it can be called on**, its own, those above and those
+  below, or is in one of them. That last part has the type itself in it: a field, a `static` block and the short constructor of a
+  record are a part of that. For one evening they were not, and 93 test classes of codekoll that run `RuleId::isValid` were
+  left out.
+
+What is not understood goes by the class, as before. Each of these is a way to miss a test, with a case in `tests/jvm_calls.rs`:
+
+- **What is called without a name**: a method with an annotation, unless that is for people or the compiler (`SAYS_NOTHING`),
+  those in `FOUND`, and what can override a method of a type from outside. What the types of the JDK call is in `called_by`,
+  and that goes by the imports of the file, since `org.bus.Function` is none of them. A type that is above one below asks too.
+- **A name in a string** (`names_in`), with `get`, `is` and `set` in front of it, and in C, C++ or Rust that looks for methods
+  (`FROM_NATIVE`).
+- **Getters, setters and the parts of a record where something in the tree reads properties** (`READS_PROPERTIES`): Jackson
+  calls them all.
+- **What a file without a parser names**, a `.xml`, a `.yml` or a template (`NAMES_CODE`), is for all. Nobody scans those, so
+  `loads` compares their stamps when somebody asks. One that is not read, for its size or for a key in it, can name anything
+  and ends all this for the tree.
+- **`getMethods` and `invoke` in one file** can call any method. In async-test-lib that is the runner of most tests, and without
+  the rule 15 pairs of a method and a test class are missed there.
+- **Who reads the file of a class reads all its methods** (`READS_CLASSES`, a string that ends in `.class`, and one in `.java`
+  beside `getName`), and calls none.
+- **Who says a class with tests can run those** (`those_that_run`): `selectClass(GateTest.class)`, also for a class below it or
+  around it. A logger in the class says it as well and runs nothing.
+- **Who inherits a test runs it under its own name**, and tests that go on from each other (`GOES_ON`) select each other.
+- **Kotlin and Scala are users wherever the graph has them as some**, since a property and an operator say no name of a method.
+- **A caller that nobody is seen to call is for whoever has its class**, also in the middle of a way.
+- **A file that says more than `MOST_WORDS`** ends all this for the tree, since any call could be in it.
+
+Three things keep it fast. Users that many methods have in common are one node (`NAMED`, `CUT`, `ANY`, `OTHERS`, `SAID`), those who
+hand on come first (`in_order`), and what a file says is kept by its hash (`SaidByFile`). The first version took the last one off
+a list, and one answer on async-test-lib took 30 s. `who_says` has two ways to one answer and takes the shorter one, so a hole in
+one of them does not show in a small tree: `both_ways_to_the_callers_give_the_same` is for that.
+
+**A recording does not show all.** It has the methods that a test ran, so the two rules above, of the class file and of who runs a
+class with tests, were missing with 0 of 14,195 pairs missed: a test that reads bytes runs nothing, and the second was hidden by a
+rule that selected too much. `tests/record_says_what_each_test_ran.rs` in axiom-cli was red for the first, and looked like a test
+that only had to get new numbers.
+
+**Break a rule and see a test go red before trusting this file.** The first 15 tests let nine of the rules go unnoticed, since a
+method without any other caller falls back to its class and is right by luck. Each fixture has a direct caller beside the other one.
+
+Judged against recordings (2027-01-01): of 14,195 pairs of a method and a test class that ran it, in three projects, none is missing,
+before or after. In codekoll a change to one method selects 29.5% of the tests on average where it was 40.5%, in blindbean 29.2% and
+34.2%, and in common-license-lib 15.5% and 21.5%. In async-test-lib 1 of
+18,892 is missing over every 20th method, and it is the `RaceFixture` described below. Nothing is gained there: a change selects 26.3%
+on average before and after, over every 40th method, since each test goes through one runner. A recording is what helps with that.
 
 **In JavaScript and TypeScript a test is left out when it does not load the changed file** (`src/loads/modules.rs`,
 #162). The graph goes by names, and `describe` is a call in every test of vitest and was a function in a script of

@@ -162,6 +162,14 @@ comes up, the default is a reason, never silence.
   puts them into its own. 502 manifests there have the main module as a dependency, and with that as a reason the rule
   gained nothing. What cannot be told counts: a property nobody gives a value, a manifest that cannot be read, a build
   that is included from outside the tree, a build tool that is not Maven or Gradle.
+- **What is there for people is not for a test** (`is_documentation`, `FileChange::is_for_people`, 2027-01-01): pages in a
+  directory of documents, the rules of a static analysis, `.gitignore`, and source in which only comments are
+  different. Of the last commits of eight Java projects, 158 in all, 65 ran everything and now 29 do. A test that names it
+  or its directory in code still runs, and `docs/` in a path with `main` or `test` in it is a module. The name of a package
+  is no directory: the files for `opennlp.tools` stand in `opennlp/tools`, and the word `"opennlp"` selected 706 tests.
+- **A resource is for who names it** (`is_resource`), and only in `src/main/resources`. `BY_THEMSELVES` has what a framework
+  looks for with nobody naming it, and that is a reason to run everything, as is all in `META-INF`. A service file there is
+  a change of the service (`service_of`), since whoever asks for it names that.
 - **What is gone is followed where it was.** `AstIndex::as_it_was` scans the tree with the old texts of the
   changed files in place of the new ones. It was a checkout in a temporary directory, which took 43 of
   the 52 s that a commit of 34 files needed on a tree of 3,300; now that commit takes 21 s.

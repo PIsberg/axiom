@@ -245,7 +245,7 @@ fn a_text_in_another_encoding_is_read() {
     let summary = index.scan_directory(&root).expect("scan");
     assert!(summary.unread.is_empty(), "{:?}", summary.unread);
     assert!(index.get_symbol("open_gate").is_some());
-    assert_eq!(index.symbols_with_text("open_gate").len(), 1);
+    assert_eq!(index.symbols_that_name("open_gate", false).symbols.len(), 1);
 
     // Read the same way by whoever asks whether something changed since.
     let store = index

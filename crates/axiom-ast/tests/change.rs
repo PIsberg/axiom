@@ -244,8 +244,6 @@ fn a_change_of_only_a_body_is_told_from_one_of_what_others_see() {
     };
     let open = vec![("p.Gate::open".to_string(), vec![(7, 13)])];
     assert_eq!(edit("opened += by;", "opened -= by;"), open);
-    // What is only written for people is no difference to anybody who runs it.
-    assert_eq!(edit("/** Opens. */", "/** Opens it. */"), open);
     // Both have one name, and so one key.
     let both = vec![("p.Gate::twice".to_string(), vec![(14, 15), (16, 19)])];
     assert_eq!(edit("return 2;", "return 3;"), both);
@@ -292,5 +290,95 @@ fn what_a_type_is_made_of_is_no_body() {
         ),
     ] {
         assert_eq!(bodies(was, is), [], "{was}");
+    }
+}
+
+/// A new year in the header of a file, or another word in a javadoc, was a change of all who use
+/// what is in it. Nobody who compiles or runs the code can tell.
+#[test]
+fn what_is_written_for_people_changes_no_symbol() {
+    let java = "/* (c) 2026 */\npackage p;\n\n/** A gate. */\nclass Gate {\n    /** Opens. */\n    String open() {\n        return \"http://a\"; // where\n    }\n}\n";
+    let kotlin = "// (c) 2026\npackage p\n\n/** A gate. */\nclass Gate {\n    fun open() = \"http://a\" /* where */\n}\n";
+    for (file, text) in [("src/main/java/p/Gate.java", java), ("src/Gate.kt", kotlin)] {
+        for (from, to) in [
+            ("2026", "2027"),
+            ("A gate.", "A door."),
+            ("A gate. */", "A gate.\n *\n * It opens.\n */"),
+            ("where", "there"),
+        ] {
+            let found = change(file, text, &text.replace(from, to));
+            assert!(found.is_for_people, "{file} {from}: {found:?}");
+            assert!(now(&found).is_empty() && found.loose.is_none(), "{found:?}");
+        }
+        // What only looks like a comment is a string.
+        let found = change(file, text, &text.replace("http://a", "http://b"));
+        assert_eq!(now(&found), ["p.Gate::open"], "{file}");
+        assert!(!found.is_for_people, "{found:?}");
+    }
+
+    // For Java a line ends with a carriage return as well, and with an escape for an end of one.
+    // What is behind it is code.
+    for hidden in [
+        "// \rreturn 1;",
+        "// \\u000areturn 1;",
+        "// \\uu000Dreturn 1;",
+        "/* \\u002a/ return 1; /* */",
+    ] {
+        let text = format!("class Gate {{\n    int open() {{\n        {hidden}\n    }}\n}}\n");
+        let found = change("Gate.java", &text, &text.replace("return 1", "return 2"));
+        assert!(!found.is_for_people, "{hidden}: {found:?}");
+        assert_eq!(now(&found), ["Gate::open"], "{hidden}");
+    }
+
+    // An empty line in a text is a part of it, and how git ends the lines is not.
+    let text = "package p;\n\nclass Gate {\n    String open = \"\"\"\n        a\n        b\n        \"\"\";\n}\n";
+    let found = change("Gate.java", text, &text.replace("a\n", "a\n\n"));
+    assert_eq!(now(&found), ["p.Gate"]);
+    let found = change("Gate.java", text, &text.replace('\n', "\r\n"));
+    assert!(found.is_for_people && now(&found).is_empty(), "{found:?}");
+
+    // Where a test reads the text, or the language looks into it, it is a change.
+    for file in ["src/test/resources/Gate.java", "testdata/Gate.java"] {
+        let found = change(file, java, &java.replace("A gate.", "A door."));
+        assert_eq!(now(&found), ["p.Gate"], "{file}");
+    }
+    let python = "def open():\n    # type: () -> int\n    return 1\n";
+    let found = change("gate.py", python, &python.replace("int", "str"));
+    assert_eq!(now(&found), ["gate.py::open"]);
+}
+
+/// What a package is marked with is for the compiler, unless a framework looks for it.
+#[test]
+fn a_description_of_a_package_is_no_code() {
+    let file = "src/main/java/p/package-info.java";
+    let plain = "/** Gates. */\npackage p;\n";
+    let marked =
+        "/** Gates. */\n@NullMarked\npackage p;\n\nimport org.jspecify.annotations.NullMarked;\n";
+    let schema = "/** Gates. */\n@XmlSchema(namespace = \"a\")\npackage p;\n";
+    let between = |was, is| AstIndex::file_change(file, was, is, &[]).expect("Java is read");
+    for (was, is) in [
+        (None, Some(plain)),
+        (None, Some(marked)),
+        (Some(marked), None),
+        (Some(plain), Some(marked)),
+    ] {
+        let found = between(was, is);
+        assert!(found.is_for_people && found.loose.is_none(), "{found:?}");
+        assert!(found.names.is_empty(), "{found:?}");
+    }
+    for (was, is) in [(None, Some(schema)), (Some(plain), Some(schema))] {
+        let found = between(was, is);
+        let loose = found.loose.as_deref().unwrap_or_default();
+        assert!(loose.starts_with("@XmlSchema"), "{found:?}");
+    }
+    // A type can stand in there too, on any line.
+    for text in [
+        "package p; class Gate { int a = 1; }\n",
+        "package p;\nimport a.Key; class Gate { int a = 1; }\n",
+        "package p;\nimport a.Key;\nclass Gate { int a = 1; }\n",
+    ] {
+        let other = text.replace('1', "2");
+        let found = AstIndex::file_change(file, Some(text), Some(&other), &[]).expect("Java");
+        assert!(!found.is_for_people, "{text}: {found:?}");
     }
 }
